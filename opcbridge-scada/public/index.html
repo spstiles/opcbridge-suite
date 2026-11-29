@@ -1501,6 +1501,7 @@
 		          <button class="btn" id="reportBuilderEditBtn" type="button" style="display:none;">Edit</button>
 		          <button class="btn primary" id="reportBuilderNewBtn" type="button" style="display:none;">New Report</button>
 		          <button class="btn" id="reportBuilderManageDataSourcesBtn" type="button" style="display:none;">Manage Data Sources</button>
+                  <button class="btn" id="manageReportsBtn" type="button" hidden>Manage Reports</button>
 		          <button class="btn" id="publishedReportsRefreshBtn" type="button">Refresh</button>
 		        </div>
 		        <div class="card" style="margin-top: 16px;">
@@ -2635,6 +2636,22 @@
       </div>
     </div>
   </div>
+
+  <dialog class="modal" id="manageReportsDialog" aria-labelledby="manageReportsTitle">
+    <div class="modal-titlebar">
+      <div class="modal-title" id="manageReportsTitle">Manage Reports</div>
+      <form method="dialog"><button class="btn">Close</button></form>
+    </div>
+    <div class="modal-body">
+      <div class="hint" id="manageReportsStatus" role="status"></div>
+      <div class="table-wrap" style="max-height: 65vh; overflow: auto;">
+        <table class="table">
+          <thead><tr><th>Report</th><th>Status</th><th>Owner</th><th>Transfer to</th><th>Actions</th></tr></thead>
+          <tbody id="manageReportsRows"></tbody>
+        </table>
+      </div>
+    </div>
+  </dialog>
 
   <dialog class="modal" id="reportSummaryTextDialog" aria-labelledby="reportSummaryTextTitle" style="max-width: 480px;">
     <form method="dialog">

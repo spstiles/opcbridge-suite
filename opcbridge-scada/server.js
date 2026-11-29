@@ -468,12 +468,16 @@ function authStatusUsername(status) {
   return String(status?.user?.username || status?.user?.id || '').trim();
 }
 
+function reportOwner(report) {
+  return String(report?.owner || report?.created_by || '').trim();
+}
+
 function reportGrant(report, status) {
   if (authStatusHasPerm(status, 'reports.administer')) {
     return { view: true, download: true, edit: true, manage: true };
   }
   const username = authStatusUsername(status);
-  if (username && username === String(report?.created_by || '').trim()) {
+  if (username && username === reportOwner(report)) {
     return { view: true, download: true, edit: true, manage: true };
   }
   const groups = new Set(authStatusGroups(status));
@@ -610,6 +614,8 @@ function reportEditorDefinition(report, status) {
     ...(draft || saved),
     published: saved.published === true,
     has_draft: Boolean(draft) || saved.published !== true,
+    owner: reportOwner(saved),
+    created_by: String(saved.created_by || ''),
     permissions: reportGrant(saved, status)
   };
 }
@@ -1091,6 +1097,7 @@ function normalizeReportDefinition(value, { draft = false } = {}) {
     name,
     description: String(source.description || '').trim().slice(0, 2000),
     created_by: String(source.created_by || '').trim().slice(0, 191),
+    owner: String(source.owner || '').trim().slice(0, 191),
     published: normalizeBool(source.published, false),
     hmi_enabled: normalizeBool(source.hmi_enabled, false),
     public_access: normalizeBool(source.public_access, false),
@@ -6032,6 +6039,57 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (url.pathname === '/api/reports/admin/ownership') {
+    const status = await requireReportsPerm();
+    if (!status) return;
+    if (!authStatusHasPerm(status, 'reports.administer')) {
+      sendJson(res, 403, { ok: false, error: 'Report administration permission is required.' });
+      return;
+    }
+    const users = (Array.isArray(status.users) ? status.users : [])
+      .filter((user) => ['reports.access', 'reports.create', 'reports.administer']
+        .some((permission) => user.permissions?.includes(permission)))
+      .map((user) => ({ username: String(user.username || '').trim(), name: String(user.name || '').trim() }))
+      .filter((user) => user.username);
+    if (req.method === 'GET') {
+      const reports = readReportDefinitions().map((report) => ({
+        id: report.id, name: report.name, owner: reportOwner(report), created_by: report.created_by || '',
+        published: report.published === true, has_draft: Boolean(report.draft) || report.published !== true
+      }));
+      sendJson(res, 200, { ok: true, reports, users });
+      return;
+    }
+    if (req.method === 'POST') {
+      try {
+        const body = JSON.parse((await readBody(req)).toString('utf8') || '{}');
+        const owner = String(body.owner || '').trim();
+        if (!users.some((user) => user.username === owner)) {
+          sendJson(res, 400, { ok: false, error: 'Select a user with report access.' });
+          return;
+        }
+        const reports = readReportDefinitions();
+        const report = reports.find((item) => item.id === sanitizeId(body.id));
+        if (!report) {
+          sendJson(res, 404, { ok: false, error: 'Report not found.' });
+          return;
+        }
+        if (reportOwner(report) !== String(body.expected_owner || '')) {
+          sendJson(res, 409, { ok: false, error: 'The owner changed. Refresh the list and try again.' });
+          return;
+        }
+        report.owner = owner;
+        if (report.draft) report.draft.owner = owner;
+        writeReportDefinitions(reports);
+        sendJson(res, 200, { ok: true, id: report.id, owner });
+      } catch (error) {
+        sendJson(res, 400, { ok: false, error: String(error.message || error) });
+      }
+      return;
+    }
+    sendJson(res, 405, { ok: false, error: 'Method not allowed' });
+    return;
+  }
+
   if (url.pathname === '/api/reports/admin') {
     const reportStatus = await requireReportsPerm();
     if (!reportStatus) return;
@@ -6093,6 +6151,7 @@ const server = http.createServer(async (req, res) => {
           ? (String(existing.created_by || '').trim() || authStatusUsername(reportStatus))
           : authStatusUsername(reportStatus);
         if (!source.created_by) throw new Error('An authenticated creator is required.');
+        source.owner = existing ? reportOwner(existing) || source.created_by : source.created_by;
         const usedIds = new Set(
           reports
             .map((item) => sanitizeId(item?.id))
@@ -6448,6 +6507,7 @@ const server = http.createServer(async (req, res) => {
       copy.name = copyName(copy.name);
       copy.created_by = authStatusUsername(reportStatus);
       if (!copy.created_by) throw new Error('An authenticated creator is required.');
+      copy.owner = copy.created_by;
       copy.published = false;
       copy.public_access = false;
       reports.push(copy);

@@ -369,6 +369,10 @@
   reportBuilderDatabase: document.getElementById('reportBuilderDatabase'),
   reportBuilderDataSourceLabel: document.getElementById('reportBuilderDataSourceLabel'),
   reportBuilderDataSource: document.getElementById('reportBuilderDataSource'),
+  manageReportsBtn: document.getElementById('manageReportsBtn'),
+  manageReportsDialog: document.getElementById('manageReportsDialog'),
+  manageReportsStatus: document.getElementById('manageReportsStatus'),
+  manageReportsRows: document.getElementById('manageReportsRows'),
   reportBuilderManageDataSourcesBtn: document.getElementById('reportBuilderManageDataSourcesBtn'),
   reportBuilderTableLabel: document.getElementById('reportBuilderTableLabel'),
   reportBuilderTable: document.getElementById('reportBuilderTable'),
@@ -1647,7 +1651,7 @@ function reportPermissions(report) {
     return { view: true, download: true, edit: true, manage: true };
   }
   const username = String(state.opcbridgeAuthStatus?.user?.username || '').trim();
-  if (username && username === String(report?.created_by || '').trim()) {
+  if (username && username === String(report?.owner || report?.created_by || '').trim()) {
     return { view: true, download: true, edit: true, manage: true };
   }
   if (report?.permissions && typeof report.permissions === 'object') {
@@ -8806,6 +8810,7 @@ function renderPublishedReportSelection() {
     els.reportBuilderEditBtn.disabled = !report || !permissions.edit;
   }
   if (els.reportBuilderNewBtn) els.reportBuilderNewBtn.style.display = canCreate ? '' : 'none';
+  if (els.manageReportsBtn) els.manageReportsBtn.hidden = !hasPerm('reports.administer');
   if (els.reportBuilderManageDataSourcesBtn) {
     els.reportBuilderManageDataSourcesBtn.style.display = hasPerm('reports.administer') ? '' : 'none';
   }
@@ -9135,7 +9140,85 @@ async function downloadPublishedReport() {
   }
 }
 
+async function refreshManageReports() {
+  const status = els.manageReportsStatus;
+  const rows = els.manageReportsRows;
+  rows.replaceChildren();
+  status.textContent = 'Loading reports…';
+  try {
+    const response = await apiGet('/api/reports/admin/ownership');
+    const users = (response.users || []).sort((a, b) => a.username.localeCompare(b.username));
+    const reports = (response.reports || []).sort((a, b) =>
+      String(a.name || a.id).localeCompare(String(b.name || b.id), undefined, { numeric: true }));
+    for (const report of reports) {
+      const row = document.createElement('tr');
+      for (const text of [
+        report.name || report.id,
+        report.published ? (report.has_draft ? 'Published · draft changes' : 'Published') : 'Draft',
+        report.owner || 'Unassigned'
+      ]) {
+        const cell = document.createElement('td');
+        cell.textContent = text;
+        row.appendChild(cell);
+      }
+      const selection = document.createElement('td');
+      const select = document.createElement('select');
+      select.setAttribute('aria-label', `New owner for ${report.name || report.id}`);
+      fillSelect(select, [{ value: '', label: 'Select user' }, ...users.filter((user) => user.username !== report.owner)
+        .map((user) => ({ value: user.username, label: user.name && user.name !== user.username
+          ? `${user.name} (${user.username})` : user.username }))]);
+      selection.appendChild(select);
+      row.appendChild(selection);
+      const actions = document.createElement('td');
+      const transfer = document.createElement('button');
+      transfer.className = 'btn';
+      transfer.type = 'button';
+      transfer.textContent = 'Transfer Ownership';
+      transfer.disabled = true;
+      select.addEventListener('change', () => { transfer.disabled = !select.value; });
+      transfer.addEventListener('click', async () => {
+        const owner = select.value;
+        if (!owner || !window.confirm(`Transfer ownership of "${report.name || report.id}" to ${owner}?`)) return;
+        select.disabled = transfer.disabled = true;
+        try {
+          await apiPostJson('/api/reports/admin/ownership', { id: report.id, owner, expected_owner: report.owner });
+          await refreshManageReports();
+          status.textContent = `Ownership transferred to ${owner}.`;
+        } catch (error) {
+          status.textContent = error.message || String(error);
+          select.disabled = transfer.disabled = false;
+        }
+      });
+      const edit = document.createElement('button');
+      edit.className = 'btn';
+      edit.type = 'button';
+      edit.textContent = 'Edit';
+      edit.addEventListener('click', async () => {
+        try {
+          const definitions = await refreshReportBuilder({ throwOnError: true });
+          const editable = definitions?.find((item) => item.id === report.id);
+          if (!editable) throw new Error('The editable report is unavailable.');
+          els.manageReportsDialog.close();
+          showReportBuilder(editable);
+        } catch (error) {
+          status.textContent = error.message || String(error);
+        }
+      });
+      actions.append(transfer, edit);
+      row.appendChild(actions);
+      rows.appendChild(row);
+    }
+    status.textContent = reports.length ? '' : 'No reports have been created.';
+  } catch (error) {
+    status.textContent = error.message || String(error);
+  }
+}
+
 function wirePublishedReportsUi() {
+  els.manageReportsBtn?.addEventListener('click', () => {
+    els.manageReportsDialog.showModal();
+    refreshManageReports();
+  });
   if (els.publishedReportMonth && !els.publishedReportMonth.value) {
     const now = new Date();
     els.publishedReportMonth.value = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
@@ -9494,7 +9577,7 @@ function syncReportBuilderCategorySelections() {
 }
 
 function reportBuilderCategoryLabel(value) {
-  return String(value ?? '').replace(/^(?:\uFEFF|ï»¿|Ã¯Â»Â¿)+/u, '');
+  return String(value ?? '').replace(/^(?:\uFEFF|ï»¿|Ã¯Â»Â¿|Ã[ƒ\u0083]Â¯Ã[‚\u0082]Â»Ã[‚\u0082]Â¿)+/u, '');
 }
 
 function reportBuilderCategoryMatches(value, filter) {
@@ -10856,6 +10939,7 @@ function loadReportBuilderDefinition(report) {
   const savedDatabase = String(value.data_source?.database_id || '');
   state.reportBuilderColumns = (Array.isArray(value.columns) ? value.columns : []).map((column, index) => {
     const copy = { ...column, id: String(column.id || `column_${index + 1}`), visible: column.visible !== false };
+    if (typeof copy.heading === 'string') copy.heading = reportBuilderCategoryLabel(copy.heading);
     if (copy.source === 'database' && copy.database_mode !== 'override' && copy.database_id === savedDatabase) {
       delete copy.database_id;
     }

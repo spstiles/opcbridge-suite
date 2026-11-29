@@ -18,7 +18,11 @@ test('report drafts stay private until publish and can be previewed or discarded
     if (!req.headers.cookie) return res.end('{}');
     const editor = req.headers.cookie === 'role=editor';
     const admin = req.headers.cookie === 'role=admin';
-    res.end(JSON.stringify({ user: {
+    res.end(JSON.stringify({ users: [
+      { username: 'editor', permissions: ['reports.create'] },
+      { username: 'viewer', permissions: ['reports.access'] },
+      { username: 'unrelated', permissions: [] }
+    ], user: {
       username: editor ? 'editor' : admin ? 'admin' : 'viewer',
       groups: editor ? ['editors'] : ['viewers'],
       permissions: ['reports.access', ...(editor ? ['reports.create'] : []), ...(admin ? ['reports.administer'] : [])]
@@ -196,4 +200,27 @@ if (process.argv[2] === 'template-preview') {
   assert.equal((await guest(link)).status, 404);
   assert.equal((await previewGuest()).status, 404);
   assert.equal((await downloadGuest()).status, 404);
+
+  const legacy = JSON.parse(fs.readFileSync(definitions));
+  delete legacy.reports.find((item) => item.id === privateReport.id).owner;
+  fs.writeFileSync(definitions, JSON.stringify(legacy));
+  const inventory = await api('/admin/ownership', null, 'admin');
+  assert.equal(inventory.reports.find((item) => item.id === privateReport.id).owner, 'editor');
+  assert(!inventory.users.some((user) => user.username === 'unrelated'));
+  const body = { id: privateReport.id, owner: 'viewer', expected_owner: 'editor' };
+  const transfer = (data, role) => guest('/admin/ownership', {
+    method: 'POST', headers: { cookie: `role=${role}`, 'Content-Type': 'application/json' }, body: JSON.stringify(data)
+  });
+  assert.equal((await transfer(body, 'editor')).status, 403);
+  assert.equal((await transfer({ ...body, owner: 'unrelated' }, 'admin')).status, 400);
+  await api('/admin', { original_id: privateReport.id, report: { ...privateReport, name: 'Unpublished edits' } });
+  assert.equal((await transfer(body, 'admin')).status, 200);
+  assert.equal((await transfer(body, 'admin')).status, 409);
+  const transferred = (await api('/admin', null, 'viewer')).reports.find((item) => item.id === privateReport.id);
+  assert.equal(transferred.owner, 'viewer');
+  assert.equal(transferred.created_by, 'editor');
+  assert.equal(transferred.name, 'Unpublished edits');
+  assert.equal(transferred.permissions.manage, true);
+  assert(!(await api('/admin')).reports.some((item) => item.id === privateReport.id));
+  assert.equal((await api('', null, 'viewer')).reports.find((item) => item.id === privateReport.id).name, 'Private report');
 });

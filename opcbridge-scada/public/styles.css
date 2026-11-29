@@ -2097,12 +2097,12 @@ details.advanced summary {
   overflow: hidden;
 }
 
-#reportSummaryTextDialog {
+#reportSummaryTextDialog, #manageReportsDialog {
   color: var(--text);
   padding: 0;
 }
 
-#reportSummaryTextDialog::backdrop {
+#reportSummaryTextDialog::backdrop, #manageReportsDialog::backdrop {
   background: #0009;
 }
 

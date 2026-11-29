@@ -236,6 +236,10 @@ function validate_report(array $report): array
         if (!is_array($column)) {
             fail("Report '{$id}' column {$index} is invalid");
         }
+        if (isset($column['heading'])) {
+            $heading = (string)$column['heading'];
+            $column['heading'] = preg_replace('/^(?:\x{FEFF}|ï»¿|Ã¯Â»Â¿|Ã[ƒ\x{0083}]Â¯Ã[‚\x{0082}]Â»Ã[‚\x{0082}]Â¿)+/u', '', $heading) ?? $heading;
+        }
         $columnId = trim((string)($column['id'] ?? ''));
         if ($columnId === '' || !preg_match('/^[A-Za-z0-9][A-Za-z0-9_.-]*$/', $columnId)) {
             $columnId = 'column_' . ($index + 1);
