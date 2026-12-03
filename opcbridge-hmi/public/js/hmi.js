@@ -8892,7 +8892,10 @@ const HISTORY_MAX_ENTRIES = 25;
 let clipboardObjects = [];
 let clipboardBounds = null;
 let lastMouseScreenPoint = null;
+const GROUP_HOTSPOT_LINGER_MS = 4000;
 let groupHotspotHover = null;
+let groupHotspotHoverScreen = null;
+let groupHotspotHideTimer = null;
 let groupHotspotHoverRect = null;
 let hotspotLayer = null;
 
@@ -17439,11 +17442,17 @@ const renderScreen = ({ refreshReferenceHealth = true } = {}) => {
   groupHotspotHoverRect = document.createElementNS(ns, "rect");
   groupHotspotHoverRect.setAttribute("fill", "none");
   groupHotspotHoverRect.setAttribute("stroke", "#7CFF7C");
-  groupHotspotHoverRect.setAttribute("stroke-width", "1");
+  groupHotspotHoverRect.setAttribute("stroke-width", "2");
+  groupHotspotHoverRect.style.filter = "drop-shadow(0 0 1px #000)";
   groupHotspotHoverRect.setAttribute("vector-effect", "non-scaling-stroke");
   groupHotspotHoverRect.setAttribute("stroke-dasharray", "6 4");
   groupHotspotHoverRect.style.display = "none";
   hotspotLayer.appendChild(groupHotspotHoverRect);
+  if (!isEditMode && groupHotspotHover && groupHotspotHoverScreen === currentScreenObj) {
+    drawGroupHotspotHover(groupHotspotHover);
+  } else {
+    clearGroupHotspotHover();
+  }
 
   selectionLayer = document.createElementNS(ns, "g");
   selectionLayer.setAttribute("pointer-events", "none");
@@ -32837,15 +32846,32 @@ const findRuntimeGroupHotspot = (point) => {
   return findInList(currentScreenObj.objects, 0, 0, [], point, currentScreenObj);
 };
 
-const setGroupHotspotHover = (hit) => {
+const clearGroupHotspotHover = () => {
+  clearTimeout(groupHotspotHideTimer);
+  groupHotspotHideTimer = null;
+  groupHotspotHover = null;
+  groupHotspotHoverScreen = null;
   if (!groupHotspotHoverRect) return;
+  groupHotspotHoverRect.style.display = "none";
+  groupHotspotHoverRect.removeAttribute("transform");
+};
+
+const setGroupHotspotHover = (hit) => {
   if (!hit) {
-    groupHotspotHover = null;
-    groupHotspotHoverRect.style.display = "none";
-    groupHotspotHoverRect.removeAttribute("transform");
+    if (groupHotspotHover && groupHotspotHideTimer === null) {
+      groupHotspotHideTimer = setTimeout(clearGroupHotspotHover, GROUP_HOTSPOT_LINGER_MS);
+    }
     return;
   }
+  clearTimeout(groupHotspotHideTimer);
+  groupHotspotHideTimer = null;
   groupHotspotHover = hit;
+  groupHotspotHoverScreen = currentScreenObj;
+  drawGroupHotspotHover(hit);
+};
+
+const drawGroupHotspotHover = (hit) => {
+  if (!groupHotspotHoverRect) return;
   groupHotspotHoverRect.setAttribute("x", hit.bounds.x);
   groupHotspotHoverRect.setAttribute("y", hit.bounds.y);
   groupHotspotHoverRect.setAttribute("width", hit.bounds.width);

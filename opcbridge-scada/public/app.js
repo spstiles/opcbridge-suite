@@ -10298,6 +10298,54 @@ function renderReportBuilderLayoutPreview() {
   table.replaceChildren(preview);
 }
 
+function reportFormulaReferences() {
+  const columns = state.reportBuilderColumns;
+  const ids = new Set(columns.map(column => String(column.id || '')));
+  const labels = new Set();
+  return columns.map((column, index) => {
+    const id = String(column.id || '');
+    const heading = String(column.heading || '').replace(/[\[\]\r\n]/g, ' ').trim();
+    const base = heading || `Column ${index + 1}`;
+    let label = base;
+    let suffix = 2;
+    while (labels.has(label) || (ids.has(label) && label !== id)) {
+      label = `${base} (${suffix++})`;
+    }
+    labels.add(label);
+    return { id, label };
+  });
+}
+
+function translateReportFormula(expression, from, to) {
+  const references = new Map(reportFormulaReferences().map(ref => [ref[from], ref[to]]));
+  return String(expression || '').replace(
+    /"(?:\\[\s\S]|[^"\\])*(?:"|$)|'(?:\\[\s\S]|[^'\\])*(?:'|$)|\[([^\]\r\n]+)\]/g,
+    (token, reference) => references.has(reference) ? `[${references.get(reference)}]` : token
+  );
+}
+
+function renderReportFormulaReferences({ excludeIndex = -1, aggregate = false } = {}) {
+  const container = els.reportFormulaColumns;
+  if (!container) return;
+  container.textContent = '';
+  reportFormulaReferences().forEach(({ id, label }, index) => {
+    if (!id || index === excludeIndex) return;
+    const button = document.createElement('button');
+    button.className = 'btn';
+    button.type = 'button';
+    button.textContent = label;
+    const reference = aggregate ? `sum([${label}])` : `[${label}]`;
+    button.title = reference;
+    button.addEventListener('click', () => {
+      const textarea = els.reportFormulaExpression;
+      if (!textarea) return;
+      textarea.setRangeText(reference, textarea.selectionStart, textarea.selectionEnd, 'end');
+      textarea.focus();
+    });
+    container.appendChild(button);
+  });
+}
+
 function closeReportFormulaModal() {
   if (els.reportFormulaModal) els.reportFormulaModal.style.display = 'none';
   state.reportFormulaColumnIndex = -1;
@@ -10319,31 +10367,11 @@ function openReportFormulaModal(index) {
   }
   if (els.reportFormulaPrecisionWrap) els.reportFormulaPrecisionWrap.style.display = 'none';
   if (els.reportFormulaExpression) {
-    els.reportFormulaExpression.value = String(column.expression || '');
+    els.reportFormulaExpression.value = translateReportFormula(column.expression, 'id', 'label');
     els.reportFormulaExpression.placeholder = 'Example: if([effluent_ph] <= 6.0, "No Limit", [numeric_limit])';
   }
   if (els.reportFormulaStatus) els.reportFormulaStatus.textContent = '';
-  if (els.reportFormulaColumns) {
-    els.reportFormulaColumns.textContent = '';
-    state.reportBuilderColumns.forEach((candidate, candidateIndex) => {
-      if (candidateIndex === index) return;
-      const button = document.createElement('button');
-      button.className = 'btn';
-      button.type = 'button';
-      button.textContent = String(candidate.heading || candidate.id || `Column ${candidateIndex + 1}`);
-      button.title = `[${String(candidate.id || '')}]`;
-      button.addEventListener('click', () => {
-        const textarea = els.reportFormulaExpression;
-        if (!textarea) return;
-        const reference = `[${String(candidate.id || '')}]`;
-        const start = textarea.selectionStart ?? textarea.value.length;
-        const end = textarea.selectionEnd ?? start;
-        textarea.setRangeText(reference, start, end, 'end');
-        textarea.focus();
-      });
-      els.reportFormulaColumns.appendChild(button);
-    });
-  }
+  renderReportFormulaReferences({ excludeIndex: index });
   if (els.reportFormulaModal) els.reportFormulaModal.style.display = 'flex';
   els.reportFormulaExpression?.focus();
 }
@@ -10368,30 +10396,11 @@ function openReportSummaryFormulaModal(summaryIndex, columnIndex) {
     els.reportFormulaPrecision.value = String(savedPrecision ?? column.precision ?? 2);
   }
   if (els.reportFormulaExpression) {
-    els.reportFormulaExpression.value = String(summary.formulas[columnIndex] || '');
+    els.reportFormulaExpression.value = translateReportFormula(summary.formulas[columnIndex], 'id', 'label');
     els.reportFormulaExpression.placeholder = 'Example: sum([flow]) / sum([runtime])';
   }
   if (els.reportFormulaStatus) els.reportFormulaStatus.textContent = '';
-  if (els.reportFormulaColumns) {
-    els.reportFormulaColumns.textContent = '';
-    state.reportBuilderColumns.forEach((candidate, candidateIndex) => {
-      const button = document.createElement('button');
-      button.className = 'btn';
-      button.type = 'button';
-      button.textContent = String(candidate.heading || candidate.id || `Column ${candidateIndex + 1}`);
-      button.title = `sum([${String(candidate.id || '')}])`;
-      button.addEventListener('click', () => {
-        const textarea = els.reportFormulaExpression;
-        if (!textarea) return;
-        const reference = `sum([${String(candidate.id || '')}])`;
-        const start = textarea.selectionStart ?? textarea.value.length;
-        const end = textarea.selectionEnd ?? start;
-        textarea.setRangeText(reference, start, end, 'end');
-        textarea.focus();
-      });
-      els.reportFormulaColumns.appendChild(button);
-    });
-  }
+  renderReportFormulaReferences({ aggregate: true });
   if (els.reportFormulaModal) els.reportFormulaModal.style.display = 'flex';
   els.reportFormulaExpression?.focus();
 }
@@ -10410,30 +10419,11 @@ function openReportPlacedCellFormulaModal(index) {
   if (els.reportFormulaPrecisionWrap) els.reportFormulaPrecisionWrap.style.display = '';
   if (els.reportFormulaPrecision) els.reportFormulaPrecision.value = String(item.precision ?? 2);
   if (els.reportFormulaExpression) {
-    els.reportFormulaExpression.value = String(item.expression || '');
+    els.reportFormulaExpression.value = translateReportFormula(item.expression, 'id', 'label');
     els.reportFormulaExpression.placeholder = 'Example: sum([flow]) / sum([runtime])';
   }
   if (els.reportFormulaStatus) els.reportFormulaStatus.textContent = '';
-  if (els.reportFormulaColumns) {
-    els.reportFormulaColumns.textContent = '';
-    state.reportBuilderColumns.forEach((column, columnIndex) => {
-      const button = document.createElement('button');
-      button.className = 'btn';
-      button.type = 'button';
-      button.textContent = String(column.heading || column.id || `Column ${columnIndex + 1}`);
-      button.title = `sum([${String(column.id || '')}])`;
-      button.addEventListener('click', () => {
-        const textarea = els.reportFormulaExpression;
-        if (!textarea) return;
-        const reference = `sum([${String(column.id || '')}])`;
-        const start = textarea.selectionStart ?? textarea.value.length;
-        const end = textarea.selectionEnd ?? start;
-        textarea.setRangeText(reference, start, end, 'end');
-        textarea.focus();
-      });
-      els.reportFormulaColumns.appendChild(button);
-    });
-  }
+  renderReportFormulaReferences({ aggregate: true });
   if (els.reportFormulaModal) els.reportFormulaModal.style.display = 'flex';
   els.reportFormulaExpression?.focus();
 }
@@ -11512,7 +11502,7 @@ function wireReportBuilderUi() {
     button?.addEventListener('click', closeReportFormulaModal);
   });
   if (els.reportFormulaSaveBtn) els.reportFormulaSaveBtn.addEventListener('click', () => {
-    const expression = String(els.reportFormulaExpression?.value || '').trim();
+    const expression = translateReportFormula(els.reportFormulaExpression?.value, 'label', 'id').trim();
     const placedCellIndex = state.reportFormulaPlacedCellIndex;
     if (placedCellIndex >= 0) {
       const item = state.reportBuilderLayoutPlacedCells[placedCellIndex];
