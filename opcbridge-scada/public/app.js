@@ -360,7 +360,6 @@
   reportBuilderOds: document.getElementById('reportBuilderOds'),
   reportBuilderCsv: document.getElementById('reportBuilderCsv'),
   reportBuilderPublicationStatus: document.getElementById('reportBuilderPublicationStatus'),
-  reportBuilderPublicationMenu: document.getElementById('reportBuilderPublicationMenu'),
   reportBuilderPublishBtn: document.getElementById('reportBuilderPublishBtn'),
   reportBuilderUnpublishBtn: document.getElementById('reportBuilderUnpublishBtn'),
   reportBuilderDiscardDraftBtn: document.getElementById('reportBuilderDiscardDraftBtn'),
@@ -10911,9 +10910,8 @@ function renderReportPublicationControls(report) {
     : 'Draft';
   els.reportBuilderPublishBtn.textContent = isPublished ? 'Publish Changes' : 'Publish';
   els.reportBuilderPublishBtn.disabled = !canManage;
-  els.reportBuilderPublicationMenu.hidden = !isPublished || !canManage;
-  els.reportBuilderPublicationMenu.open = false;
-  els.reportBuilderDiscardDraftBtn.hidden = !hasDraft;
+  els.reportBuilderUnpublishBtn.hidden = !isPublished || !canManage;
+  els.reportBuilderDiscardDraftBtn.hidden = !isPublished || !hasDraft || !canManage;
   els.reportBuilderPreviewWrap.style.display = 'none';
 }
 
