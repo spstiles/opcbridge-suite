@@ -888,6 +888,9 @@ function normalizeReportDefinition(value, { draft = false } = {}) {
       precision: normalizeIntRange(item.precision, 2, 0, 10),
       sheet_column: normalizeSpreadsheetColumn(item.sheet_column)
     };
+    if (itemSource === 'empty') {
+      return { ...common, source: 'empty', heading: String(item.heading ?? '').trim().slice(0, 191) };
+    }
     if (itemSource === 'calculated') {
       const expression = String(item.expression || '').trim().slice(0, 4000);
       if (!expression) throw new Error(`Calculated column ${index + 1} requires a formula.`);

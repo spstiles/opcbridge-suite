@@ -1651,10 +1651,15 @@
 		            </select>
 		          </label>
 		        </div>
+		        <h4 style="margin-top: 18px;">Select Row Data</h4>
+		        <div class="row-actions">
+		          <button class="btn" id="reportBuilderLoadCategoriesBtn" type="button" style="display:none;">Find Available Item Names</button>
+		          <button class="btn" id="reportBuilderAddCalculatedBtn" type="button">Add Calculated Column</button>
+		          <button class="btn" id="reportBuilderAddEmptyColumnBtn" type="button">Empty Column</button>
+		        </div>
 		        <div class="row-actions" id="reportBuilderDatabaseActions" style="display:none; margin-top: 12px;">
 		          <select id="reportBuilderDatabaseField" style="min-width: 280px;"></select>
 		          <button class="btn" id="reportBuilderAddDatabaseFieldBtn" type="button">Add Field</button>
-		          <button class="btn" id="reportBuilderLoadCategoriesBtn" type="button" style="display:none;">Find Available Item Names</button>
 		        </div>
 		        <div id="reportBuilderCategoryPicker" style="display:none; margin-top: 10px;">
 		          <div class="hint">Select the item names you want to show as columns in the report.</div>
@@ -1672,9 +1677,6 @@
 		        <div class="row-actions" id="reportBuilderHistorianActions">
 		          <select id="reportBuilderTagSelect" style="min-width: 420px;"></select>
 		          <button class="btn" id="reportBuilderAddTagBtn" type="button">Add Historian Tag</button>
-		        </div>
-		        <div class="row-actions" style="margin-top: 10px;">
-		          <button class="btn" id="reportBuilderAddCalculatedBtn" type="button">Add Calculated Column</button>
 		        </div>
 		        <div class="table-wrap" style="margin-top: 10px;">
 		          <table class="table report-columns-table">

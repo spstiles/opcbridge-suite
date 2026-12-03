@@ -250,7 +250,9 @@ function validate_report(array $report): array
         $column['visible'] = ($column['visible'] ?? true) !== false;
         $column['sheet_column'] = $validColumn($column['sheet_column'] ?? '');
         $source = (string)($column['source'] ?? 'historian');
-        if ($source === 'calculated') {
+        if ($source === 'empty') {
+            $column['heading'] = (string)($column['heading'] ?? '');
+        } elseif ($source === 'calculated') {
             $expression = trim((string)($column['expression'] ?? ''));
             if ($expression === '') fail("Report '{$id}' calculated column {$index} requires a formula");
             $column['expression'] = $expression;
@@ -1011,7 +1013,7 @@ function build_rows(
         $timestamps = [];
         $truncated = false;
         foreach ($report['columns'] as $column) {
-            if (($column['source'] ?? '') === 'calculated') {
+            if (in_array($column['source'] ?? '', ['calculated', 'empty'], true)) {
                 $series[] = [];
                 $companionSeries[] = [];
                 continue;
@@ -1051,7 +1053,7 @@ function build_rows(
     }
     $series = [];
     foreach ($report['columns'] as $column) {
-        $series[] = ($column['source'] ?? '') === 'calculated'
+        $series[] = in_array($column['source'] ?? '', ['calculated', 'empty'], true)
             ? []
             : (($column['source'] ?? 'historian') === 'database'
             ? database_daily_values($loggerUrl, $column, $start, $end, $timezone, $group)
@@ -1407,6 +1409,7 @@ function write_spreadsheet(
     if ($includeHeaderRow) {
         $sheet->setCellValue("{$firstColumn}{$tableStartRow}", $timeHeading);
         foreach ($report['columns'] as $index => $column) {
+            if (($column['source'] ?? '') === 'empty' && $column['heading'] === '') continue;
             $columnLetter = \PhpOffice\PhpSpreadsheet\Cell\Coordinate::stringFromColumnIndex($columnIndexes[$index]);
             $sheet->setCellValue("{$columnLetter}{$tableStartRow}", (string)($column['heading'] ?? $column['tag_name']));
         }

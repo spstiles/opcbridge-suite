@@ -8948,12 +8948,15 @@ function renderPublishedReportPreview(preview) {
     ? 'Time' : (preview.group_by === 'month' ? 'Month' : 'Date');
   if (headerRows) {
     put(tableRow, tableColumn, periodHeading, previewClass('layout-heading'));
-    columns.forEach((column, index) => put(tableRow, placements[index], String(column.heading || ''), previewClass('layout-heading')));
+    columns.forEach((column, index) => {
+      if (column.source !== 'empty' || column.heading) put(tableRow, placements[index], String(column.heading || ''), previewClass('layout-heading'));
+    });
   }
   (preview.rows || []).forEach((row, rowIndex) => {
     const outputRow = tableRow + headerRows + rowIndex;
     put(outputRow, tableColumn, String(row.display_date ?? row.date ?? ''), previewClass('layout-data'));
     (row.values || []).forEach((value, index) => {
+      if (columns[index]?.source === 'empty') return;
       const precision = columns[index]?.precision ?? 2;
       const text = value === null || value === undefined ? '—' : Number(value).toLocaleString(undefined, {
         minimumFractionDigits: precision,
@@ -10017,7 +10020,7 @@ function renderReportBuilderLayout() {
   state.reportBuilderColumns.filter((column) => column.visible !== false).forEach((column, visibleIndex) => {
     const tr = document.createElement('tr');
     const heading = document.createElement('td');
-    heading.textContent = String(column.heading || column.id || `Column ${visibleIndex + 1}`);
+    heading.textContent = String(column.heading || (column.source === 'empty' ? 'Empty Column' : `Column ${visibleIndex + 1}`));
     const placement = document.createElement('td');
     const input = document.createElement('input');
     input.type = 'text';
@@ -10173,7 +10176,9 @@ function renderReportBuilderLayoutPreview() {
   });
   if (headerRows) {
     put(tableRow, tableColumn, 'Date', 'layout-heading');
-    visibleColumns.forEach((column, index) => put(tableRow, placements[index], String(column.heading || column.id || ''), 'layout-heading'));
+    visibleColumns.forEach((column, index) => {
+      if (column.source !== 'empty' || column.heading) put(tableRow, placements[index], String(column.heading || column.id || ''), 'layout-heading');
+    });
   }
   for (let rowOffset = 1; rowOffset <= sampleRows; rowOffset++) {
     const outputRow = tableRow + headerRows + rowOffset - 1;
@@ -10194,6 +10199,7 @@ function renderReportBuilderLayoutPreview() {
     };
     put(outputRow, tableColumn, samples[format] || automatic, 'layout-data');
     visibleColumns.forEach((column, index) => {
+      if (column.source === 'empty') return;
       const precision = Math.max(0, Math.min(10, Math.trunc(Number(column.precision ?? 2))));
       put(outputRow, placements[index], (100 * rowOffset + index + 0.25).toFixed(precision), 'layout-data');
     });
@@ -10706,7 +10712,8 @@ function renderReportBuilderColumns() {
       });
       connection.appendChild(select);
     } else {
-      connection.textContent = column.source === 'calculated' ? 'Calculated' : String(column.connection_id || '');
+      connection.textContent = column.source === 'empty' ? 'Empty'
+        : column.source === 'calculated' ? 'Calculated' : String(column.connection_id || '');
     }
     const tag = document.createElement('td');
     if (column.source === 'calculated') {
@@ -10782,7 +10789,7 @@ function renderReportBuilderColumns() {
       renderReportBuilderColumns();
     });
     if (column.source === 'calculated') calculationCell.textContent = 'Formula';
-    else calculationCell.appendChild(calculation);
+    else if (column.source !== 'empty') calculationCell.appendChild(calculation);
     const multiplierCell = document.createElement('td');
     const multiplier = document.createElement('input');
     multiplier.type = 'number';
@@ -10793,7 +10800,7 @@ function renderReportBuilderColumns() {
       const value = Number(multiplier.value);
       column.multiplier = Number.isFinite(value) ? value : 1;
     });
-    if (column.source === 'calculated' || column.field_type === 'text') multiplierCell.textContent = '—';
+    if (column.source === 'calculated' || column.source === 'empty' || column.field_type === 'text') multiplierCell.textContent = '—';
     else multiplierCell.appendChild(multiplier);
     const precisionCell = document.createElement('td');
     const precision = document.createElement('input');
@@ -10803,7 +10810,7 @@ function renderReportBuilderColumns() {
     precision.style.width = '72px';
     precision.value = String(column.precision ?? 2);
     precision.addEventListener('input', () => { column.precision = Math.max(0, Math.min(10, Number(precision.value) || 0)); });
-    if (column.source === 'database' && column.field_type === 'text') precisionCell.textContent = '—';
+    if (column.source === 'empty' || (column.source === 'database' && column.field_type === 'text')) precisionCell.textContent = '—';
     else precisionCell.appendChild(precision);
     const visibleCell = document.createElement('td');
     visibleCell.style.textAlign = 'center';
@@ -11141,7 +11148,8 @@ function renderReportBuilderPreview(preview) {
     const cells = [row.display_date ?? row.date, ...(row.values || [])];
     cells.forEach((value, index) => {
       const td = document.createElement('td');
-      if (value === null || value === undefined) td.textContent = '—';
+      if (preview.columns?.[index - 1]?.source === 'empty') td.textContent = '';
+      else if (value === null || value === undefined) td.textContent = '—';
       else if (index > 0) td.textContent = Number(value).toLocaleString(undefined, {
         minimumFractionDigits: preview.columns?.[index - 1]?.precision ?? 0,
         maximumFractionDigits: preview.columns?.[index - 1]?.precision ?? 2
@@ -11481,6 +11489,17 @@ function wireReportBuilderUi() {
     });
     renderReportBuilderColumns();
   });
+  function addReportBuilderColumn(column) {
+    state.reportBuilderColumns.push(column);
+    state.reportBuilderSummaries.forEach((summary) => summary.calculations?.push('none'));
+    state.reportBuilderSummaries.forEach((summary) => summary.formulas?.push(''));
+    state.reportBuilderSummaries.forEach((summary) => summary.texts?.push(''));
+    state.reportBuilderSummaries.forEach((summary) => summary.precisions?.push(null));
+    renderReportBuilderColumns();
+  }
+  document.getElementById('reportBuilderAddEmptyColumnBtn')?.addEventListener('click', () => {
+    addReportBuilderColumn({ id: newReportColumnId('empty_column'), heading: '', source: 'empty' });
+  });
   if (els.reportBuilderAddCalculatedBtn) els.reportBuilderAddCalculatedBtn.addEventListener('click', () => {
     const column = {
       id: newReportColumnId('calculated_value'),
@@ -11490,12 +11509,7 @@ function wireReportBuilderUi() {
       precision: 2,
       visible: true
     };
-    state.reportBuilderColumns.push(column);
-    state.reportBuilderSummaries.forEach((summary) => summary.calculations?.push('none'));
-    state.reportBuilderSummaries.forEach((summary) => summary.formulas?.push(''));
-    state.reportBuilderSummaries.forEach((summary) => summary.texts?.push(''));
-    state.reportBuilderSummaries.forEach((summary) => summary.precisions?.push(null));
-    renderReportBuilderColumns();
+    addReportBuilderColumn(column);
     openReportFormulaModal(state.reportBuilderColumns.length - 1);
   });
   [els.reportFormulaCloseBtn, els.reportFormulaCancelBtn].forEach((button) => {
