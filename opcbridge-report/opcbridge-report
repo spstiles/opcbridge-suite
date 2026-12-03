@@ -154,7 +154,7 @@ function validate_report(array $report): array
         }
     }
     $placedCells = [];
-    $systemValues = ['report_name', 'report_description', 'period_label', 'start_date', 'end_date', 'generated_at', 'timezone'];
+    $systemValues = ['report_name', 'report_description', 'period_label', 'start_date', 'end_date', 'generated_at', 'timezone', 'row_count'];
     foreach (array_slice($placedInput, 0, 100) as $index => $item) {
         $target = $validRange($item['target'] ?? '');
         $type = (string)($item['type'] ?? 'text');
@@ -1161,6 +1161,7 @@ function calculate_placed_cells(array $report, array $rows, string $periodLabel,
         'start_date' => $start, 'end_date' => $end->modify('-1 second'),
         'generated_at' => new DateTimeImmutable('now', new DateTimeZone((string)($report['timezone'] ?? 'UTC'))),
         'timezone' => (string)($report['timezone'] ?? 'UTC'),
+        'row_count' => count($rows),
     ];
     $result = [];
     foreach (($report['layout']['placed_cells'] ?? []) as $index => $item) {
@@ -1391,7 +1392,9 @@ function write_spreadsheet(
             $sheet->setCellValueExplicit($cell, (string)($placed['value'] ?? ''), \PhpOffice\PhpSpreadsheet\Cell\DataType::TYPE_STRING);
         } else {
             $sheet->setCellValue($cell, $placed['value'] ?? null);
-            if (($placed['type'] ?? '') === 'formula' && is_numeric($placed['value'] ?? null)) {
+            if (($placed['system_value'] ?? '') === 'row_count') {
+                $sheet->getStyle($cell)->getNumberFormat()->setFormatCode('0');
+            } elseif (($placed['type'] ?? '') === 'formula' && is_numeric($placed['value'] ?? null)) {
                 $precision = max(0, min(10, (int)($placed['precision'] ?? 2)));
                 $format = $precision > 0 ? '#,##0.' . str_repeat('0', $precision) : '#,##0';
                 $sheet->getStyle($cell)->getNumberFormat()->setFormatCode($format);

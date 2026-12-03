@@ -1016,7 +1016,7 @@ function normalizeReportDefinition(value, { draft = false } = {}) {
     }
     (Array.isArray(layoutInput.fields) ? layoutInput.fields : []).forEach((field) => placedInput.push({ target: field?.cell, type: 'text', text: field?.text }));
   }
-  const systemValues = new Set(['report_name', 'report_description', 'period_label', 'start_date', 'end_date', 'generated_at', 'timezone']);
+  const systemValues = new Set(['report_name', 'report_description', 'period_label', 'start_date', 'end_date', 'generated_at', 'timezone', 'row_count']);
   const placedCells = placedInput.slice(0, 100).map((item, index) => {
     const target = normalizeSpreadsheetRange(item?.target);
     const type = String(item?.type || 'text');

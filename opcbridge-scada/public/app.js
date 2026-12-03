@@ -10038,7 +10038,8 @@ function renderReportBuilderLayout() {
   const systemOptions = [
     ['report_name', 'Report name'], ['report_description', 'Report description'],
     ['period_label', 'Reporting period'], ['start_date', 'Beginning date'],
-    ['end_date', 'Ending date'], ['generated_at', 'Generated date/time'], ['timezone', 'Report timezone']
+    ['end_date', 'Ending date'], ['generated_at', 'Generated date/time'], ['timezone', 'Report timezone'],
+    ['row_count', 'Number of Rows']
   ];
   state.reportBuilderLayoutPlacedCells.forEach((item, index) => {
     const tr = document.createElement('tr');
@@ -10157,7 +10158,8 @@ function renderReportBuilderLayoutPreview() {
     report_name: String(els.reportBuilderName?.value || 'Report Title'),
     report_description: String(els.reportBuilderDescription?.value || 'Report description'),
     period_label: 'Selected reporting period', start_date: '2026-11-01', end_date: '2026-11-30',
-    generated_at: '2026-11-30 08:30:00', timezone: String(els.reportBuilderTimezone?.value || browserTimezone())
+    generated_at: '2026-11-30 08:30:00', timezone: String(els.reportBuilderTimezone?.value || browserTimezone()),
+    row_count: sampleRows
   };
   state.reportBuilderLayoutPlacedCells.forEach((item) => {
     const target = spreadsheetRangeParts(item.target)?.start;
