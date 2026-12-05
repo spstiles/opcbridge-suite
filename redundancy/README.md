@@ -87,3 +87,40 @@ running a contender.
 
 The lease and recovery timings are lab defaults. The simulated role does not
 grant HMI or PLC control and does not validate fencing.
+
+## Move a test HMI address
+
+Use this mode on an isolated Linux lab with simulated tags. The existing
+HMI is reachable at the test IP while that peer owns it, with the same
+permissions and controls as at its individual address. This mode does not
+fence PLC writes.
+
+1. Reserve an unused IPv4 address on the three VMs' subnet, outside its
+   DHCP range. Do not configure it as a static address on either VM.
+2. On both peers, install `iputils-arping` and stop the earlier
+   `simulate-role` commands with Ctrl+C. Keep all etcd instances running.
+3. Start the following command on both peers. Substitute that peer's
+   member directory and the **same** shared IPv4 address on both.
+
+```sh
+sudo python3 redundancy/lab.py simulate-role /path/to/member-directory --shared-ip 192.0.2.50
+```
+
+4. From the VMware host, open `http://<shared-ip>:3000/`. Use distinguishable
+   HMI content on the two peers so you can tell which one answered.
+5. Stop etcd on the active peer. The address should leave that peer and
+   appear on the other peer after it claims the role. Keep the browser
+   open to see whether it reconnects on its own.
+6. Restart etcd on the former active peer. It should return as standby.
+   Ctrl+C on both role commands ends the shared-IP test.
+
+The contender attaches the address with a four-second Linux kernel lifetime
+and refreshes it only after a quorum-backed read and lease renewal. On a
+clean stop, it removes the address before revoking the lease. If it cannot
+remove the address, it lets the address and lease expire. On acquisition it
+attempts to announce the new IP-to-MAC mapping using gratuitous ARP.
+The VMware network still needs to deliver traffic for the shared address.
+
+HMI content and sessions are local to each peer in this test. The shared URL,
+address movement, and browser behavior can be tested independently of screen
+or session replication. Production fencing is a separate milestone.

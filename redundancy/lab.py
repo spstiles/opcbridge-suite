@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bootstrap and inspect a three-member, read-only OPCBridge quorum lab."""
+"""Bootstrap and inspect a three-member OPCBridge redundancy lab."""
 
 import argparse
 import base64
@@ -121,10 +121,14 @@ def status(directory, etcdctl):
     return 0 if has_quorum else 1
 
 
-def simulated_role(directory, etcdctl):
+def simulated_role(directory, etcdctl, shared_ip=None):
     member, request = local_client(directory, etcdctl)
     if member not in MEMBERS[:2]:
         raise ValueError("Run the simulated role on an OPCBridge peer.")
+
+    if shared_ip is not None:
+        from shared_ip import SharedIP
+        shared_ip = SharedIP(shared_ip)
 
     lease = None
     vacant_since = None
@@ -141,10 +145,23 @@ def simulated_role(directory, etcdctl):
         state = (role, active, preferred)
         if state != previous:
             print(json.dumps({"member": member, "simulated_role": role,
-                              "active": active, "preferred": preferred}), flush=True)
+                              "active": active, "preferred": preferred,
+                              **({"shared_ip": shared_ip.address if role == "active" else None}
+                                 if shared_ip else {})}), flush=True)
             previous = state
 
+    def renew(lease_id):
+        started = time.monotonic()
+        renewal = checked("lease", "keep-alive", "--once", f"{lease_id:x}")
+        ttl = int(renewal.get("TTL", 0))
+        if ttl <= 0:
+            raise ConnectionError("Simulated role lease expired.")
+        if shared_ip:
+            shared_ip.refresh(started + ttl - 1)
+
     def revoke(lease_id):
+        if shared_ip and not shared_ip.withdraw():
+            return
         if lease_id is not None:
             try:
                 request("lease", "revoke", f"{lease_id:x}")
@@ -165,14 +182,16 @@ def simulated_role(directory, etcdctl):
                 if owner:
                     vacant_since = None
                     if lease is not None and int(active.get("lease", 0)) == lease:
-                        renewal = checked("lease", "keep-alive", "--once", f"{lease:x}")
-                        if int(renewal.get("TTL", 0)) <= 0:
-                            raise ConnectionError("Simulated role lease expired.")
+                        renew(lease)
                         announce("active", owner, preferred)
                     else:
+                        if shared_ip:
+                            shared_ip.withdraw()
                         lease = None
                         announce("standby", owner, preferred)
                 else:
+                    if shared_ip:
+                        shared_ip.withdraw()
                     lease = None
                     now = time.monotonic()
                     if vacant_since is None:
@@ -188,6 +207,8 @@ def simulated_role(directory, etcdctl):
                             f'put {LAST_ACTIVE_KEY} {member}\n\n\n'
                         )
                         if checked("txn", input_text=transaction).get("succeeded"):
+                            if shared_ip:
+                                renew(lease)
                             announce("active", member, member)
                         else:
                             revoke(lease)
@@ -224,6 +245,8 @@ def main():
     role = commands.add_parser("simulate-role", help="Run the lab-only active role on one peer")
     role.add_argument("directory", type=Path)
     role.add_argument("--etcdctl", default="etcdctl")
+    role.add_argument("--shared-ip", type=ipaddress.IPv4Address,
+                      help="Move an unused IPv4 test address between Linux peers")
     args = parser.parse_args()
     try:
         if args.action == "init":
@@ -239,7 +262,7 @@ def main():
             initialize(args.directory, addresses)
             return 0
         if args.action == "simulate-role":
-            return simulated_role(args.directory, args.etcdctl)
+            return simulated_role(args.directory, args.etcdctl, args.shared_ip)
         return status(args.directory, args.etcdctl)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(getattr(error, "stderr", None) or str(error), file=sys.stderr)
