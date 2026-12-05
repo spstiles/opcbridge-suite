@@ -16,11 +16,10 @@ of any distribution-managed etcd service, since that service can already
 occupy the client port.
 
 On a machine with Python 3 and OpenSSL, run the following with the three
-actual lab IPs substituted. Keep the generated directory outside the checkout.
+actual lab IPs substituted in peer1, peer2, witness order. Keep the generated directory outside the checkout.
 
 ```sh
-python3 redundancy/lab.py init ~/opcbridge-quorum-lab \
-  --peer1 <peer1-ip> --peer2 <peer2-ip> --witness <witness-ip>
+python3 redundancy/lab.py init ~/opcbridge-quorum-lab 192.0.2.11 192.0.2.12 192.0.2.13
 ```
 
 Transfer each member directory to its matching machine over an authenticated

@@ -114,15 +114,26 @@ def main():
     commands = parser.add_subparsers(dest="action", required=True)
     init = commands.add_parser("init", help="Generate a new lab CA and member bundles")
     init.add_argument("directory", type=Path)
+    init.add_argument("addresses", nargs="*", type=ipaddress.IPv4Address,
+                      metavar="IP", help="Addresses in peer1, peer2, witness order")
     for name in MEMBERS:
-        init.add_argument(f"--{name}", required=True, type=ipaddress.IPv4Address)
+        init.add_argument(f"--{name}", type=ipaddress.IPv4Address)
     check = commands.add_parser("status", help="Read local Raft status and test for quorum")
     check.add_argument("directory", type=Path)
     check.add_argument("--etcdctl", default="etcdctl")
     args = parser.parse_args()
     try:
         if args.action == "init":
-            initialize(args.directory, [args.peer1, args.peer2, args.witness])
+            named = [args.peer1, args.peer2, args.witness]
+            if args.addresses:
+                if len(args.addresses) != len(MEMBERS) or any(named):
+                    init.error("Enter three IPs in peer1, peer2, witness order, or use the three named flags.")
+                addresses = args.addresses
+            else:
+                if not all(named):
+                    init.error("Enter three IPs in peer1, peer2, witness order, or use --peer1, --peer2, and --witness.")
+                addresses = named
+            initialize(args.directory, addresses)
             return 0
         return status(args.directory, args.etcdctl)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
