@@ -1,6 +1,7 @@
 const express = require("express");
 const path = require("path");
 const fs = require("fs");
+const { pipeline } = require("node:stream/promises");
 const stripJsonComments = require("strip-json-comments");
 const { convertGraphWorx } = require("./graphworx-import");
 const { convertGraphWorx32 } = require("./graphworx32-import");
@@ -230,42 +231,28 @@ const createScreensRouter = ({ rootDir, legacyScreensDir, imagesDir, audit }) =>
     }
   });
 
+  const sendScreenZip = async (res, filename, baseDir, files) => {
+    const { ZipArchive, default: legacyArchiver } = await import("archiver");
+    const options = { zlib: { level: 9 } };
+    const archive = ZipArchive ? new ZipArchive(options) : legacyArchiver("zip", options);
+
+    for (const relPath of files) {
+      archive.file(path.join(baseDir, relPath), { name: relPath });
+    }
+    // A missing or unreadable screen should fail the download instead of
+    // silently producing a partial ZIP.
+    archive.on("warning", (error) => archive.destroy(error));
+    res.attachment(filename);
+    await Promise.all([pipeline(archive, res), archive.finalize()]);
+  };
+
   router.get("/backup", async (req, res) => {
     try {
       await ensureInitialized();
-      await ensureDir(screensRoot);
-      const filename = buildBackupFilename();
-      res.setHeader("Content-Type", "application/zip");
-      res.setHeader("Content-Disposition", `attachment; filename=\"${filename}\"`);
-
-      let archiver = null;
-      try {
-        // Optional dependency; don't crash the whole server if missing.
-        archiver = require("archiver");
-      } catch {
-        res.status(501).json({ error: "Backup unavailable: missing optional dependency 'archiver'." });
-        return;
-      }
-
-      const archive = archiver("zip", { zlib: { level: 9 } });
-      archive.on("error", (err) => {
-        try {
-          res.status(500).end(String(err));
-        } catch {}
-      });
-      archive.pipe(res);
-
-      // Add all screens preserving paths relative to screensRoot.
       const screens = await listAllScreens(screensRoot);
-      for (const entry of screens) {
-        const relPath = entry.path;
-        const absPath = path.join(screensRoot, relPath);
-        archive.file(absPath, { name: relPath });
-      }
-
-      await archive.finalize();
+      await sendScreenZip(res, buildBackupFilename(), screensRoot, screens.map(({ path }) => path));
     } catch (err) {
-      res.status(500).json({ error: String(err) });
+      if (!res.headersSent && !res.destroyed) res.status(500).json({ error: String(err) });
     }
   });
 
@@ -276,39 +263,43 @@ const createScreensRouter = ({ rootDir, legacyScreensDir, imagesDir, audit }) =>
       if (dir == null) return res.status(400).json({ error: "Bad dir." });
       const absDir = dir ? toAbs(dir) : screensRoot;
       if (!absDir) return res.status(400).json({ error: "Bad dir." });
-      await fsp.access(absDir, fs.constants.R_OK);
 
-      let archiver = null;
-      try {
-        archiver = require("archiver");
-      } catch {
-        res.status(501).json({ error: "Folder download unavailable: missing optional dependency 'archiver'." });
-        return;
-      }
-
-      const filenameBase = dir ? path.basename(dir) : "screens";
-      const filename = `${filenameBase || "screens"}.zip`;
-      res.setHeader("Content-Type", "application/zip");
-      res.setHeader("Content-Disposition", `attachment; filename=\"${filename}\"`);
-
-      const archive = archiver("zip", { zlib: { level: 9 } });
-      archive.on("error", (err) => {
-        try {
-          res.status(500).end(String(err));
-        } catch {}
-      });
-      archive.pipe(res);
-
-      const files = await listScreensUnderDir(screensRoot, dir || "");
-      for (const relPath of files) {
-        const absPath = path.join(absDir, relPath);
-        archive.file(absPath, { name: relPath });
-      }
-
-      await archive.finalize();
+      const files = await listScreensUnderDir(screensRoot, dir);
+      const filename = `${dir ? path.basename(dir) : "screens"}.zip`;
+      await sendScreenZip(res, filename, absDir, files);
     } catch (err) {
-      if (String(err).includes("ENOENT")) return res.status(404).json({ error: "Folder not found." });
+      if (res.headersSent || res.destroyed) return;
+      if (err.code === "ENOENT" || err.code === "ENOTDIR") {
+        return res.status(404).json({ error: "Folder not found." });
+      }
       res.status(500).json({ error: String(err) });
+    }
+  });
+
+  router.post("/files/download", async (req, res) => {
+    const requested = req.body?.paths;
+    if (!Array.isArray(requested) || !requested.length) {
+      return res.status(400).json({ error: "Select at least one screen." });
+    }
+    const paths = new Set();
+    for (const value of requested) {
+      const relPath = typeof value === "string" && normalizeScreenRelPath(value, { defaultExt: "" });
+      if (!relPath || !isScreenFile(relPath)) {
+        return res.status(400).json({ error: "Invalid screen path." });
+      }
+      paths.add(relPath);
+    }
+    try {
+      await ensureInitialized();
+      const available = new Set((await listAllScreens(screensRoot)).map(({ path }) => path));
+      for (const relPath of paths) {
+        if (!available.has(relPath)) {
+          return res.status(404).json({ error: `Screen no longer available: ${relPath}` });
+        }
+      }
+      await sendScreenZip(res, "selected-screens.zip", screensRoot, paths);
+    } catch (err) {
+      if (!res.headersSent && !res.destroyed) res.status(500).json({ error: String(err) });
     }
   });
 

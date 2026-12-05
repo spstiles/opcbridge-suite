@@ -3025,12 +3025,10 @@ const updateScreenFileFooterButtons = () => {
   const isScreens = screenFileSource === "screens";
   const isImages = screenFileSource === "images";
   const multiple = screenFileSelections.size > 1;
-  const canDownload = !multiple && screenFileMode === "manager"
-    && Boolean(screenFileSelected)
-    && (
-      (isScreens && ((screenFileSelected?.kind === "file" && Boolean(screenFileSelected?.path)) || screenFileSelected?.kind === "dir"))
-      || (isImages && screenFileSelected?.kind === "file" && Boolean(screenFileSelected?.name))
-    );
+  const canDownload = screenFileMode === "manager" && (multiple
+    ? isScreens
+    : ((isScreens && ((screenFileSelected?.kind === "file" && Boolean(screenFileSelected?.path)) || screenFileSelected?.kind === "dir"))
+      || (isImages && screenFileSelected?.kind === "file" && Boolean(screenFileSelected?.name))));
   if (screenFileDownloadBtn) screenFileDownloadBtn.disabled = !canDownload;
   const canOpen = !multiple && isScreens && screenFileSelected?.kind === "file" && Boolean(screenFileSelected?.path);
   const canManageFile = screenFileSelected?.kind === "file";
@@ -3467,6 +3465,9 @@ const showScreenFileContextMenu = (clientX, clientY, target) => {
     }
     addItem("Cancel", async () => {});
   } else if (target.kind === "file" && screenFileSelections.size > 1) {
+    if (target.source === "screens") {
+      addItem(`Download ${screenFileSelections.size} selected screens…`, downloadSelectedScreens);
+    }
     addItem(`Delete ${screenFileSelections.size} selected files…`, deleteSelectedScreenFile);
     addItem("Cancel", async () => {});
   } else if (target.kind === "file") {
@@ -3673,6 +3674,33 @@ const createNewUnsavedScreen = () => {
   if (editorFilename) editorFilename.textContent = currentScreenFilename;
   loadJsonc();
   return true;
+};
+
+const downloadSelectedScreens = async () => {
+  if (screenFileMode !== "manager" || screenFileSource !== "screens") return;
+  const paths = [...screenFileSelections.values()].map((entry) => entry.path);
+  if (paths.length < 2) return;
+  try {
+    const response = await fetch("/api/screens/files/download", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ paths })
+    });
+    if (!response.ok) {
+      const error = await response.json().catch(() => null);
+      throw new Error(error?.error || `HTTP ${response.status}`);
+    }
+    const url = URL.createObjectURL(await response.blob());
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "selected-screens.zip";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } catch (error) {
+    showHmiToast(`Could not download selected screens: ${error.message}`, 6000);
+  }
 };
 
 const downloadScreenManagerEntry = (entry = screenFileSelected, source = screenFileSource) => {
@@ -22078,7 +22106,8 @@ function bindScreenManager() {
 
   if (screenFileDownloadBtn) {
     screenFileDownloadBtn.addEventListener("click", () => {
-      downloadScreenManagerEntry();
+      if (screenFileSelections.size > 1) void downloadSelectedScreens();
+      else downloadScreenManagerEntry();
     });
   }
 
