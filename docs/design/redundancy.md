@@ -47,6 +47,9 @@ future shared IP. During isolation tests, keep the active VM able to reach
 the simulated PLC where possible. This tests whether fencing works even
 when losing the cluster network leaves the PLC network reachable.
 
+The [quorum lab](../../redundancy/README.md) uses three standalone etcd
+members to exercise voting over authenticated network connections.
+
 The first VM milestone is installation, enrollment, and read-only visibility
 into membership and election decisions. Test each host reboot, witness loss,
 active loss, and total isolation with staggered recovery. Then test shared IP
