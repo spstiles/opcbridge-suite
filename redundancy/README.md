@@ -56,5 +56,34 @@ The witness can lead Raft. The lab has no OPCBridge active role.
    cannot complete the read and any connected pair can after election settles.
 
 Windows service packaging and the OPCBridge role controller are pending.
-The lab does not validate last-active preference, shared IP takeover, or
-write fencing over the network.
+The quorum probe does not validate shared IP takeover or write fencing.
+
+## Simulate the OPCBridge active role
+
+Use the existing etcd processes and member bundles. Install `etcdctl` on
+both OPCBridge peers. From the checkout on each peer, open a second terminal
+and run this with that peer's member directory:
+
+```sh
+python3 redundancy/lab.py simulate-role /path/to/member-directory
+```
+
+The two simulated contenders share a single etcd key. Each acquisition is
+an atomic transaction that reserves the key under a ten-second lease and
+records the last active peer in a separate persistent key. A peer that
+cannot confirm quorum reports `unavailable`. The nonpreferred peer waits
+five seconds after first seeing a vacant role, giving the last active peer
+an opportunity to return. The witness participates in etcd quorum without
+running a contender.
+
+1. Start both contenders and check that one reports `active` and the other
+   reports `standby`. A fresh lab prefers `peer1`.
+2. Stop etcd on the active peer while leaving its contender running. Check that
+   it reports `unavailable` and the other peer eventually becomes `active`.
+3. Stop all etcd instances and check that neither contender reports `active`.
+   Restart the three etcd instances from their original directories. Check
+   that the last active peer regains the role when both peers return together.
+4. Stop both contenders with Ctrl+C when finished.
+
+The lease and recovery timings are lab defaults. The simulated role does not
+grant HMI or PLC control and does not validate fencing.

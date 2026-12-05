@@ -2,12 +2,14 @@
 """Bootstrap and inspect a three-member, read-only OPCBridge quorum lab."""
 
 import argparse
+import base64
 import ipaddress
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 import uuid
 
 
@@ -15,6 +17,11 @@ MEMBERS = ("peer1", "peer2", "witness")
 PEER_PORT = 2380
 CLIENT_URL = "https://127.0.0.1:2379"
 PROBE_KEY = "/opcbridge/lab/quorum-probe"
+ROLE_PREFIX = "/opcbridge/lab/role/"
+ACTIVE_KEY = ROLE_PREFIX + "active"
+LAST_ACTIVE_KEY = ROLE_PREFIX + "last-active"
+LEASE_SECONDS = 10
+RECOVERY_SECONDS = 5
 
 
 def openssl(*args, directory):
@@ -77,7 +84,7 @@ def initialize(directory, addresses):
     print("Created three member directories. Copy only the matching directory to each VM.")
 
 
-def status(directory, etcdctl):
+def local_client(directory, etcdctl):
     config = json.loads((directory / "etcd.json").read_text(encoding="utf-8"))
     command = [etcdctl, f"--endpoints={config['listen-client-urls']}", "--cacert=ca.crt",
                "--cert=member.crt", "--key=member.key", "--dial-timeout=2s",
@@ -85,10 +92,15 @@ def status(directory, etcdctl):
     env = {key: value for key, value in os.environ.items() if not key.startswith("ETCDCTL_")}
     env["ETCDCTL_API"] = "3"
 
-    def request(*args):
+    def request(*args, input_text=None):
         return subprocess.run([*command, *args], cwd=directory, check=False,
-                              capture_output=True, text=True, env=env, timeout=5)
+                              capture_output=True, text=True, env=env, timeout=5, input=input_text)
 
+    return config["name"], request
+
+
+def status(directory, etcdctl):
+    member, request = local_client(directory, etcdctl)
     # A local status response can contain a stale leader. First require a
     # linearizable read, then sample local status for the current leader ID.
     probe = request("get", PROBE_KEY, "--consistency=l")
@@ -99,7 +111,7 @@ def status(directory, etcdctl):
         if endpoint.returncode == 0:
             status_info = json.loads(endpoint.stdout)[0]["Status"]
     result = {
-        "member": config["name"],
+        "member": member,
         "quorum_read_ok": has_quorum,
         "raft_leader_id": str(status_info["leader"]) if has_quorum and status_info.get("leader") else None,
     }
@@ -107,6 +119,94 @@ def status(directory, etcdctl):
         result["error"] = probe.stderr.strip()
     print(json.dumps(result, indent=2))
     return 0 if has_quorum else 1
+
+
+def simulated_role(directory, etcdctl):
+    member, request = local_client(directory, etcdctl)
+    if member not in MEMBERS[:2]:
+        raise ValueError("Run the simulated role on an OPCBridge peer.")
+
+    lease = None
+    vacant_since = None
+    previous = None
+
+    def checked(*args, input_text=None):
+        result = request(*args, input_text=input_text)
+        if result.returncode:
+            raise ConnectionError(result.stderr.strip())
+        return json.loads(result.stdout)
+
+    def announce(role, active=None, preferred=None):
+        nonlocal previous
+        state = (role, active, preferred)
+        if state != previous:
+            print(json.dumps({"member": member, "simulated_role": role,
+                              "active": active, "preferred": preferred}), flush=True)
+            previous = state
+
+    def revoke(lease_id):
+        if lease_id is not None:
+            try:
+                request("lease", "revoke", f"{lease_id:x}")
+            except subprocess.TimeoutExpired:
+                pass  # The lab lease expires without keepalives.
+
+    try:
+        while True:
+            try:
+                records = {
+                    base64.b64decode(item["key"]).decode(): item
+                    for item in checked("get", ROLE_PREFIX, "--prefix", "--consistency=l").get("kvs", [])
+                }
+                active = records.get(ACTIVE_KEY, {})
+                last = records.get(LAST_ACTIVE_KEY, {})
+                owner = base64.b64decode(active.get("value", "")).decode() or None
+                preferred = base64.b64decode(last.get("value", "")).decode() or MEMBERS[0]
+                if owner:
+                    vacant_since = None
+                    if lease is not None and int(active.get("lease", 0)) == lease:
+                        renewal = checked("lease", "keep-alive", "--once", f"{lease:x}")
+                        if int(renewal.get("TTL", 0)) <= 0:
+                            raise ConnectionError("Simulated role lease expired.")
+                        announce("active", owner, preferred)
+                    else:
+                        lease = None
+                        announce("standby", owner, preferred)
+                else:
+                    lease = None
+                    now = time.monotonic()
+                    if vacant_since is None:
+                        vacant_since = now
+                    if member == preferred or now - vacant_since >= RECOVERY_SECONDS:
+                        grant = checked("lease", "grant", str(LEASE_SECONDS))
+                        lease = int(grant["ID"])
+                        revision = int(last.get("mod_revision", 0))
+                        transaction = (
+                            f'create("{ACTIVE_KEY}") = "0"\n'
+                            f'mod("{LAST_ACTIVE_KEY}") = "{revision}"\n\n'
+                            f'put {ACTIVE_KEY} {member} --lease={lease:x}\n'
+                            f'put {LAST_ACTIVE_KEY} {member}\n\n\n'
+                        )
+                        if checked("txn", input_text=transaction).get("succeeded"):
+                            announce("active", member, member)
+                        else:
+                            revoke(lease)
+                            lease = None
+                            vacant_since = None
+                    else:
+                        announce("waiting", preferred=preferred)
+            except (ConnectionError, subprocess.TimeoutExpired):
+                # Do not renew after a failed read. A fresh transaction is
+                # required to acquire a role after the existing lease is gone.
+                announce("unavailable")
+                revoke(lease)
+                lease = None
+                vacant_since = None
+            time.sleep(1)
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        revoke(lease)
 
 
 def main():
@@ -121,6 +221,9 @@ def main():
     check = commands.add_parser("status", help="Read local Raft status and test for quorum")
     check.add_argument("directory", type=Path)
     check.add_argument("--etcdctl", default="etcdctl")
+    role = commands.add_parser("simulate-role", help="Run the lab-only active role on one peer")
+    role.add_argument("directory", type=Path)
+    role.add_argument("--etcdctl", default="etcdctl")
     args = parser.parse_args()
     try:
         if args.action == "init":
@@ -135,6 +238,8 @@ def main():
                 addresses = named
             initialize(args.directory, addresses)
             return 0
+        if args.action == "simulate-role":
+            return simulated_role(args.directory, args.etcdctl)
         return status(args.directory, args.etcdctl)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(getattr(error, "stderr", None) or str(error), file=sys.stderr)
