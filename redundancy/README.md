@@ -162,13 +162,20 @@ print **Synced**. Rerun the comparison and then switch the active peer to
 verify that the saved label appears there.
 
 The standby polls every three seconds and retrieves saved screen data
-directly from the active peer over mutually authenticated TLS. It checks
-the quorum role and revision before applying a change. If the standby's
-copy differs from the last known revision, it reports a conflict and keeps
-its copy. For this lab use the shared URL for edits and wait for sync
-confirmation before forcing failover.
+directly from the active peer over mutually authenticated TLS. It checks the
+quorum role and revision before applying a change. The agent records matching
+screen revisions in `screen-sync-revisions.json` in the member directory.
+This lets a returning standby catch up after an agent restart. If both
+copies differ and the standby cannot prove its copy is the last matching
+revision, the agent reports a conflict and keeps the standby copy.
 
-This opt-in test handles new and updated screen files after the initial
-baseline. It establishes a new baseline after role changes or agent
-restarts. Catch-up across those boundaries, deletes, images, settings,
-and editor sync status are outside this milestone.
+To test catch-up, wait for **Ready** while the peers still match. Stop the
+standby's sync process or take the standby VM offline, save a label change
+on the active HMI, then restart the standby and its sync process from the
+same member directory. The active peer needs the witness to retain quorum
+while the other peer is offline. Check for **Synced** on the returning peer
+and run the comparison again. First-time catch-up of an existing mismatched
+screen requires a matching baseline, since older agents did not record one.
+
+This opt-in test handles new and updated screen files. Deletes, images,
+settings, and editor sync status are outside this milestone.

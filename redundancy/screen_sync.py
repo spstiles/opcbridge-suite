@@ -2,6 +2,8 @@
 
 import hashlib
 import json
+import os
+import tempfile
 from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
 
@@ -61,6 +63,41 @@ SYNC_PORT = 2381
 SYNC_INTERVAL = 3
 
 
+def load_screen_revisions(path):
+    try:
+        with path.open(encoding="utf-8") as stream:
+            revisions = json.load(stream)
+    except FileNotFoundError:
+        return {}
+    if not isinstance(revisions, dict) or not all(isinstance(value, str) for value in revisions.values()):
+        raise ValueError("Invalid saved screen sync state.")
+    return revisions
+
+
+def save_screen_revisions(path, revisions):
+    fd, temporary = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(revisions, stream, sort_keys=True)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+
+
+def screen_sync_decision(previous, local, remote):
+    if local == remote:
+        return "match"
+    if local == previous:
+        return "copy"
+    return "conflict"
+
+
 def run_screen_sync(directory, port, get_active_role):
     import ssl
     import threading
@@ -76,6 +113,14 @@ def run_screen_sync(directory, port, get_active_role):
     peers = ("peer1", "peer2")
     if member not in peers:
         raise ValueError("Run screen synchronization on the two OPCBridge peers.")
+    state_path = directory / "screen-sync-revisions.json"
+    revisions = load_screen_revisions(state_path)
+
+    def remember(path, digest):
+        if revisions.get(path) != digest:
+            updated = {**revisions, path: digest}
+            save_screen_revisions(state_path, updated)
+            revisions[path] = digest
     other = next(peer for peer in peers if peer != member)
     members = dict(entry.split("=", 1) for entry in config["initial-cluster"].split(","))
     host = urlsplit(members[member]).hostname
@@ -171,7 +216,6 @@ def run_screen_sync(directory, port, get_active_role):
         server.socket = tls.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
-        baseline = None
         epoch = None
         previous = None
 
@@ -191,32 +235,30 @@ def run_screen_sync(directory, port, get_active_role):
                         if payload["revision"] != role[1]:
                             raise ValueError("Active role changed")
                         current = payload["data"]
+                        for path, digest in current.items():
+                            existing = local_digest(path)
+                            decision = screen_sync_decision(revisions.get(path), existing, digest)
+                            if decision == "match":
+                                remember(path, digest)
+                                continue
+                            if decision == "conflict":
+                                announce(f"Conflict: {path} differs from the last matching revision. Keeping the standby copy.")
+                                continue
+                            payload = request(client, remote_url + file_path(path))
+                            raw = screen_content(payload["data"], path)
+                            if (
+                                payload["revision"] != role[1]
+                                or hashlib.sha256(raw.encode("utf-8")).hexdigest() != digest
+                                or local_digest(path) != existing
+                                or get_active_role() != role
+                            ):
+                                raise ValueError("Active role or screen changed")
+                            request(local, local_url + file_path(path), json.dumps({"raw": raw}).encode())
+                            remember(path, digest)
+                            announce(f"Synced {path} from {other}")
                         if role != epoch:
-                            baseline = current.copy()
                             epoch = role
                             announce(f"Ready: following saves from {other}")
-                        else:
-                            for path, digest in current.items():
-                                if baseline.get(path) == digest:
-                                    continue
-                                payload = request(client, remote_url + file_path(path))
-                                raw = screen_content(payload["data"], path)
-                                if (
-                                    payload["revision"] != role[1]
-                                    or hashlib.sha256(raw.encode("utf-8")).hexdigest() != digest
-                                    or get_active_role() != role
-                                ):
-                                    raise ValueError("Active role or source screen changed")
-                                existing = local_digest(path)
-                                if existing != digest:
-                                    if existing is not None and existing != baseline.get(path):
-                                        announce(f"Conflict: {path} changed on the standby. Keeping its copy.")
-                                        continue
-                                    if get_active_role() != role:
-                                        raise ValueError("Active role changed")
-                                    request(local, local_url + file_path(path), json.dumps({"raw": raw}).encode())
-                                baseline[path] = digest
-                                announce(f"Synced {path} from {other}")
                     elif role and role[0] == member:
                         epoch = None
                         announce("Active: serving saved screens to the standby")
