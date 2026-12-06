@@ -28678,6 +28678,7 @@ function setAlarmRuntimeWarningUi(text) {
 }
 
 function computeAlarmRuntimeWarning(alarmsStatus) {
+  if (alarmsStatus?.unavailable) return "Alarm runtime is unavailable.";
   const cfgAlarms = Array.isArray(state.alarmsConfig?.alarms) ? state.alarmsConfig.alarms.length : 0;
   const subCount = Number(alarmsStatus?.config?.subscription_key_count || 0);
   const stale = Boolean(alarmsStatus?.opcbridge?.feed_stale);
@@ -28732,22 +28733,35 @@ async function refreshAlarmsRuntimeViews({ renderTree = true } = {}) {
   }
 }
 
+let alarmStatusRefresh = null;
+
+function refreshAlarmStatus() {
+  if (alarmStatusRefresh) return alarmStatusRefresh;
+  alarmStatusRefresh = apiGet('/api/alarms/alarm/api/status')
+    .catch(err => ({ ok: false, unavailable: true, error: String(err.message || err) }))
+    .then(status => {
+      state.alarmsStatusLast = status;
+      renderJson(els.alarmsStatusJson, status);
+      renderAlarmsSchemaStatus(status);
+      setAlarmRuntimeWarningUi(computeAlarmRuntimeWarning(status));
+    })
+    .finally(() => { alarmStatusRefresh = null; });
+  return alarmStatusRefresh;
+}
+
 async function refreshAll() {
   const started = Date.now();
   try {
-    const [health, metrics, alarmsStatus, reloadStatus] = await Promise.all([
+    void refreshAlarmStatus();
+    const [health, metrics, reloadStatus] = await Promise.all([
       loadOpcbridgeHealth(),
       loadOpcbridgeMetrics().catch(() => null),
-      apiGet('/api/alarms/alarm/api/status'),
       apiGet('/api/opcbridge/reload/status').catch(() => null)
     ]);
 
     renderOverviewHealth(health, metrics);
     renderRuntimeRebuildStatus(reloadStatus);
     renderJson(els.healthJson, health);
-    renderJson(els.alarmsStatusJson, alarmsStatus);
-    state.alarmsStatusLast = alarmsStatus;
-    renderAlarmsSchemaStatus(alarmsStatus);
 
     const tags = await loadVisibleLiveTags();
     renderLiveTags(tags);
@@ -28772,7 +28786,7 @@ try {
   // ignore
 }
 
-setAlarmRuntimeWarningUi(computeAlarmRuntimeWarning(alarmsStatus));
+setAlarmRuntimeWarningUi(computeAlarmRuntimeWarning(state.alarmsStatusLast));
 
 // If the user is browsing alarms/events in Workspace, refresh that view.
 const sid = String(state.selectedNodeId || '');
@@ -28794,7 +28808,7 @@ if (isPanelActive('tab-alarms_events') && !isAlarmsEventsPropertiesEditorOpen())
     const overall = String(health?.status || 'unknown');
     const elapsed = Date.now() - started;
     if (els.statusLine) {
-      els.statusLine.innerHTML = `OPCBridge: ${badge(overall)} · alarms: <span class="badge ok">${alarmsStatus?.ok ? 'ok' : 'bad'}</span> · refresh ${elapsed}ms`;
+      els.statusLine.innerHTML = `OPCBridge: ${badge(overall)} · alarms: ${badge(state.alarmsStatusLast?.unavailable ? 'unavailable' : state.alarmsStatusLast?.ok ? 'ok' : 'unknown')} · refresh ${elapsed}ms`;
     }
   } catch (err) {
     if (els.statusLine) els.statusLine.textContent = `Refresh pending: ${err.message}`;
@@ -28854,22 +28868,18 @@ async function refreshVisible() {
   state.refreshVisibleInFlight = true;
   const started = Date.now();
   try {
-    const [health, metrics, alarmsStatus, reloadStatus] = await Promise.all([
+    void refreshAlarmStatus();
+    const [health, metrics, reloadStatus] = await Promise.all([
       loadOpcbridgeHealth(),
       loadOpcbridgeMetrics().catch(() => null),
-      apiGet('/api/alarms/alarm/api/status'),
       apiGet('/api/opcbridge/reload/status').catch(() => null)
     ]);
 
     // Baseline render (safe even if tab not visible).
     renderJson(els.healthJson, health);
-    renderJson(els.alarmsStatusJson, alarmsStatus);
-    state.alarmsStatusLast = alarmsStatus;
     renderRuntimeRebuildStatus(reloadStatus);
-    renderAlarmsSchemaStatus(alarmsStatus);
     renderOverviewHealth(health, metrics);
     if (isPanelActive('tab-overview')) refreshComponentVersions().catch(() => {});
-    setAlarmRuntimeWarningUi(computeAlarmRuntimeWarning(alarmsStatus));
 
     const wantLiveTags = document.visibilityState !== 'hidden' && isPanelActive('tab-workspace');
     if (wantLiveTags) {
@@ -28894,7 +28904,7 @@ async function refreshVisible() {
 
       // Keep alarms config fresh for Alarms & Events editing (and runtime warning accuracy).
       try { await loadOpcbridgeAlarmsConfig(); } catch { /* ignore */ }
-      setAlarmRuntimeWarningUi(computeAlarmRuntimeWarning(alarmsStatus));
+      setAlarmRuntimeWarningUi(computeAlarmRuntimeWarning(state.alarmsStatusLast));
 
       // Keep the Alarms & Events child status columns live while the tab is open.
       // Do not repaint over an active properties edit form.
@@ -28917,7 +28927,7 @@ async function refreshVisible() {
     const overall = String(health?.status || 'unknown');
     const elapsed = Date.now() - started;
     if (els.statusLine) {
-      els.statusLine.innerHTML = `OPCBridge: ${badge(overall)} · alarms: <span class="badge ok">${alarmsStatus?.ok ? 'ok' : 'bad'}</span> · refresh ${elapsed}ms`;
+      els.statusLine.innerHTML = `OPCBridge: ${badge(overall)} · alarms: ${badge(state.alarmsStatusLast?.unavailable ? 'unavailable' : state.alarmsStatusLast?.ok ? 'ok' : 'unknown')} · refresh ${elapsed}ms`;
     }
   } catch (err) {
     if (els.statusLine) els.statusLine.textContent = `Refresh pending: ${err.message}`;

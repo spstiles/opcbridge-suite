@@ -85,3 +85,44 @@ test('tab entry and explicit refresh preserve unsaved configuration', async () =
   assert.equal(h.calls.tags, 0);
   assert.equal(h.calls.connections, 0);
 });
+
+test('Health and Live Tags refresh while the optional alarm endpoint is unavailable', async () => {
+  const healthElement = {};
+  const alarmsElement = {};
+  let rejectAlarm;
+  let finishCore;
+  const alarmRequest = new Promise((_, reject) => { rejectAlarm = reject; });
+  const liveRendered = new Promise(resolve => { finishCore = resolve; });
+  const state = {};
+  const context = vm.createContext({
+    state,
+    document: { visibilityState: 'visible' },
+    els: { healthJson: healthElement, alarmsStatusJson: alarmsElement },
+    apiGet: path => path.startsWith('/api/alarms/') ? alarmRequest : Promise.resolve({}),
+    loadOpcbridgeHealth: async () => ({ status: 'ok' }),
+    loadOpcbridgeMetrics: async () => ({}),
+    loadVisibleLiveTags: async () => [{ name: 'Example', value: 42 }],
+    renderJson: (element, value) => { element.value = value; },
+    renderLiveTags: finishCore,
+    renderRuntimeRebuildStatus() {},
+    renderOverviewHealth() {},
+    renderAlarmsSchemaStatus() {},
+    setAlarmRuntimeWarningUi() {},
+    computeAlarmRuntimeWarning: () => '',
+    isPanelActive: id => id === 'tab-workspace'
+  });
+  const alarmsStart = source.indexOf('let alarmStatusRefresh =');
+  const visibleStart = source.indexOf('async function refreshVisible()');
+  vm.runInContext(source.slice(alarmsStart, source.indexOf('async function refreshAll()', alarmsStart)), context);
+  vm.runInContext(source.slice(visibleStart, source.indexOf('async function loadBootstrapConfig()', visibleStart)), context);
+  const refresh = context.refreshVisible();
+  await refresh;
+  assert.equal(healthElement.value.status, 'ok');
+  assert.equal((await liveRendered)[0].value, 42);
+
+  const alarmRefresh = context.refreshAlarmStatus();
+  rejectAlarm(new Error('Alarm service unavailable'));
+  await alarmRefresh;
+  assert.equal(alarmsElement.value.unavailable, true);
+  assert.equal(alarmsElement.value.error, 'Alarm service unavailable');
+});
