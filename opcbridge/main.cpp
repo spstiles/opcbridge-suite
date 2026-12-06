@@ -13276,6 +13276,7 @@ bool init_opcua_server(uint16_t port, std::vector<DriverContext> &drivers,
             UA_NodeId legacyReporterSysId = ua_add_folder(server, systemId, "Reporter");
             UA_NodeId historianSysId = ua_add_folder(server, systemId, "Historian");
             UA_NodeId logicSysId = ua_add_folder(server, systemId, "Logic");
+            UA_NodeId redundancySysId = ua_add_folder(server, systemId, "Redundancy");
             UA_NodeId mqttSysId = ua_add_folder(server, systemId, "MQTT");
             UA_NodeId opcuaSysId = ua_add_folder(server, systemId, "OpcUa");
             UA_NodeId connectionsSysId = ua_add_folder(server, systemId, "Connections");
@@ -13416,6 +13417,12 @@ bool init_opcua_server(uint16_t port, std::vector<DriverContext> &drivers,
                     } else {
                         ua_add_system_variable(server, logicSysId, systemBindings, logicRow.name, logicRow.datatype, logicRow.value);
                     }
+                }
+            }
+
+            if (!UA_NodeId_isNull(&redundancySysId)) {
+                for (const auto &row : collect_redundancy_system_tags()) {
+                    ua_add_system_variable(server, redundancySysId, systemBindings, row.name, row.datatype, row.value);
                 }
             }
 
@@ -13900,6 +13907,9 @@ static void update_system_opcua_values(std::vector<DriverContext> &drivers,
     }
     for (const auto &logicRow : collect_logic_system_tags()) {
         ua_write_system_value(logicRow.name, logicRow.value);
+    }
+    for (const auto &row : collect_redundancy_system_tags()) {
+        ua_write_system_value(row.name, row.value);
     }
     for (const auto &mqttRow : collect_mqtt_system_tags(g_mqtt != nullptr)) {
         ua_write_system_value(mqttRow.name, mqttRow.value);
@@ -23799,6 +23809,7 @@ window.addEventListener("load", startAutoRefresh);
                         const auto reporterRows = collect_reporter_system_tags();
                         const auto historianRows = collect_historian_system_tags();
                         const auto logicRows = collect_logic_system_tags();
+                        const auto redundancyRows = collect_redundancy_system_tags();
                         const auto mqttRows = collect_mqtt_system_tags(mqttMode);
                         ReloadState reloadCopy;
                         {
@@ -23856,7 +23867,7 @@ window.addEventListener("load", startAutoRefresh);
 		                    root["total"] = rootTotal;
 		                    {
 		                        json sys;
-		                        sys["total"] = 4 + static_cast<int>(clockRows.size()) + static_cast<int>(hostRows.size()) + static_cast<int>(alarmRows.size()) + static_cast<int>(reporterRows.size()) + static_cast<int>(historianRows.size()) + static_cast<int>(logicRows.size()) + static_cast<int>(mqttRows.size()) + static_cast<int>(opcuaSyncRows.size()) + static_cast<int>(drivers.size()) * 20;
+		                        sys["total"] = 4 + static_cast<int>(clockRows.size()) + static_cast<int>(hostRows.size()) + static_cast<int>(alarmRows.size()) + static_cast<int>(reporterRows.size()) + static_cast<int>(historianRows.size()) + static_cast<int>(logicRows.size()) + static_cast<int>(redundancyRows.size()) + static_cast<int>(mqttRows.size()) + static_cast<int>(opcuaSyncRows.size()) + static_cast<int>(drivers.size()) * 20;
 		                        sys["with_snapshot"] = sys["total"];
 		                        sys["good"] = sys["total"];
 		                        sys["bad"] = 0;
@@ -24010,6 +24021,7 @@ window.addEventListener("load", startAutoRefresh);
                         const auto reporterRows = collect_reporter_system_tags();
                         const auto historianRows = collect_historian_system_tags();
                         const auto logicRows = collect_logic_system_tags();
+                        const auto redundancyRows = collect_redundancy_system_tags();
                         const auto mqttRows = collect_mqtt_system_tags(mqttMode);
                         ReloadState reloadCopy;
                         {
@@ -24170,6 +24182,9 @@ window.addEventListener("load", startAutoRefresh);
 									for (const auto &logicRow : logicRows) {
 										addSystemRow(logicRow.name, logicRow.datatype, logicRow.value);
 									}
+                                    for (const auto &row : redundancyRows) {
+                                        addSystemRow(row.name, row.datatype, row.value);
+                                    }
 									for (const auto &mqttRow : mqttRows) {
 										addSystemRow(mqttRow.name, mqttRow.datatype, mqttRow.value);
 									}
@@ -24422,6 +24437,7 @@ window.addEventListener("load", startAutoRefresh);
 		                    for (const auto &r : collect_reporter_system_tags()) pushSystemRow(r.name, r.datatype, r.value, ts_ms);
 		                    for (const auto &r : collect_historian_system_tags()) pushSystemRow(r.name, r.datatype, r.value, ts_ms);
 		                    for (const auto &r : collect_logic_system_tags()) pushSystemRow(r.name, r.datatype, r.value, ts_ms);
+                            for (const auto &r : collect_redundancy_system_tags()) pushSystemRow(r.name, r.datatype, r.value, ts_ms);
 		                    for (const auto &r : collect_mqtt_system_tags(mqttMode)) pushSystemRow(r.name, r.datatype, r.value, ts_ms);
 		                    for (const auto &r : collect_opcua_sync_system_tags(
 		                        reloadCopy,
@@ -32025,6 +32041,7 @@ window.addEventListener("load", startAutoRefresh);
 	                        appendRows(collect_reporter_system_tags());
 	                        appendRows(collect_historian_system_tags());
 	                        appendRows(collect_logic_system_tags());
+                            appendRows(collect_redundancy_system_tags());
 	                        appendRows(collect_mqtt_system_tags(mqttMode));
 	                        appendRows(collect_opcua_sync_system_tags(
 	                            reloadCopy,
