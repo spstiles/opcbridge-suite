@@ -26726,6 +26726,7 @@ function buildTree() {
       makeSystemGroup('system:opcua', 'OPC UA', 'System/OpcUa/', [
         makeSystemGroup('system:opcua:sync', 'Sync', 'System/OpcUa/Sync/')
       ]),
+      makeSystemGroup('system:redundancy', 'Redundancy', 'System/Redundancy/'),
       makeSystemGroup('system:reporter', 'Logger', 'System/Logger/', [
         makeSystemGroup('system:reporter:data_checks', 'Data Checks', 'System/Logger/DataChecks/', reporterCheckChildren),
         makeSystemGroup('system:reporter:databases', 'Databases', 'System/Logger/Databases/', reporterDatabaseChildren)
