@@ -250,6 +250,10 @@ def main():
     compare = commands.add_parser("compare-screens", help="Compare saved screens on both HMI peers")
     compare.add_argument("directory", type=Path, help="Any existing lab member directory")
     compare.add_argument("--port", type=int, default=3000, help="HMI port on both peers")
+    sync = commands.add_parser("sync-screens", help="Follow active peer screen saves in the lab")
+    sync.add_argument("directory", type=Path)
+    sync.add_argument("--port", type=int, default=3000, help="Local HMI port")
+    sync.add_argument("--etcdctl", default="etcdctl")
     args = parser.parse_args()
     try:
         if args.action == "init":
@@ -269,6 +273,24 @@ def main():
         if args.action == "compare-screens":
             from screen_sync import compare_screens
             return compare_screens(args.directory, args.port)
+        if args.action == "sync-screens":
+            from screen_sync import run_screen_sync
+            _, request = local_client(args.directory, args.etcdctl)
+
+            def get_active_role():
+                try:
+                    result = request("get", ACTIVE_KEY, "--consistency=l")
+                except subprocess.TimeoutExpired:
+                    return None
+                if result.returncode:
+                    return None
+                rows = json.loads(result.stdout).get("kvs", [])
+                if not rows:
+                    return None
+                row = rows[0]
+                return base64.b64decode(row["value"]).decode(), row["mod_revision"]
+
+            return run_screen_sync(args.directory, args.port, get_active_role)
         return status(args.directory, args.etcdctl)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(getattr(error, "stderr", None) or str(error), file=sys.stderr)

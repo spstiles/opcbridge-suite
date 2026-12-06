@@ -140,3 +140,35 @@ An unavailable peer produces an error instead of appearing to have no
 screens. The command does not download certificates, change screens, or
 copy HMI settings or images. It uses the existing HTTP screen API on the
 isolated lab network and may read large screen files.
+
+## Replicate a screen save in the lab
+
+Keep all etcd members and both role contenders running. Allow TCP 2381
+between the two peers on the isolated lab network. The witness needs no
+screen sync process or additional port.
+
+Start the sync command from the checkout on **both** peers in a separate
+terminal. Use each peer's existing bundle directory. No `sudo` is needed
+when your account can read the member key.
+
+```sh
+python3 redundancy/lab.py sync-screens /path/to/member-directory
+```
+
+First confirm both peers have the same starting screens with
+`compare-screens`. Wait for the standby's **Ready** message. Then edit and
+save a label on the active HMI through the shared URL. The standby should
+print **Synced**. Rerun the comparison and then switch the active peer to
+verify that the saved label appears there.
+
+The standby polls every three seconds and retrieves saved screen data
+directly from the active peer over mutually authenticated TLS. It checks
+the quorum role and revision before applying a change. If the standby's
+copy differs from the last known revision, it reports a conflict and keeps
+its copy. For this lab use the shared URL for edits and wait for sync
+confirmation before forcing failover.
+
+This opt-in test handles new and updated screen files after the initial
+baseline. It establishes a new baseline after role changes or agent
+restarts. Catch-up across those boundaries, deletes, images, settings,
+and editor sync status are outside this milestone.
