@@ -60,6 +60,7 @@ def compare_screens(directory, port):
 
 
 SYNC_PORT = 2381
+STATUS_PORT = 2382
 SYNC_INTERVAL = 3
 
 
@@ -98,7 +99,7 @@ def screen_sync_decision(previous, local, remote):
     return "conflict"
 
 
-def run_screen_sync(directory, port, get_active_role):
+def run_screen_sync(directory, port, get_active_role, status_port=STATUS_PORT):
     import ssl
     import threading
     import time
@@ -169,10 +170,49 @@ def run_screen_sync(directory, port, get_active_role):
             connection.settimeout(6)
             return connection, address
 
-    class ScreenSource(BaseHTTPRequestHandler):
+    class StatusHandler(BaseHTTPRequestHandler):
         def log_message(self, *_args):
             pass
 
+        def reply(self, payload):
+            body = json.dumps(payload).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def status_request(self, route):
+            query = parse_qs(route.query)
+            path = query.get("path", [""])[0]
+            digest = query.get("revision", [""])[0]
+            if not path or len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
+                raise ValueError("Invalid screen revision.")
+            return path, digest
+
+    class LocalStatus(StatusHandler):
+        def do_GET(self):
+            route = urlsplit(self.path)
+            if route.path != "/status":
+                self.send_error(404)
+                return
+            try:
+                path, digest = self.status_request(route)
+                role = get_active_role()
+                if not role or role[0] != member:
+                    self.reply({"state": "unavailable"})
+                    return
+                if local_digest(path) != digest:
+                    self.reply({"state": "superseded"})
+                    return
+                query = urlencode({"path": path, "revision": digest})
+                peer_result = request(client, remote_url + "/status?" + query)
+                verified = peer_result.get("revision") == role[1] and get_active_role() == role
+                self.reply({"state": peer_result["state"] if verified else "pending"})
+            except (OSError, ValueError, KeyError, TypeError):
+                self.reply({"state": "pending"})
+
+    class ScreenSource(StatusHandler):
         def do_GET(self):
             cert = self.connection.getpeercert()
             names = {value for item in cert.get("subject", ()) for key, value in item if key == "commonName"}
@@ -180,11 +220,23 @@ def run_screen_sync(directory, port, get_active_role):
                 self.send_error(403)
                 return
             route = urlsplit(self.path)
-            if route.path not in ("/api/screens", "/api/screens/file"):
+            if route.path not in ("/api/screens", "/api/screens/file", "/status"):
                 self.send_error(404)
                 return
             try:
                 role = get_active_role()
+                if route.path == "/status":
+                    if not role or role[0] != other:
+                        self.send_error(409, "This peer is not the standby")
+                        return
+                    path, digest = self.status_request(route)
+                    decision = screen_sync_decision(revisions.get(path), local_digest(path), digest)
+                    states = {"match": "synced", "copy": "pending", "conflict": "conflict"}
+                    if get_active_role() != role:
+                        self.send_error(409, "Active role changed")
+                        return
+                    self.reply({"revision": role[1], "state": states[decision]})
+                    return
                 if not role or role[0] != member:
                     self.send_error(409, "This peer is not active")
                     return
@@ -201,21 +253,19 @@ def run_screen_sync(directory, port, get_active_role):
                 if get_active_role() != role:
                     self.send_error(409, "Active role changed")
                     return
-                body = json.dumps({"revision": role[1], "data": payload}).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                self.reply({"revision": role[1], "data": payload})
             except (OSError, ValueError, KeyError, TypeError):
                 self.send_error(503, "Screen source unavailable")
 
     tls = tls_context(ssl.Purpose.CLIENT_AUTH)
     tls.verify_mode = ssl.CERT_REQUIRED
-    with PeerServer((host, SYNC_PORT), ScreenSource) as server:
+    with (
+        PeerServer((host, SYNC_PORT), ScreenSource) as server,
+        PeerServer(("127.0.0.1", status_port), LocalStatus) as status_server,
+    ):
         server.socket = tls.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
-        worker = threading.Thread(target=server.serve_forever, daemon=True)
-        worker.start()
+        for listener in (server, status_server):
+            threading.Thread(target=listener.serve_forever, daemon=True).start()
         epoch = None
         previous = None
 
@@ -270,4 +320,5 @@ def run_screen_sync(directory, port, get_active_role):
         except KeyboardInterrupt:
             return 0
         finally:
+            status_server.shutdown()
             server.shutdown()

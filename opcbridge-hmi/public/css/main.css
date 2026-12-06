@@ -2471,6 +2471,13 @@ body {
 }
 
 /* Make the quick-save button match OPCBridge dashboard "login required" amber. */
+.screen-sync-status {
+    color: var(--text-muted);
+    font-size: 11px;
+    line-height: 1.2;
+    max-width: 130px;
+}
+
 #screenSaveBtn.screen-save-btn.is-visible {
   background: rgba(244,183,64,0.12);
   color: #f4b740;

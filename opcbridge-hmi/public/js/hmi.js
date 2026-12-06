@@ -3697,6 +3697,52 @@ const downloadScreenManagerEntry = (entry = screenFileSelected, source = screenF
   window.location.href = `/api/screens/file/download?path=${encodeURIComponent(relPath)}`;
 };
 
+let screenSyncCheck = null;
+const clearScreenSyncStatus = () => {
+  if (screenSyncCheck) clearTimeout(screenSyncCheck.timer);
+  screenSyncCheck = null;
+  const status = document.getElementById("screenSyncStatus");
+  if (status) {
+    status.hidden = true;
+    status.textContent = "";
+  }
+};
+
+const trackScreenSync = (saved) => {
+  clearScreenSyncStatus();
+  const status = document.getElementById("screenSyncStatus");
+  if (!status || !saved?.revision || !isEditMode || saved.path !== currentScreenPath) return;
+  const check = { path: saved.path, timer: null };
+  screenSyncCheck = check;
+  const query = new URLSearchParams({ path: saved.path, revision: saved.revision });
+  const labels = {
+    pending: "Saved · standby sync pending",
+    synced: "Saved · synced to standby",
+    conflict: "Saved · standby conflict",
+    unavailable: "Saved · sync status unavailable"
+  };
+
+  const poll = async () => {
+    let state = "unavailable";
+    try {
+      const response = await fetch(`/api/screens/sync-status?${query}`, { cache: "no-store" });
+      if (response.ok) ({ state } = await response.json());
+    } catch {
+      // Retry when the HMI is reachable again.
+    }
+    if (screenSyncCheck !== check) return;
+    if (state === "disabled" && !status.hidden) state = "unavailable";
+    if (!isEditMode || check.path !== currentScreenPath || !labels[state]) {
+      clearScreenSyncStatus();
+      return;
+    }
+    if (status.textContent !== labels[state]) status.textContent = labels[state];
+    status.hidden = false;
+    if (state !== "synced" && state !== "conflict") check.timer = setTimeout(poll, 3000);
+  };
+  void poll();
+};
+
 const saveScreenToPath = async (relPath, raw) => {
   const response = await fetch(`/api/screens/file?path=${encodeURIComponent(relPath)}`, {
     method: "PUT",
@@ -3744,6 +3790,7 @@ const saveCurrentScreenAs = async () => {
     hideScreenFileDialog();
     setDirty(false);
     setEditorStatusSafe(`Saved ${currentScreenFilename}.`);
+    trackScreenSync(saved);
   } catch (error) {
     setEditorStatusSafe(`Save failed: ${error.message}`);
   }
@@ -21297,17 +21344,9 @@ const saveJsoncEditor = async () => {
     if (currentScreenObj && currentScreenId) {
       screenCache.set(currentScreenId, currentScreenObj);
     }
-    const rawToSave = getCurrentScreenRawForSave();
-    const response = await fetch(`/api/screens/file?path=${encodeURIComponent(currentScreenPath)}`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ raw: rawToSave })
-    });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    screenSaveSync.notify({ ref: currentScreenId, path: currentScreenPath });
-    invalidateSystemReferenceHealth();
-
+    const saved = await saveScreenToPath(currentScreenPath, getCurrentScreenRawForSave());
     if (editorStatus) editorStatus.textContent = "Saved.";
+    trackScreenSync(saved);
     setDirty(false);
   } catch (error) {
     if (editorStatus) editorStatus.textContent = `Save failed: ${error.message}`;
@@ -21322,6 +21361,7 @@ const reloadJsoncEditor = () => {
 };
 
 function applyScreenSelection(ref, relPath) {
+  if (currentScreenPath !== relPath) clearScreenSyncStatus();
   currentScreenId = String(ref || "").trim();
   currentScreenPath = String(relPath || "").trim();
   currentScreenFilename = currentScreenPath ? pathBasename(currentScreenPath) : (currentScreenId ? `${currentScreenId}.screen` : "untitled.screen");
@@ -22174,6 +22214,7 @@ const setMode = (next) => {
     };
   }
   isEditMode = next;
+  if (!next) clearScreenSyncStatus();
   if (wasEditMode && !next) {
     screenTagStore.clear();
     currentScreenAliasContext = {...currentScreenAliasContext, "$screenTags": screenTagStore.context("main",currentScreenObj)};

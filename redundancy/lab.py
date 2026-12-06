@@ -254,6 +254,7 @@ def main():
     sync.add_argument("directory", type=Path)
     sync.add_argument("--port", type=int, default=3000, help="Local HMI port")
     sync.add_argument("--etcdctl", default="etcdctl")
+    sync.add_argument("--status-port", type=int, default=2382, help="Loopback HMI status port")
     args = parser.parse_args()
     try:
         if args.action == "init":
@@ -290,7 +291,7 @@ def main():
                 row = rows[0]
                 return base64.b64decode(row["value"]).decode(), row["mod_revision"]
 
-            return run_screen_sync(args.directory, args.port, get_active_role)
+            return run_screen_sync(args.directory, args.port, get_active_role, args.status_port)
         return status(args.directory, args.etcdctl)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(getattr(error, "stderr", None) or str(error), file=sys.stderr)

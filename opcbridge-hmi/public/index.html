@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="dark" />
   <title>OPCBridge HMI</title>
   <link rel="icon" href="/favicon.svg?v=20260510" type="image/svg+xml" />
-  <link rel="stylesheet" href="/css/main.css?v=0.2.70-menu-scroll" />
+  <link rel="stylesheet" href="/css/main.css?v=0.2.70-screen-sync-status" />
 </head>
 <body>
   <!-- Hidden select to maintain screen list state -->
@@ -159,6 +159,7 @@
       </div>
       <button class="toolbar-btn" type="button" data-refresh-tag-catalog title="Reload tags and connections from OPCBridge">Refresh Tags</button>
       <button id="screenSaveBtn" class="screen-save-btn toolbar-btn" type="button">Save</button>
+      <span id="screenSyncStatus" class="screen-sync-status" role="status" hidden></span>
       <button id="snapToggleBtn" class="toolbar-btn" type="button" title="Toggle snap to grid">Snap</button>
       <button id="groupToggleBtn" class="toolbar-btn" type="button" title="Group selected items">Group</button>
       <a id="svgLabBtn" class="toolbar-btn" href="svg-lab.html">SVG Lab</a>
@@ -3195,6 +3196,6 @@
       <script src="/js/trend.js"></script>
       <script src="/js/object-tree.js"></script>
       <script src="/js/screen-save-sync.js"></script>
-	  <script src="/js/hmi.js?v=0.2.70-startup-default-config"></script>
+	  <script src="/js/hmi.js?v=0.2.70-screen-sync-status"></script>
 	</body>
 	</html>

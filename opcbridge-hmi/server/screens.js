@@ -1,6 +1,7 @@
 const express = require("express");
 const path = require("path");
 const fs = require("fs");
+const { createHash } = require("node:crypto");
 const stripJsonComments = require("strip-json-comments");
 const { convertGraphWorx } = require("./graphworx-import");
 const { convertGraphWorx32 } = require("./graphworx32-import");
@@ -399,6 +400,27 @@ const createScreensRouter = ({ rootDir, legacyScreensDir, imagesDir, audit }) =>
     }
   });
 
+  router.get("/sync-status", async (req, res) => {
+    const relPath = normalizeScreenRelPath(req.query?.path, { defaultExt: "" });
+    const revision = String(req.query?.revision || "");
+    if (!relPath || !isScreenFile(relPath) || !/^[a-f0-9]{64}$/.test(revision)) {
+      return res.status(400).json({ error: "Invalid screen revision." });
+    }
+    res.setHeader("Cache-Control", "no-store");
+    const query = new URLSearchParams({ path: relPath, revision });
+    try {
+      const response = await fetch(`http://127.0.0.1:2382/status?${query}`, {
+        signal: AbortSignal.timeout(8000),
+        redirect: "error"
+      });
+      const { state } = response.ok ? await response.json() : {};
+      const states = ["pending", "synced", "conflict", "unavailable", "superseded"];
+      res.json({ state: states.includes(state) ? state : "unavailable" });
+    } catch (error) {
+      res.json({ state: error.cause?.code === "ECONNREFUSED" ? "disabled" : "unavailable" });
+    }
+  });
+
   router.put("/file", async (req, res) => {
     try {
       await ensureInitialized();
@@ -414,7 +436,8 @@ const createScreensRouter = ({ rootDir, legacyScreensDir, imagesDir, audit }) =>
       try {
         await audit?.(req, { event: "screen.save", path: relPath, ref: screenRefFromRelPath(relPath) });
       } catch {}
-      res.json({ ok: true, path: relPath, ref: screenRefFromRelPath(relPath) });
+      const revision = createHash("sha256").update(raw, "utf8").digest("hex");
+      res.json({ ok: true, path: relPath, ref: screenRefFromRelPath(relPath), revision });
     } catch (err) {
       res.status(500).json({ error: String(err) });
     }

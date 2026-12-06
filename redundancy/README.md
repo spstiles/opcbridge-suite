@@ -178,4 +178,14 @@ and run the comparison again. First-time catch-up of an existing mismatched
 screen requires a matching baseline, since older agents did not record one.
 
 This opt-in test handles new and updated screen files. Deletes, images,
-settings, and editor sync status are outside this milestone.
+and settings are outside this milestone.
+
+### See the result in the HMI editor
+
+With the updated HMI installed and `sync-screens` running on both peers,
+save a screen through the shared address. The message beside Save reflects
+the exact revision saved. It changes from **Saved · standby sync pending**
+to **Saved · synced to standby** after the standby confirms its copy.
+A divergent standby file shows **Saved · standby conflict**. The agent
+provides this check to the local HMI via loopback TCP 2382. Runtime mode
+does not show the message.
