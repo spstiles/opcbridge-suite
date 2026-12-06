@@ -361,6 +361,7 @@ const resolveImagePath = (name) => {
 
 const createApp = () => {
   const app = express();
+  const instanceId = crypto.randomUUID();
   const trendCache = new TrendCache({readConfig,
     screenRoots:[path.join(FILES_ROOT,"screens"),path.join(ROOT,"screens")],
     file:String(process.env.OPCBRIDGE_HMI_TREND_CACHE_PATH||path.join(FILES_ROOT,".trend-cache","cache.json"))});
@@ -368,6 +369,7 @@ const createApp = () => {
 
   app.use(express.json({ limit: `${JSON_BODY_LIMIT_MB}mb` }));
   app.use((req, res, next) => {
+    res.setHeader("X-OPCBRIDGE-HMI-Instance", instanceId);
     res.setHeader("X-OPCBRIDGE-HMI-Build", HMI_BUILD);
     res.setHeader("X-OPCBRIDGE-Suite-Version", SUITE_VERSION);
     res.setHeader("X-OPCBRIDGE-HMI-Version", COMPONENT_VERSION);

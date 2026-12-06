@@ -12906,10 +12906,11 @@ const scheduleWsSubscribeRefresh = () => {
   }, 100);
 };
 
-const connectWebSocket = () => {
+const connectWebSocket = ({ force = false } = {}) => {
   const nextUrl = getWsUrl();
   const existingState = wsClient?.readyState;
   if (
+    !force &&
     nextUrl &&
     wsCurrentUrl === nextUrl &&
     wsClient &&
@@ -14262,9 +14263,19 @@ const parseJsonc = (raw) => {
   return JSON.parse(cleaned);
 };
 
+let hmiServerInstance = "";
+const observeHmiServerInstance = (response) => {
+  const next = response.headers.get("X-OPCBRIDGE-HMI-Instance");
+  if (!next || next === hmiServerInstance) return;
+  const changed = Boolean(hmiServerInstance);
+  hmiServerInstance = next;
+  if (changed) connectWebSocket({ force: true });
+};
+
 const loadClientConfig = async () => {
   try {
     const response = await fetch("/api/config", { cache: "no-store" });
+    observeHmiServerInstance(response);
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const { config: parsed } = await response.json();
     if (parsed?.opcbridge) {
@@ -36246,14 +36257,24 @@ document.addEventListener('keydown',event=>{
   items[next]?.focus();
 },true);
 
-// Keep the server-owned alarm endpoint in sync with Configure Server.
+// Keep the alarm endpoint current and detect HMI failover on the same URL.
+let alarmSourceRefreshInFlight = false;
 window.setInterval(async () => {
+  if (alarmSourceRefreshInFlight) return;
+  alarmSourceRefreshInFlight = true;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 3000);
   try {
-    const response = await fetch("/api/alarms/source", { cache: "no-store" });
+    const response = await fetch("/api/alarms/source", { cache: "no-store", signal: controller.signal });
+    observeHmiServerInstance(response);
     if (!response.ok) return;
     const next = await response.json();
     if (JSON.stringify(next) === JSON.stringify(alarmsConfig)) return;
     alarmsConfig = next;
     connectAlarmsWebSocket();
   } catch { /* Retry on the next interval after a network interruption. */ }
+  finally {
+    clearTimeout(timeout);
+    alarmSourceRefreshInFlight = false;
+  }
 }, 5000);

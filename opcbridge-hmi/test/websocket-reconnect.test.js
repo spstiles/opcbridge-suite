@@ -45,3 +45,24 @@ test('events from an obsolete socket cannot disconnect its replacement',()=>{
  obsoleteClose();f.fire(3000);f.sockets[1].open();obsoleteClose();
  assert.equal(f.run('wsConnected'),true);assert.equal(f.pending(3000),0);
 });
+
+test('a different HMI instance replaces a silent open socket at the same URL', () => {
+  const f = fixture();
+  const start = source.indexOf('let hmiServerInstance =');
+  const end = source.indexOf('const loadClientConfig =', start);
+  f.run(source.slice(start, end));
+  f.run('const observe = id => observeHmiServerInstance({ headers: { get: () => id } });');
+  f.run('observe("peer-one"); connectWebSocket();');
+  f.sockets[0].open();
+  f.fire(100);
+  f.run('observe("peer-one"); observe(null);');
+  assert.equal(f.sockets.length, 1);
+  f.run('observe("peer-two");');
+  assert.equal(f.sockets[0].readyState, 3);
+  assert.equal(f.sockets.length, 2);
+  assert.equal(f.sockets[1].url, f.sockets[0].url);
+  f.sockets[1].open();
+  f.fire(100);
+  assert.deepEqual(f.sockets[1].sent.map(message => message.type), ['register_demand', 'subscribe']);
+  assert.equal(f.seedCount(), 2);
+});
