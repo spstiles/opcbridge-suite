@@ -282,7 +282,7 @@ const auditEventsToCsv = (events) => {
 const writeConfig = async (nextConfig) => {
   const opcbridge = nextConfig?.opcbridge || {};
   const hmi = nextConfig?.hmi || {};
-  const defaultScreen = String(hmi.defaultScreen || "overview").trim().replace(/\.jsonc$/i, "") || "overview";
+  const defaultScreen = String(hmi.defaultScreen ?? "").trim().replace(/\.(jsonc|screen)$/i, "");
 
   const sanitizeCidrList = (value) => {
     const arr = Array.isArray(value) ? value : [];

@@ -30,7 +30,7 @@ test('URLs without a screen override retain the configured default selection',()
 
 test('an unset startup screen is automatic only when exactly one screen exists', () => {
   const context = vm.createContext({});
-  const start = source.indexOf('const resolveStartupScreenId =');
+  const start = source.indexOf('const getConfiguredStartupScreenId =');
   vm.runInContext(source.slice(start, source.indexOf('const populateDefaultScreenOptions', start)), context);
   const choose = vm.runInContext('resolveStartupScreenId', context);
   const only = [{ id: 'Only Screen' }];
@@ -38,6 +38,10 @@ test('an unset startup screen is automatic only when exactly one screen exists',
   assert.equal(choose(only, '', ''), 'Only Screen');
   assert.equal(choose([...only, { id: 'Second Screen' }], '', ''), '');
   assert.equal(choose(only, '', 'Configured Screen'), 'Configured Screen');
+  assert.equal(choose(only, '', 'console_background'), 'Only Screen');
+  assert.equal(choose(only, '', 'overview'), 'Only Screen');
+  assert.equal(choose([...only, { id: 'overview' }], '', 'overview'), 'overview');
+  assert.equal(choose(only, 'overview', ''), 'overview');
   assert.equal(choose(only, 'URL Screen', 'Configured Screen'), 'URL Screen');
 });
 
@@ -53,12 +57,31 @@ test('Settings shows automatic startup without saving an explicit default', () =
   });
   const target = source.indexOf('const setScreenTargetSelectValue =');
   vm.runInContext(source.slice(target, source.indexOf('const isActiveElementWithin =', target)), context);
-  const settings = source.indexOf('const resolveStartupScreenId =');
+  const settings = source.indexOf('const getConfiguredStartupScreenId =');
   vm.runInContext(source.slice(settings, source.indexOf('const readSettingsForm =', settings)), context);
   vm.runInContext('populateDefaultScreenOptions(select, "")', context);
   assert.equal(select.value, '');
   assert.equal(select.options[0].textContent, 'Automatic (Only Screen)');
+  vm.runInContext('populateDefaultScreenOptions(select, "console_background")', context);
+  assert.equal(select.value, '');
   vm.runInContext('populateDefaultScreenOptions(select, "Old Overview.screen")', context);
   assert.equal(select.value, 'Old Overview');
   assert.equal(select.options.at(-1).textContent, 'Missing: Old Overview');
+});
+
+test('saving Settings preserves a blank default for automatic startup', async () => {
+  const server = fs.readFileSync(`${__dirname}/../server/app.js`, 'utf8');
+  let output;
+  const context = vm.createContext({
+    CONFIG_PATH: 'config.jsonc',
+    fsp: { writeFile: async (_file, contents) => { output = contents; } }
+  });
+  const start = server.indexOf('const writeConfig =');
+  vm.runInContext(server.slice(start, server.indexOf('const normalizeSvgName =', start)), context);
+  const write = vm.runInContext('writeConfig', context);
+  await write({ hmi: { defaultScreen: '' } });
+  const parse = () => JSON.parse(output.replace(/^\s*\/\/.*$/gm, ''));
+  assert.equal(parse().hmi.defaultScreen, '');
+  await write({ hmi: { defaultScreen: 'Plant Overview.screen' } });
+  assert.equal(parse().hmi.defaultScreen, 'Plant Overview');
 });

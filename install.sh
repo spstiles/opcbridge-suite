@@ -1318,7 +1318,7 @@ install_hmi() {
   },
   // HMI runtime settings
   "hmi": {
-    "defaultScreen": "console_background",
+    "defaultScreen": "",
     "touchscreenMode": false,
     "viewOnlyMode": false
   }

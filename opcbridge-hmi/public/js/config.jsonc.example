@@ -10,7 +10,7 @@
     "httpPort": 3010
   },
   "hmi": {
-    "defaultScreen": "console_background",
+    "defaultScreen": "",
     "touchscreenMode": false,
     "viewOnlyMode": false
 

@@ -14338,12 +14338,22 @@ const setOverlayOpen = (overlayEl, open) => {
   overlayEl.setAttribute("aria-hidden", open ? "false" : "true");
 };
 
+const getConfiguredStartupScreenId = (screens, value) => {
+  const id = String(value || "").trim().replace(/\.(jsonc|screen)$/i, "");
+  // Older installers and the settings writer stored these even when no screen
+  // had been chosen. Keep either default if its screen actually exists.
+  if (["console_background", "overview"].includes(id) &&
+      !screens.some((screen) => screen.id === id || screen.ref === id)) return "";
+  return id;
+};
+
 const resolveStartupScreenId = (screens, overrideId, configuredId) =>
-  overrideId || configuredId || (screens.length === 1 ? screens[0].id || "" : "");
+  overrideId || getConfiguredStartupScreenId(screens, configuredId) ||
+  (screens.length === 1 ? screens[0].id || "" : "");
 
 const populateDefaultScreenOptions = (targetSelect, preferredId) => {
   if (!targetSelect) return;
-  const configuredId = String(preferredId || "").trim().replace(/\.(jsonc|screen)$/i, "");
+  const configuredId = getConfiguredStartupScreenId(availableScreens, preferredId);
   const automaticId = resolveStartupScreenId(availableScreens, "", "");
   targetSelect.innerHTML = "";
   const automatic = document.createElement("option");

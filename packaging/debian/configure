@@ -35,7 +35,7 @@ for directory in ('screens','public/img'):
 token=''
 for line in (config/'opcbridge.env').read_text().splitlines():
     if line.startswith('OPCBRIDGE_WRITE_TOKEN='): token=line.split('=',1)[1]
-seed(hmi/'public/js/config.jsonc',json.dumps({'opcbridge':{'host':'127.0.0.1','httpPort':8080,'wsPort':8090,'writeToken':token},'alarms':{'host':'127.0.0.1','httpPort':8085,'wsPort':8086},'hmi':{'defaultScreen':'console_background','touchscreenMode':False,'viewOnlyMode':False}},indent=2)+'\n')
+seed(hmi/'public/js/config.jsonc',json.dumps({'opcbridge':{'host':'127.0.0.1','httpPort':8080,'wsPort':8090,'writeToken':token},'alarms':{'host':'127.0.0.1','httpPort':8085,'wsPort':8086},'hmi':{'defaultScreen':'','touchscreenMode':False,'viewOnlyMode':False}},indent=2)+'\n')
 PY
 mkdir -p "$CONFIG_ROOT/certs/mqtt" "$CONFIG_ROOT/scada" "$DATA_ROOT/flow" "$DATA_ROOT/logger" "$DATA_ROOT/historian"
 /opt/opcbridge-suite/bin/opcbridge-provision-opcua-identity "$CONFIG_ROOT" "$SERVICE_USER" "$SERVICE_GROUP"
