@@ -14338,24 +14338,25 @@ const setOverlayOpen = (overlayEl, open) => {
   overlayEl.setAttribute("aria-hidden", open ? "false" : "true");
 };
 
+const resolveStartupScreenId = (screens, overrideId, configuredId) =>
+  overrideId || configuredId || (screens.length === 1 ? screens[0].id || "" : "");
+
 const populateDefaultScreenOptions = (targetSelect, preferredId) => {
   if (!targetSelect) return;
-  const prev = String(preferredId || targetSelect.value || "");
+  const configuredId = String(preferredId || "").trim().replace(/\.(jsonc|screen)$/i, "");
+  const automaticId = resolveStartupScreenId(availableScreens, "", "");
   targetSelect.innerHTML = "";
-  const ids = Array.isArray(availableScreens) && availableScreens.length
-    ? availableScreens.map((s) => s.id).filter(Boolean)
-    : [];
-  const unique = Array.from(new Set(ids));
-  const fallback = defaultScreenId || DEFAULT_SCREEN_ID;
-  const options = unique.length ? unique : [fallback];
-  options.forEach((id) => {
+  const automatic = document.createElement("option");
+  automatic.value = "";
+  automatic.textContent = automaticId ? `Automatic (${automaticId})` : "No default screen";
+  targetSelect.appendChild(automatic);
+  for (const id of new Set(availableScreens.map((screen) => screen.id).filter(Boolean))) {
     const opt = document.createElement("option");
     opt.value = id;
     opt.textContent = id;
     targetSelect.appendChild(opt);
-  });
-  const next = prev || fallback;
-  targetSelect.value = options.includes(next) ? next : options[0];
+  }
+  setScreenTargetSelectValue(targetSelect, configuredId);
 };
 
 const readSettingsForm = () => {
@@ -21464,7 +21465,9 @@ async function refreshScreensList() {
     }
     refreshGroupActionScreenOptions();
 
-    const startupRequestedId = startupScreenOverrideId || (defaultScreenConfigured ? defaultScreenId : "");
+    const startupRequestedId = resolveStartupScreenId(
+      availableScreens, startupScreenOverrideId, defaultScreenConfigured ? defaultScreenId : ""
+    );
     const startupScreen = startupRequestedId
       ? (availableScreens.find((s) =>
         String(s?.ref || "") === String(startupRequestedId || "") ||
