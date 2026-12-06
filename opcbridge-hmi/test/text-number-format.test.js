@@ -35,3 +35,15 @@ test('tag and expression bindings retain the separator setting through normaliza
     assert.equal(vm.runInContext('normalizeTextBinding(normalizeTextBinding(binding)).thousandsSeparator', ctx), true);
   }
 });
+
+test('an unset character width displays the full text tag value', () => {
+  const start = source.indexOf('const getTextBindingDisplayValue =');
+  vm.runInContext('const runtimeTextBindingDisplayCache = new WeakMap();', ctx);
+  vm.runInContext(source.slice(start, source.indexOf('\n};', start) + 3), ctx);
+  const display = vm.runInContext('getTextBindingDisplayValue', ctx);
+  for (const digits of ['', undefined, null, 0]) {
+    assert.equal(display('peer2', { digits }), 'peer2');
+  }
+  assert.equal(display('peer2', { digits: 1 }), 'p');
+  assert.equal(display('peer2', { digits: 4 }), 'peer');
+});

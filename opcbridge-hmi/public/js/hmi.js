@@ -10499,7 +10499,7 @@ const getTextBindingDisplayValue = (rawValue, bind, previewOnly = false) => {
     return numericFormatted;
   }
   const text = String(rawValue);
-  const digits = Number.isFinite(Number(bind?.digits)) ? Math.max(1, Math.trunc(Number(bind.digits))) : 0;
+  const digits = Number.isFinite(Number(bind?.digits)) ? Math.trunc(Number(bind.digits)) : 0;
   const display = digits <= 0 ? text : text.slice(0, digits);
   if (bind && typeof bind === "object") runtimeTextBindingDisplayCache.set(bind, display);
   return display;
