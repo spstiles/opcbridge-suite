@@ -247,6 +247,9 @@ def main():
     role.add_argument("--etcdctl", default="etcdctl")
     role.add_argument("--shared-ip", type=ipaddress.IPv4Address,
                       help="Move an unused IPv4 test address between Linux peers")
+    compare = commands.add_parser("compare-screens", help="Compare saved screens on both HMI peers")
+    compare.add_argument("directory", type=Path, help="Any existing lab member directory")
+    compare.add_argument("--port", type=int, default=3000, help="HMI port on both peers")
     args = parser.parse_args()
     try:
         if args.action == "init":
@@ -263,6 +266,9 @@ def main():
             return 0
         if args.action == "simulate-role":
             return simulated_role(args.directory, args.etcdctl, args.shared_ip)
+        if args.action == "compare-screens":
+            from screen_sync import compare_screens
+            return compare_screens(args.directory, args.port)
         return status(args.directory, args.etcdctl)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(getattr(error, "stderr", None) or str(error), file=sys.stderr)

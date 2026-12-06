@@ -124,3 +124,19 @@ The VMware network still needs to deliver traffic for the shared address.
 HMI content and sessions are local to each peer in this test. The shared URL,
 address movement, and browser behavior can be tested independently of screen
 or session replication. Production fencing is a separate milestone.
+
+## Compare saved screens on the peers
+
+From either peer, use its existing lab member directory. The command reads
+the two fixed HMI addresses from the bundle, so there are no IPs to retype.
+
+```sh
+python3 redundancy/lab.py compare-screens /path/to/member-directory
+```
+
+Run the comparison after screen saves finish. It reports matching files,
+files with different saved contents, and paths found on only one peer.
+An unavailable peer produces an error instead of appearing to have no
+screens. The command does not download certificates, change screens, or
+copy HMI settings or images. It uses the existing HTTP screen API on the
+isolated lab network and may read large screen files.
