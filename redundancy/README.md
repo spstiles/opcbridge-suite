@@ -222,3 +222,42 @@ An unacknowledged request expires without a planned release. If the standby
 disappears after acknowledging, the request eventually expires and ordinary
 quorum-based recovery resumes. This command operates on the simulated role.
 A permission-controlled HMI action and production write fencing are pending.
+
+### Test writes against a simulated PLC
+
+Run the simulator on the witness using its existing member bundle. It needs
+the repo checkout and `etcdctl` from `etcd-client`. Allow TCP 2383 from the
+two peers to the witness on the lab subnet. Leave the existing etcd and role
+processes running.
+
+```sh
+python3 redundancy/lab.py simulate-plc /path/to/witness-directory
+```
+
+From each peer, run the following with its own member directory.
+
+```sh
+python3 redundancy/lab.py test-write /path/to/member-directory 101
+python3 redundancy/lab.py test-read /path/to/member-directory
+```
+
+The active peer's write should succeed and print its role revision. The
+standby's write should be rejected. Save the active peer's revision for the
+next check.
+
+1. Stop etcd on the active peer only. Leave its network and the simulator
+   running. Wait for the other peer to become active.
+2. From the new active peer, write `202` to the register.
+3. From the former active peer, repeat the write with a different number
+   and append `--revision OLD_REVISION`, substituting the revision from its
+   earlier accepted write. Expect a rejection. The explicit revision lets
+   that peer send the test request while its local etcd is down.
+4. From either peer, read the register. It should still contain `202`.
+
+The simulator authenticates the sender with its certificate and confirms
+quorum before proposing a write. It checks both the active peer and role
+revision again in the same Raft transaction that changes the test register.
+If quorum is lost during a proposed write, a timeout means the result is
+unknown. Read the register after quorum returns to check the outcome. The register itself is stored in the lab's etcd cluster.
+This demonstrates resource-side fencing with a simulated target. It does not
+fence OPCBridge's ordinary writes to actual PLCs.

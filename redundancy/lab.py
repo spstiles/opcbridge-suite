@@ -25,6 +25,7 @@ HANDOFF_ACK_KEY = ROLE_PREFIX + "handoff-ack"
 LEASE_SECONDS = 10
 RECOVERY_SECONDS = 5
 HANDOFF_SECONDS = 25
+TEST_REGISTER_KEY = "/opcbridge/lab/test-plc/register"
 
 
 def openssl(*args, directory):
@@ -352,6 +353,16 @@ def main():
     switch.add_argument("directory", type=Path)
     switch.add_argument("--etcdctl", default="etcdctl")
     switch.add_argument("--status-port", type=int, default=2382)
+    plc = commands.add_parser("simulate-plc", help="Serve a fenced test register on the witness")
+    plc.add_argument("directory", type=Path)
+    plc.add_argument("--etcdctl", default="etcdctl")
+    write = commands.add_parser("test-write", help="Write to the simulated PLC using the peer certificate")
+    write.add_argument("directory", type=Path)
+    write.add_argument("value", type=int)
+    write.add_argument("--revision", type=int, help="Replay a previously reported role revision")
+    write.add_argument("--etcdctl", default="etcdctl")
+    read = commands.add_parser("test-read", help="Read the simulated PLC test register")
+    read.add_argument("directory", type=Path)
     args = parser.parse_args()
     try:
         if args.action == "init":
@@ -373,6 +384,47 @@ def main():
         if args.action == "compare-screens":
             from screen_sync import compare_screens
             return compare_screens(args.directory, args.port)
+        if args.action == "simulate-plc":
+            from simulated_plc import serve_register
+            member, request = local_client(args.directory, args.etcdctl)
+            if member != "witness":
+                raise ValueError("Run the simulated PLC with the witness bundle.")
+
+            def read_register():
+                try:
+                    result = checked_etcd(request, "get", TEST_REGISTER_KEY, "--consistency=l")
+                except subprocess.TimeoutExpired as error:
+                    raise ConnectionError("Timed out checking quorum.") from error
+                rows = result.get("kvs", [])
+                return int(record_value(rows[0])) if rows else None
+
+            def write_register(peer, revision, value):
+                try:
+                    active = read_role_records(request).get(ACTIVE_KEY, {})
+                    if record_value(active) != peer or int(active.get("mod_revision", 0)) != revision:
+                        return False
+                    # The protected test register and role predicate are in one
+                    # quorum transaction. There is no check-then-write gap.
+                    return role_transaction(request, [
+                        f'value("{ACTIVE_KEY}") = "{peer}"',
+                        record_revision(ACTIVE_KEY, {"mod_revision": revision}),
+                    ], [f"put {TEST_REGISTER_KEY} {value}"])
+                except subprocess.TimeoutExpired as error:
+                    raise ConnectionError("Write confirmation timed out.") from error
+
+            return serve_register(args.directory, read_register, write_register)
+        if args.action in ("test-read", "test-write"):
+            from simulated_plc import access_register
+            if args.action == "test-read":
+                return access_register(args.directory)
+            revision = args.revision
+            if revision is None:
+                _, request = local_client(args.directory, args.etcdctl)
+                active = read_role_records(request).get(ACTIVE_KEY, {})
+                if not active:
+                    raise ValueError("There is no active role to use for this test.")
+                revision = int(active["mod_revision"])
+            return access_register(args.directory, args.value, revision)
         if args.action == "sync-screens":
             from screen_sync import run_screen_sync
             _, request = local_client(args.directory, args.etcdctl)
