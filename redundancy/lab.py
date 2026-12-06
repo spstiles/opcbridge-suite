@@ -278,20 +278,20 @@ def main():
             from screen_sync import run_screen_sync
             _, request = local_client(args.directory, args.etcdctl)
 
-            def get_active_role():
+            def read_cluster():
                 try:
                     result = request("get", ACTIVE_KEY, "--consistency=l")
                 except subprocess.TimeoutExpired:
-                    return None
+                    return False, None
                 if result.returncode:
-                    return None
+                    return False, None
                 rows = json.loads(result.stdout).get("kvs", [])
                 if not rows:
-                    return None
+                    return True, None
                 row = rows[0]
-                return base64.b64decode(row["value"]).decode(), row["mod_revision"]
+                return True, (base64.b64decode(row["value"]).decode(), row["mod_revision"])
 
-            return run_screen_sync(args.directory, args.port, get_active_role, args.status_port)
+            return run_screen_sync(args.directory, args.port, read_cluster, args.status_port)
         return status(args.directory, args.etcdctl)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(getattr(error, "stderr", None) or str(error), file=sys.stderr)

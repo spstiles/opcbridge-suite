@@ -99,7 +99,7 @@ def screen_sync_decision(previous, local, remote):
     return "conflict"
 
 
-def run_screen_sync(directory, port, get_active_role, status_port=STATUS_PORT):
+def run_screen_sync(directory, port, read_cluster, status_port=STATUS_PORT):
     import ssl
     import threading
     import time
@@ -164,6 +164,29 @@ def run_screen_sync(directory, port, get_active_role, status_port=STATUS_PORT):
             raise
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
+    def get_active_role():
+        return read_cluster()[1]
+
+    def summary(quorum_ok=False, role=None, reachable=False, state="unknown", last_sync_ms=0):
+        return {
+            "quorum_ok": quorum_ok,
+            "active_node": role[0] if role else "",
+            "revision": role[1] if role else None,
+            "standby_reachable": reachable,
+            "screen_sync_state": state,
+            "last_sync_time_ms": last_sync_ms,
+        }
+
+    snapshot = (time.monotonic(), summary())
+
+    def publish(**fields):
+        nonlocal snapshot
+        snapshot = (time.monotonic(), summary(**fields))
+
+    def get_summary():
+        sampled_at, current = snapshot
+        return current if time.monotonic() - sampled_at <= 15 else summary()
+
     class PeerServer(ThreadingHTTPServer):
         def get_request(self):
             connection, address = super().get_request()
@@ -193,6 +216,9 @@ def run_screen_sync(directory, port, get_active_role, status_port=STATUS_PORT):
     class LocalStatus(StatusHandler):
         def do_GET(self):
             route = urlsplit(self.path)
+            if route.path == "/summary":
+                self.reply(get_summary())
+                return
             if route.path != "/status":
                 self.send_error(404)
                 return
@@ -220,11 +246,17 @@ def run_screen_sync(directory, port, get_active_role, status_port=STATUS_PORT):
                 self.send_error(403)
                 return
             route = urlsplit(self.path)
-            if route.path not in ("/api/screens", "/api/screens/file", "/status"):
+            if route.path not in ("/api/screens", "/api/screens/file", "/status", "/summary"):
                 self.send_error(404)
                 return
             try:
                 role = get_active_role()
+                if route.path == "/summary":
+                    if not role or role[0] != other:
+                        self.send_error(409, "This peer is not the standby")
+                        return
+                    self.reply(get_summary())
+                    return
                 if route.path == "/status":
                     if not role or role[0] != other:
                         self.send_error(409, "This peer is not the standby")
@@ -268,6 +300,8 @@ def run_screen_sync(directory, port, get_active_role, status_port=STATUS_PORT):
             threading.Thread(target=listener.serve_forever, daemon=True).start()
         epoch = None
         previous = None
+        last_matching_inventory = None
+        last_sync_ms = 0
 
         def announce(message):
             nonlocal previous
@@ -278,22 +312,30 @@ def run_screen_sync(directory, port, get_active_role, status_port=STATUS_PORT):
         announce(f"{member}: screen sync listening on TCP {SYNC_PORT}")
         try:
             while True:
+                quorum_ok = False
+                role = None
                 try:
-                    role = get_active_role()
+                    quorum_ok, role = read_cluster()
                     if role and role[0] == other:
                         payload = request(client, remote_url + "/api/screens")
                         if payload["revision"] != role[1]:
                             raise ValueError("Active role changed")
                         current = payload["data"]
+                        local_inventory = read_inventory(local_url)
+                        conflicted = bool(local_inventory.keys() - current.keys())
                         for path, digest in current.items():
-                            existing = local_digest(path)
+                            existing = local_inventory.get(path)
                             decision = screen_sync_decision(revisions.get(path), existing, digest)
                             if decision == "match":
                                 remember(path, digest)
                                 continue
                             if decision == "conflict":
+                                conflicted = True
                                 announce(f"Conflict: {path} differs from the last matching revision. Keeping the standby copy.")
                                 continue
+                            publish(quorum_ok=True, role=role, reachable=True,
+                                    state="conflict" if conflicted else "pending",
+                                    last_sync_ms=last_sync_ms)
                             payload = request(client, remote_url + file_path(path))
                             raw = screen_content(payload["data"], path)
                             if (
@@ -306,16 +348,35 @@ def run_screen_sync(directory, port, get_active_role, status_port=STATUS_PORT):
                             request(local, local_url + file_path(path), json.dumps({"raw": raw}).encode())
                             remember(path, digest)
                             announce(f"Synced {path} from {other}")
+                        if get_active_role() != role:
+                            raise ValueError("Active role changed")
+                        if not conflicted and current != last_matching_inventory:
+                            last_matching_inventory = current.copy()
+                            last_sync_ms = time.time_ns() // 1_000_000
+                        publish(quorum_ok=True, role=role, reachable=True,
+                                state="conflict" if conflicted else "synced", last_sync_ms=last_sync_ms)
                         if role != epoch:
                             epoch = role
                             announce(f"Ready: following saves from {other}")
                     elif role and role[0] == member:
                         epoch = None
                         announce("Active: serving saved screens to the standby")
+                        result = request(client, remote_url + "/summary")
+                        quorum_ok, fresh_role = read_cluster()
+                        confirmed = fresh_role == role and result.get("revision") == role[1]
+                        if confirmed:
+                            last_sync_ms = max(last_sync_ms, result["last_sync_time_ms"])
+                        publish(quorum_ok=quorum_ok, role=fresh_role, reachable=fresh_role == role,
+                                state=result["screen_sync_state"] if confirmed else "unknown",
+                                last_sync_ms=last_sync_ms)
                     else:
+                        publish(quorum_ok=quorum_ok, last_sync_ms=last_sync_ms)
                         announce("Waiting for a confirmed active peer")
                 except (OSError, ValueError, KeyError, TypeError):
-                    announce("Screen sync waiting for the peer or quorum; will retry")
+                    # A failed peer read doesn't invalidate a successful quorum read.
+                    publish(quorum_ok=quorum_ok, role=role, last_sync_ms=last_sync_ms)
+                    if not role or role[0] != member:
+                        announce("Screen sync waiting for the peer or quorum; will retry")
                 time.sleep(SYNC_INTERVAL)
         except KeyboardInterrupt:
             return 0

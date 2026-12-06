@@ -189,3 +189,14 @@ to **Saved · synced to standby** after the standby confirms its copy.
 A divergent standby file shows **Saved · standby conflict**. The agent
 provides this check to the local HMI via loopback TCP 2382. Runtime mode
 does not show the message.
+
+### Display pair status on a screen
+
+After rebuilding and installing OPCBridge on both peers, restart both
+`sync-screens` agents. The bridge reads the agent summary over loopback
+TCP 2382 and publishes it on the `_system` connection as
+`System/Redundancy/*`. For example, bind a text display to
+`System/Redundancy/ActiveNode` and an indicator to
+`System/Redundancy/QuorumOK`. These tags report the last confirmed
+lab sample. The HMI editor's per-save message still confirms a specific
+revision.

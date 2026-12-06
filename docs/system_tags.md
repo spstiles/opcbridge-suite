@@ -22,6 +22,23 @@ System tags cannot be edited, deleted, imported, or exported as normal PLC tags.
 | `System/Bridge/ReloadActive` | `bool` | `true` while a runtime reload is requested or active. |
 | `System/Bridge/ReloadGeneration` | `uint64` | Runtime reload/config generation counter. |
 
+## Redundancy Tags
+
+The redundancy lab's screen sync agent supplies these tags over a local status
+endpoint. The values describe the lab role and saved screen inventory.
+
+| Tag | Type | Meaning |
+| --- | --- | --- |
+| `System/Redundancy/AgentConnected` | `bool` | Whether the bridge can read the local sync agent. |
+| `System/Redundancy/QuorumOK` | `bool` | Whether the agent confirmed quorum in its latest sample. |
+| `System/Redundancy/ActiveNode` | `string` | Confirmed role holder, or empty when unknown. It does not prove the shared IP or PLC access is available. |
+| `System/Redundancy/StandbyReachable` | `bool` | Whether the agent confirmed contact with the other sync agent. |
+| `System/Redundancy/ScreenSyncState` | `string` | `synced`, `pending`, `conflict`, or `unknown` for the saved screen inventory. Extra standby screens count as a discrepancy because deletes are not replicated in the lab. |
+| `System/Redundancy/LastSyncTimeMs` | `int64` | Unix epoch milliseconds when the current agent last observed a matching inventory, or `0` when unavailable. |
+
+These tags are read-only. They do not grant write authority or initiate
+switchover.
+
 ## Clock Tags
 
 Clock tags are useful for expressions, animation, and diagnostics. They are

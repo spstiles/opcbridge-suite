@@ -2240,6 +2240,52 @@ static std::vector<SystemTagDef> collect_historian_system_tags() {
     return cached;
 }
 
+static std::vector<SystemTagDef> collect_redundancy_system_tags()
+{
+    static std::mutex mutex;
+    static std::chrono::steady_clock::time_point lastPoll;
+    static json cached = json::object();
+
+    std::lock_guard<std::mutex> lock(mutex);
+    const auto now = std::chrono::steady_clock::now();
+    if (lastPoll.time_since_epoch().count() == 0 || now - lastPoll >= std::chrono::seconds(2)) {
+        lastPoll = now;
+        cached = json::object();
+        try {
+            httplib::Client client("127.0.0.1", 2382);
+            client.set_connection_timeout(0, 150000);
+            client.set_read_timeout(0, 150000);
+            client.set_write_timeout(0, 150000);
+            auto response = client.Get("/summary");
+            if (response && response->status == 200) {
+                const auto data = json::parse(response->body);
+                if (data.is_object()) {
+                    const auto state = data.value("screen_sync_state", std::string("unknown"));
+                    cached = {
+                        {"agent_connected", true},
+                        {"quorum_ok", data.value("quorum_ok", false)},
+                        {"active_node", data.value("active_node", std::string{})},
+                        {"standby_reachable", data.value("standby_reachable", false)},
+                        {"screen_sync_state", state == "synced" || state == "pending" || state == "conflict"
+                            ? state : "unknown"},
+                        {"last_sync_time_ms", data.value("last_sync_time_ms", int64_t{0})}
+                    };
+                }
+            }
+        } catch (const std::exception &) {
+            // An unavailable or malformed lab agent must not interrupt tag publication.
+        }
+    }
+    return {
+        {"System/Redundancy/AgentConnected", "bool", cached.value("agent_connected", false)},
+        {"System/Redundancy/QuorumOK", "bool", cached.value("quorum_ok", false)},
+        {"System/Redundancy/ActiveNode", "string", cached.value("active_node", std::string{})},
+        {"System/Redundancy/StandbyReachable", "bool", cached.value("standby_reachable", false)},
+        {"System/Redundancy/ScreenSyncState", "string", cached.value("screen_sync_state", std::string("unknown"))},
+        {"System/Redundancy/LastSyncTimeMs", "int64", cached.value("last_sync_time_ms", int64_t{0})}
+    };
+}
+
 static std::vector<SystemTagDef> collect_runtime_system_tags(
     std::chrono::system_clock::time_point processStartTime,
     bool mqttMode)
@@ -2267,6 +2313,7 @@ static std::vector<SystemTagDef> collect_runtime_system_tags(
     appendRows(collect_reporter_system_tags());
     appendRows(collect_historian_system_tags());
     appendRows(collect_logic_system_tags());
+    appendRows(collect_redundancy_system_tags());
     appendRows(collect_mqtt_system_tags(mqttMode));
     appendRows(collect_opcua_sync_system_tags(
         reloadCopy,
