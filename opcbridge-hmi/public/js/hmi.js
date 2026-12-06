@@ -12499,9 +12499,16 @@ const updateMenuState = () => {
   });
 };
 
+const fitMainMenuToViewport = () => {
+  if (!menuDropdown?.classList.contains("is-open")) return;
+  const top = menuDropdown.getBoundingClientRect().top;
+  menuDropdown.style.setProperty("--menu-available-height", `${Math.max(0, window.innerHeight - top - 8)}px`);
+};
+
 const setMenuOpen = (isOpen) => {
   if (!menuDropdown || !menuToggleBtn) return;
   menuDropdown.classList.toggle("is-open", isOpen);
+  if (isOpen) fitMainMenuToViewport();
   menuToggleBtn.setAttribute("aria-expanded", isOpen ? "true" : "false");
   if (!isOpen && fileMenuFlyout && fileMenuBtn) {
     fileMenuFlyout.classList.add("is-hidden");
@@ -21490,42 +21497,46 @@ async function refreshScreensList() {
 }
 
 function bindScreenManager() {
-  const setFileImportFlyoutOpen = (isOpen) => {
-    if (!fileImportMenuFlyout || !fileImportMenuBtn) return;
-    fileImportMenuFlyout.classList.toggle("is-hidden", !isOpen);
-    fileImportMenuBtn.setAttribute("aria-expanded", isOpen ? "true" : "false");
+  const positionMainMenuFlyout = (flyout, button) => {
+    const anchor = button.getBoundingClientRect();
+    const parent = button.closest(".menu-flyout, .menu-dropdown").getBoundingClientRect();
+    const { width, height } = flyout.getBoundingClientRect();
+    const right = parent.right - 1;
+    const left = parent.left - width + 1;
+    flyout.style.left = `${Math.max(8, right + width <= window.innerWidth - 8 ? right : left)}px`;
+    flyout.style.top = `${Math.max(8, Math.min(anchor.top - 4, window.innerHeight - height - 8))}px`;
   };
 
+  const setMainMenuFlyoutOpen = (flyout, button, isOpen) => {
+    if (!flyout || !button) return;
+    flyout.classList.toggle("is-hidden", !isOpen);
+    button.setAttribute("aria-expanded", String(isOpen));
+    if (isOpen) positionMainMenuFlyout(flyout, button);
+  };
+
+  const setFileImportFlyoutOpen = (isOpen) => setMainMenuFlyoutOpen(fileImportMenuFlyout, fileImportMenuBtn, isOpen);
   const setFileFlyoutOpen = (isOpen) => {
-    if (!fileMenuFlyout || !fileMenuBtn) return;
-    fileMenuFlyout.classList.toggle("is-hidden", !isOpen);
-    fileMenuBtn.setAttribute("aria-expanded", isOpen ? "true" : "false");
+    setMainMenuFlyoutOpen(fileMenuFlyout, fileMenuBtn, isOpen);
     if (!isOpen) setFileImportFlyoutOpen(false);
   };
+  const setViewFlyoutOpen = (isOpen) => setMainMenuFlyoutOpen(viewMenuFlyout, viewMenuBtn, isOpen);
+  const setReferencesFlyoutOpen = (isOpen) => setMainMenuFlyoutOpen(referencesMenuFlyout, referencesMenuBtn, isOpen);
+  const setInsertFlyoutOpen = (isOpen) => setMainMenuFlyoutOpen(insertMenuFlyout, insertMenuBtn, isOpen);
+  const setDynamicsFlyoutOpen = (isOpen) => setMainMenuFlyoutOpen(dynamicsMenuFlyout, dynamicsMenuBtn, isOpen);
 
-  const setViewFlyoutOpen = (isOpen) => {
-    if (!viewMenuFlyout || !viewMenuBtn) return;
-    viewMenuFlyout.classList.toggle("is-hidden", !isOpen);
-    viewMenuBtn.setAttribute("aria-expanded", isOpen ? "true" : "false");
+  const closeMainMenuFlyouts = () => {
+    setFileFlyoutOpen(false);
+    setViewFlyoutOpen(false);
+    setReferencesFlyoutOpen(false);
+    setInsertFlyoutOpen(false);
+    setDynamicsFlyoutOpen(false);
   };
-
-  const setReferencesFlyoutOpen = (isOpen) => {
-    if (!referencesMenuFlyout || !referencesMenuBtn) return;
-    referencesMenuFlyout.classList.toggle("is-hidden", !isOpen);
-    referencesMenuBtn.setAttribute("aria-expanded", isOpen ? "true" : "false");
-  };
-
-  const setInsertFlyoutOpen = (isOpen) => {
-    if (!insertMenuFlyout || !insertMenuBtn) return;
-    insertMenuFlyout.classList.toggle("is-hidden", !isOpen);
-    insertMenuBtn.setAttribute("aria-expanded", isOpen ? "true" : "false");
-  };
-
-  const setDynamicsFlyoutOpen = (isOpen) => {
-    if (!dynamicsMenuFlyout || !dynamicsMenuBtn) return;
-    dynamicsMenuFlyout.classList.toggle("is-hidden", !isOpen);
-    dynamicsMenuBtn.setAttribute("aria-expanded", isOpen ? "true" : "false");
-  };
+  menuDropdown?.addEventListener("scroll", closeMainMenuFlyouts);
+  fileMenuFlyout?.addEventListener("scroll", () => setFileImportFlyoutOpen(false));
+  window.addEventListener("resize", () => {
+    fitMainMenuToViewport();
+    closeMainMenuFlyouts();
+  });
 
   const setToolbarDynamicsOpen = (isOpen) => {
     if (!toolbarDynamicsFlyout || !toolbarDynamicsBtn) return;

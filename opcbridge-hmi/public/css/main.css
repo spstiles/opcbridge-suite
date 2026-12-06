@@ -885,6 +885,9 @@ body.runtime-mode .ws-badge {
     top: calc(100% + 8px);
     left: 0;
     min-width: 220px;
+    box-sizing: border-box;
+    max-height: var(--menu-available-height, 100dvh);
+    overflow-y: auto;
     background: var(--bg-secondary);
     border: 1px solid var(--border-default);
     border-radius: 6px;
@@ -924,6 +927,14 @@ body.runtime-mode .ws-badge {
     padding: 4px;
     box-shadow: var(--shadow-lg);
     z-index: 1002;
+}
+
+/* Fixed positioning keeps these flyouts outside the scrolling menu's clip. */
+#menuDropdown .menu-flyout {
+    position: fixed;
+    box-sizing: border-box;
+    max-height: calc(100dvh - 16px);
+    overflow-y: auto;
 }
 
 /* Keep the visual spacing between menu levels without leaving a dead pointer
