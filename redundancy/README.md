@@ -200,3 +200,25 @@ TCP 2382 and publishes it on the `_system` connection as
 `System/Redundancy/QuorumOK`. These tags report the last confirmed
 lab sample. The HMI editor's per-save message still confirms a specific
 revision.
+
+### Test a planned switchover
+
+Run the updated `simulate-role` and `sync-screens` commands on both peers.
+Keep etcd and both agents running. Verify the saved screens match and finish
+editing before starting the test. From the current active peer's checkout,
+run this with its existing bundle directory:
+
+```sh
+python3 redundancy/lab.py switchover /path/to/member-directory
+```
+
+The command checks quorum and matching standby screens. The standby contender
+must acknowledge the request before the active contender withdraws the test
+address and releases its lease. Once the standby terminal shows `active`,
+check the same HMI URL. The former active terminal should show `standby`.
+This can be tested without stopping etcd or either role process.
+
+An unacknowledged request expires without a planned release. If the standby
+disappears after acknowledging, the request eventually expires and ordinary
+quorum-based recovery resumes. This command operates on the simulated role.
+A permission-controlled HMI action and production write fencing are pending.

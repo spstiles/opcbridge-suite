@@ -20,8 +20,11 @@ PROBE_KEY = "/opcbridge/lab/quorum-probe"
 ROLE_PREFIX = "/opcbridge/lab/role/"
 ACTIVE_KEY = ROLE_PREFIX + "active"
 LAST_ACTIVE_KEY = ROLE_PREFIX + "last-active"
+HANDOFF_KEY = ROLE_PREFIX + "handoff"
+HANDOFF_ACK_KEY = ROLE_PREFIX + "handoff-ack"
 LEASE_SECONDS = 10
 RECOVERY_SECONDS = 5
+HANDOFF_SECONDS = 25
 
 
 def openssl(*args, directory):
@@ -121,7 +124,85 @@ def status(directory, etcdctl):
     return 0 if has_quorum else 1
 
 
-def simulated_role(directory, etcdctl, shared_ip=None):
+def checked_etcd(request, *args, input_text=None):
+    result = request(*args, input_text=input_text)
+    if result.returncode:
+        raise ConnectionError(result.stderr.strip())
+    return json.loads(result.stdout)
+
+
+def read_role_records(request):
+    result = checked_etcd(request, "get", ROLE_PREFIX, "--prefix", "--consistency=l")
+    return {base64.b64decode(item["key"]).decode(): item for item in result.get("kvs", [])}
+
+
+def record_value(record):
+    return base64.b64decode(record.get("value", "")).decode()
+
+
+def role_transaction(request, compares, changes):
+    body = "\n".join(compares) + "\n\n" + "\n".join(changes) + "\n\n\n"
+    return checked_etcd(request, "txn", input_text=body).get("succeeded", False)
+
+
+def record_revision(key, record):
+    return f'mod("{key}") = "{int(record.get("mod_revision", 0))}"'
+
+
+def screen_sync_ready(status_port, member, active):
+    from urllib.request import ProxyHandler, build_opener
+
+    opener = build_opener(ProxyHandler({}))
+    try:
+        with opener.open(f"http://127.0.0.1:{status_port}/summary", timeout=3) as response:
+            summary = json.load(response)
+    except (OSError, ValueError):
+        return False
+    return (
+        summary.get("quorum_ok") and summary.get("active_node") == member
+        and summary.get("revision") == active["mod_revision"]
+        and summary.get("standby_reachable") and summary.get("screen_sync_state") == "synced"
+    )
+
+
+def planned_switchover(directory, etcdctl, status_port):
+    member, request = local_client(directory, etcdctl)
+    if member not in MEMBERS[:2]:
+        raise ValueError("Request the switchover from the active OPCBridge peer.")
+    target = next(peer for peer in MEMBERS[:2] if peer != member)
+    active = read_role_records(request).get(ACTIVE_KEY, {})
+    if record_value(active) != member:
+        raise ValueError("Request the switchover from the active OPCBridge peer.")
+
+    if not screen_sync_ready(status_port, member, active):
+        raise ValueError("Switchover requires confirmed quorum and matching standby screens.")
+
+    grant = checked_etcd(request, "lease", "grant", str(HANDOFF_SECONDS))
+    deadline = time.monotonic() + HANDOFF_SECONDS + LEASE_SECONDS
+    lease_id = int(grant["ID"])
+    requested = False
+    try:
+        requested = role_transaction(request, [
+            record_revision(ACTIVE_KEY, active), record_revision(HANDOFF_KEY, {})
+        ], [f'put {HANDOFF_KEY} {target}:{active["mod_revision"]} --lease={lease_id:x}'])
+        if not requested:
+            raise ValueError("The active role changed or a switchover is already pending.")
+        print(f"Requested switchover to {target}; waiting for the standby to acknowledge.", flush=True)
+        while time.monotonic() < deadline:
+            records = read_role_records(request)
+            if record_value(records.get(ACTIVE_KEY, {})) == target:
+                print(f"Switchover complete: {target} holds the simulated role.")
+                return 0
+            if HANDOFF_KEY not in records and record_value(records.get(ACTIVE_KEY, {})) == member:
+                break
+            time.sleep(1)
+        raise ValueError("Switchover did not complete. Check both role terminals.")
+    finally:
+        if not requested:
+            request("lease", "revoke", f"{lease_id:x}")
+
+
+def simulated_role(directory, etcdctl, shared_ip=None, status_port=2382):
     member, request = local_client(directory, etcdctl)
     if member not in MEMBERS[:2]:
         raise ValueError("Run the simulated role on an OPCBridge peer.")
@@ -133,12 +214,6 @@ def simulated_role(directory, etcdctl, shared_ip=None):
     lease = None
     vacant_since = None
     previous = None
-
-    def checked(*args, input_text=None):
-        result = request(*args, input_text=input_text)
-        if result.returncode:
-            raise ConnectionError(result.stderr.strip())
-        return json.loads(result.stdout)
 
     def announce(role, active=None, preferred=None):
         nonlocal previous
@@ -152,7 +227,7 @@ def simulated_role(directory, etcdctl, shared_ip=None):
 
     def renew(lease_id):
         started = time.monotonic()
-        renewal = checked("lease", "keep-alive", "--once", f"{lease_id:x}")
+        renewal = checked_etcd(request, "lease", "keep-alive", "--once", f"{lease_id:x}")
         ttl = int(renewal.get("TTL", 0))
         if ttl <= 0:
             raise ConnectionError("Simulated role lease expired.")
@@ -171,23 +246,38 @@ def simulated_role(directory, etcdctl, shared_ip=None):
     try:
         while True:
             try:
-                records = {
-                    base64.b64decode(item["key"]).decode(): item
-                    for item in checked("get", ROLE_PREFIX, "--prefix", "--consistency=l").get("kvs", [])
-                }
+                records = read_role_records(request)
                 active = records.get(ACTIVE_KEY, {})
                 last = records.get(LAST_ACTIVE_KEY, {})
-                owner = base64.b64decode(active.get("value", "")).decode() or None
-                preferred = base64.b64decode(last.get("value", "")).decode() or MEMBERS[0]
+                handoff = records.get(HANDOFF_KEY, {})
+                ack = records.get(HANDOFF_ACK_KEY, {})
+                owner = record_value(active)
+                preferred = record_value(last) or MEMBERS[0]
+                target, _, source_revision = record_value(handoff).partition(":")
+                if target not in MEMBERS[:2]:
+                    target = ""
+                handoff_from_owner = target and owner != target and source_revision == str(active.get("mod_revision"))
                 if owner:
                     vacant_since = None
                     if lease is not None and int(active.get("lease", 0)) == lease:
-                        renew(lease)
-                        announce("active", owner, preferred)
+                        if handoff_from_owner and record_value(ack) == record_value(handoff):
+                            revoke(lease)
+                            lease = None
+                            announce("releasing", preferred=target)
+                        else:
+                            renew(lease)
+                            announce("active", owner, preferred)
                     else:
                         if shared_ip:
                             shared_ip.withdraw()
                         lease = None
+                        if (
+                            handoff_from_owner and target == member and record_value(ack) != record_value(handoff)
+                            and screen_sync_ready(status_port, owner, active)
+                        ):
+                            role_transaction(request, [
+                                record_revision(ACTIVE_KEY, active), record_revision(HANDOFF_KEY, handoff)
+                            ], [f'put {HANDOFF_ACK_KEY} {record_value(handoff)} --lease={int(handoff["lease"]):x}'])
                         announce("standby", owner, preferred)
                 else:
                     if shared_ip:
@@ -196,17 +286,19 @@ def simulated_role(directory, etcdctl, shared_ip=None):
                     now = time.monotonic()
                     if vacant_since is None:
                         vacant_since = now
-                    if member == preferred or now - vacant_since >= RECOVERY_SECONDS:
-                        grant = checked("lease", "grant", str(LEASE_SECONDS))
+                    handoff_ready = target and record_value(ack) == record_value(handoff)
+                    eligible = (member == target) if handoff_ready else (
+                        member == preferred or now - vacant_since >= RECOVERY_SECONDS
+                    )
+                    if eligible:
+                        grant = checked_etcd(request, "lease", "grant", str(LEASE_SECONDS))
                         lease = int(grant["ID"])
-                        revision = int(last.get("mod_revision", 0))
-                        transaction = (
-                            f'create("{ACTIVE_KEY}") = "0"\n'
-                            f'mod("{LAST_ACTIVE_KEY}") = "{revision}"\n\n'
-                            f'put {ACTIVE_KEY} {member} --lease={lease:x}\n'
-                            f'put {LAST_ACTIVE_KEY} {member}\n\n\n'
-                        )
-                        if checked("txn", input_text=transaction).get("succeeded"):
+                        compares = [record_revision(ACTIVE_KEY, {}), record_revision(LAST_ACTIVE_KEY, last),
+                                    record_revision(HANDOFF_KEY, handoff), record_revision(HANDOFF_ACK_KEY, ack)]
+                        changes = [f"put {ACTIVE_KEY} {member} --lease={lease:x}", f"put {LAST_ACTIVE_KEY} {member}"]
+                        if handoff:
+                            changes.extend([f"del {HANDOFF_KEY}", f"del {HANDOFF_ACK_KEY}"])
+                        if role_transaction(request, compares, changes):
                             if shared_ip:
                                 renew(lease)
                             announce("active", member, member)
@@ -215,7 +307,7 @@ def simulated_role(directory, etcdctl, shared_ip=None):
                             lease = None
                             vacant_since = None
                     else:
-                        announce("waiting", preferred=preferred)
+                        announce("waiting", preferred=target if handoff_ready else preferred)
             except (ConnectionError, subprocess.TimeoutExpired):
                 # Do not renew after a failed read. A fresh transaction is
                 # required to acquire a role after the existing lease is gone.
@@ -245,6 +337,7 @@ def main():
     role = commands.add_parser("simulate-role", help="Run the lab-only active role on one peer")
     role.add_argument("directory", type=Path)
     role.add_argument("--etcdctl", default="etcdctl")
+    role.add_argument("--status-port", type=int, default=2382, help="Loopback screen sync status port")
     role.add_argument("--shared-ip", type=ipaddress.IPv4Address,
                       help="Move an unused IPv4 test address between Linux peers")
     compare = commands.add_parser("compare-screens", help="Compare saved screens on both HMI peers")
@@ -255,6 +348,10 @@ def main():
     sync.add_argument("--port", type=int, default=3000, help="Local HMI port")
     sync.add_argument("--etcdctl", default="etcdctl")
     sync.add_argument("--status-port", type=int, default=2382, help="Loopback HMI status port")
+    switch = commands.add_parser("switchover", help="Request a planned lab switchover from the active peer")
+    switch.add_argument("directory", type=Path)
+    switch.add_argument("--etcdctl", default="etcdctl")
+    switch.add_argument("--status-port", type=int, default=2382)
     args = parser.parse_args()
     try:
         if args.action == "init":
@@ -270,7 +367,9 @@ def main():
             initialize(args.directory, addresses)
             return 0
         if args.action == "simulate-role":
-            return simulated_role(args.directory, args.etcdctl, args.shared_ip)
+            return simulated_role(args.directory, args.etcdctl, args.shared_ip, args.status_port)
+        if args.action == "switchover":
+            return planned_switchover(args.directory, args.etcdctl, args.status_port)
         if args.action == "compare-screens":
             from screen_sync import compare_screens
             return compare_screens(args.directory, args.port)
