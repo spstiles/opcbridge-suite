@@ -28186,10 +28186,10 @@ function renderLiveTagsInto(tbody, tags) {
       <td><code>${escapeHtml(displayName)}</code></td>
       <td><code>${escapeHtml(datatype)}</code></td>
       <td class="${cls}"><code>${status}</code></td>
-      <td><code>${escapeHtml(value)}</code></td>
+      <td title="${escapeHtml(value)}"><code>${escapeHtml(value)}</code></td>
       <td><code>${writable}</code></td>
       <td class="live-tag-action"></td>
-      <td><code>${ts}</code></td>
+      <td title="${escapeHtml(ts)}"><code>${escapeHtml(ts)}</code></td>
     `;
 
     if (t?.writable === true && t.enabled !== false && conn && conn !== '_system' && name && !t.is_array_root) {
