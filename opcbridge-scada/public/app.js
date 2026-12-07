@@ -28126,9 +28126,38 @@ function computeTagStatus(t) {
   return { status, cls, hasSnap };
 }
 
+let liveTagWriteInFlight = false;
+
+async function writeLiveTag(connectionId, tagName) {
+  if (liveTagWriteInFlight || !hasPerm('opcbridge.write_tags')) return;
+  const target = `${displayConnectionName(connectionId)} / ${tagName}`;
+  const value = window.prompt(`Enter the value to write to ${target}:`);
+  if (value === null) return;
+
+  const status = document.getElementById('workspaceLiveTagsWriteStatus');
+  const tbody = els.workspaceLiveTagsTbody;
+  liveTagWriteInFlight = true;
+  tbody.querySelectorAll('.live-tag-write').forEach((button) => { button.disabled = true; });
+  status.textContent = `Writing ${target}…`;
+  try {
+    const result = await apiPostJson('/api/opcbridge/write', { connection_id: connectionId, name: tagName, value });
+    if (!result?.ok) throw new Error(result?.error || 'OPCBridge did not confirm the write.');
+    status.textContent = `Write successful for ${target}.`;
+    void loadVisibleLiveTags().then(renderLiveTags).catch(() => {});
+  } catch (err) {
+    status.textContent = err.status && err.status < 500
+      ? `Write rejected for ${target}. ${err.message}`
+      : `Write could not be confirmed for ${target}. ${err.message}`;
+  } finally {
+    liveTagWriteInFlight = false;
+    tbody.querySelectorAll('.live-tag-write').forEach((button) => { button.disabled = false; });
+  }
+}
+
 function renderLiveTagsInto(tbody, tags) {
   if (!tbody) return;
   tbody.textContent = '';
+  const canWrite = hasPerm('opcbridge.write_tags');
   (tags || []).forEach((t) => {
     const { status, cls, hasSnap } = computeTagStatus(t);
 
@@ -28156,10 +28185,22 @@ function renderLiveTagsInto(tbody, tags) {
       <td><code>${escapeHtml(displayName)}</code></td>
       <td><code>${escapeHtml(datatype)}</code></td>
       <td class="${cls}"><code>${status}</code></td>
-      <td><code>${value}</code></td>
+      <td><code>${escapeHtml(value)}</code></td>
       <td><code>${writable}</code></td>
       <td><code>${ts}</code></td>
+      <td></td>
     `;
+
+    if (canWrite && t?.writable === true && t.enabled !== false && conn && conn !== '_system' && name && status !== 'ARRAY') {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'btn live-tag-write';
+      button.textContent = 'Write';
+      button.setAttribute('aria-label', `Write ${displayConnectionName(conn)} / ${displayName}`);
+      button.disabled = liveTagWriteInFlight;
+      button.addEventListener('click', () => { void writeLiveTag(conn, name); });
+      tr.lastElementChild.appendChild(button);
+    }
 
     tbody.appendChild(tr);
   });

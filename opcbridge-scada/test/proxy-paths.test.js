@@ -30,3 +30,54 @@ test('permitting the snapshot does not open other workspace or arbitrary proxy p
     assert.equal(ctx.isAllowedOpcbridgePath(endpoint), false, endpoint);
   }
 });
+
+test('tag write proxy checks session permission before sending privileged writes', async () => {
+  let authStatus;
+  const responses = [];
+  const writes = [];
+  const proxyCtx = vm.createContext({
+    URL,
+    Buffer,
+    ADMIN_TOKEN: 'internal-admin',
+    WRITE_TOKEN: 'internal-write',
+    fetchOpcbridgeAuthStatus: async (req) => {
+      assert.equal(req.headers.cookie, 'session=test');
+      if (authStatus instanceof Error) throw authStatus;
+      return authStatus;
+    },
+    sendJson: (_res, status) => responses.push(status),
+    readBody: async () => Buffer.from('{"connection_id":"lab","name":"LabValue[0]","value":"42"}'),
+    http: {
+      request: (options) => ({
+        on() {},
+        end: (body) => writes.push({ options, body: JSON.parse(body.toString()) })
+      })
+    }
+  });
+  const authStart = source.indexOf('function authStatusHasPerm(');
+  vm.runInContext(source.slice(authStart, source.indexOf('function authStatusIsLoggedIn(', authStart)), proxyCtx);
+  vm.runInContext(source.slice(start, source.indexOf('const server = http.createServer', start)), proxyCtx);
+
+  const req = {
+    url: '/api/opcbridge/write',
+    method: 'POST',
+    headers: { 'content-type': 'application/json', cookie: 'session=test' }
+  };
+  const target = { scheme: 'http', host: 'localhost', port: 8080 };
+
+  for (const status of [{}, { user: { permissions: ['opcbridge.edit_config'] } }, new Error('offline')]) {
+    authStatus = status;
+    await proxyCtx.proxy(req, {}, target, 'opcbridge');
+  }
+  assert.deepEqual(responses, [403, 403, 503]);
+  assert.equal(writes.length, 0);
+
+  authStatus = { user: { permissions: ['opcbridge.write_tags'] } };
+  await proxyCtx.proxy(req, {}, target, 'opcbridge');
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].options.path, '/write');
+  assert.equal(writes[0].options.headers['X-Admin-Token'], 'internal-admin');
+  assert.deepEqual(writes[0].body, {
+    connection_id: 'lab', name: 'LabValue[0]', value: '42', token: 'internal-write'
+  });
+});

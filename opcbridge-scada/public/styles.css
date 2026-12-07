@@ -1649,6 +1649,11 @@ pre.mono { margin: 0; padding: 12px; overflow: auto; }
 }
 
 .btn:disabled { opacity: .45; cursor: not-allowed; }
+.live-tags-table td:last-child { padding-block: 2px; }
+.btn.live-tag-write {
+  min-height: 22px;
+  padding: 1px 5px;
+}
 .btn:hover:not(:disabled) { background: #20314a; border-color: #4f8cff; }
 .btn.primary { background: rgba(54,211,153,.16); border-color: rgba(54,211,153,.52); }
 .btn.danger { background: rgba(255,107,107,.14); border-color: rgba(255,107,107,.52); }

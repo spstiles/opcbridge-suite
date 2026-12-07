@@ -3359,6 +3359,29 @@ async function proxy(req, res, target, prefixName) {
     return;
   }
 
+  if (prefixName === 'opcbridge' && upstreamPathname === '/write') {
+    if (req.method !== 'POST') {
+      sendJson(res, 405, { ok: false, error: 'Tag writes require POST.' });
+      return;
+    }
+    const contentType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+    if (contentType !== 'application/json') {
+      sendJson(res, 415, { ok: false, error: 'Tag writes require JSON.' });
+      return;
+    }
+    let status;
+    try {
+      status = await fetchOpcbridgeAuthStatus(req, { opcbridge: target });
+    } catch {
+      sendJson(res, 503, { ok: false, error: 'Could not verify tag write permission.' });
+      return;
+    }
+    if (!authStatusHasPerm(status, 'opcbridge.write_tags')) {
+      sendJson(res, 403, { ok: false, error: 'Write tags permission is required.' });
+      return;
+    }
+  }
+
   const upstreamPath = upstreamPathname + url.search;
 
   const headers = {
