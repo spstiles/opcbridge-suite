@@ -3347,6 +3347,9 @@ function upstreamRequestBodyLimitBytes(prefixName, upstreamPathname) {
   return 2 * 1024 * 1024;
 }
 
+const LIVE_TAGS_INSTANCE = crypto.randomUUID();
+const LIVE_TAGS_INSTANCE_HEADER = 'x-opcbridge-live-tags-instance';
+
 async function proxy(req, res, target, prefixName) {
   const { scheme, host, port } = target;
   const client = scheme === 'https' ? https : http;
@@ -3359,6 +3362,10 @@ async function proxy(req, res, target, prefixName) {
     return;
   }
 
+  if (prefixName === 'opcbridge' && ['/tags', '/tags/query', '/write'].includes(upstreamPathname)) {
+    res.setHeader(LIVE_TAGS_INSTANCE_HEADER, LIVE_TAGS_INSTANCE);
+  }
+
   if (prefixName === 'opcbridge' && upstreamPathname === '/write') {
     if (req.method !== 'POST') {
       sendJson(res, 405, { ok: false, error: 'Tag writes require POST.' });
@@ -3367,6 +3374,14 @@ async function proxy(req, res, target, prefixName) {
     const contentType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
     if (contentType !== 'application/json') {
       sendJson(res, 415, { ok: false, error: 'Tag writes require JSON.' });
+      return;
+    }
+    const expectedInstance = req.headers[LIVE_TAGS_INSTANCE_HEADER];
+    if (expectedInstance && expectedInstance !== LIVE_TAGS_INSTANCE) {
+      sendJson(res, 409, {
+        ok: false, code: 'live_tags_instance_changed',
+        error: 'The active SCADA server changed. Select the refreshed tag and try again.'
+      });
       return;
     }
     let status;

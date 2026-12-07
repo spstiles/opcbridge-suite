@@ -12233,8 +12233,9 @@ function serviceUnavailableMessage(url, detail = '') {
   return `service is unavailable${detail}`;
 }
 
-async function apiGet(url, { timeoutMs = 30000 } = {}) {
+async function apiGet(url, { timeoutMs = 30000, onResponse } = {}) {
   const res = await fetchWithTimeout(url, { cache: 'no-store', credentials: 'same-origin', headers: { Accept: 'application/json' } }, timeoutMs);
+  onResponse?.(res);
   if (!res.ok) {
     if (res.status === 401 || res.status === 403) {
       refreshUserAuthLine().catch(() => {});
@@ -12302,13 +12303,14 @@ async function apiGetText(url, { timeoutMs = 30000 } = {}) {
   return res.text();
 }
 
-async function apiPostJson(url, bodyObj, { timeoutMs = 120000 } = {}) {
+async function apiPostJson(url, bodyObj, { timeoutMs = 120000, headers = {}, onResponse } = {}) {
   const res = await fetchWithTimeout(url, {
     method: 'POST',
     credentials: 'same-origin',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json', ...headers },
     body: JSON.stringify(bodyObj || {})
   }, timeoutMs);
+  onResponse?.(res);
   const text = await res.text();
   let parsed = null;
   try { parsed = JSON.parse(text); } catch { parsed = { ok: false, error: text || `HTTP ${res.status}` }; }
@@ -28126,11 +28128,20 @@ function computeTagStatus(t) {
   return { status, cls, hasSnap };
 }
 
+const LIVE_TAGS_INSTANCE_HEADER = 'x-opcbridge-live-tags-instance';
 let liveTagWriteInFlight = false;
 
-async function writeLiveTag(connectionId, tagName) {
+function liveTagWriteError(message, connectionId, connectionName) {
+  const detail = String(message || '');
+  if (detail.startsWith('Connection/tag not found for write')) {
+    return 'This connection or tag is unavailable on the current server. Reload SCADA and select the tag again.';
+  }
+  return detail.replaceAll(`[${connectionId}]`, () => `[${connectionName}]`);
+}
+
+async function writeLiveTag(connectionId, tagName, connectionName, instance) {
   if (liveTagWriteInFlight || !hasPerm('opcbridge.write_tags')) return;
-  const target = `${displayConnectionName(connectionId)} / ${tagName}`;
+  const target = `${connectionName} / ${tagName}`;
   const value = window.prompt(`Enter the value to write to ${target}:`);
   if (value === null) return;
 
@@ -28140,14 +28151,19 @@ async function writeLiveTag(connectionId, tagName) {
   tbody.querySelectorAll('.live-tag-write').forEach((button) => { button.disabled = true; });
   status.textContent = `Writing ${target}…`;
   try {
-    const result = await apiPostJson('/api/opcbridge/write', { connection_id: connectionId, name: tagName, value });
+    const headers = instance ? { [LIVE_TAGS_INSTANCE_HEADER]: instance } : {};
+    const result = await apiPostJson('/api/opcbridge/write', { connection_id: connectionId, name: tagName, value }, { headers });
     if (!result?.ok) throw new Error(result?.error || 'OPCBridge did not confirm the write.');
     status.textContent = `Write successful for ${target}.`;
     void loadVisibleLiveTags().then(renderLiveTags).catch(() => {});
   } catch (err) {
+    const detail = liveTagWriteError(err.message, connectionId, connectionName);
     status.textContent = err.status && err.status < 500
-      ? `Write rejected for ${target}. ${err.message}`
-      : `Write could not be confirmed for ${target}. ${err.message}`;
+      ? `Write rejected for ${target}. ${detail}`
+      : `Write could not be confirmed for ${target}. ${detail}`;
+    if (err.response?.code === 'live_tags_instance_changed') {
+      void loadVisibleLiveTags().then(renderLiveTags).catch(() => {});
+    }
   } finally {
     liveTagWriteInFlight = false;
     const canWrite = hasPerm('opcbridge.write_tags');
@@ -28155,7 +28171,7 @@ async function writeLiveTag(connectionId, tagName) {
   }
 }
 
-function renderLiveTagsInto(tbody, tags) {
+function renderLiveTagsInto(tbody, tags, instance) {
   if (!tbody) return;
   tbody.textContent = '';
   const canWrite = hasPerm('opcbridge.write_tags');
@@ -28165,6 +28181,10 @@ function renderLiveTagsInto(tbody, tags) {
     const tr = document.createElement('tr');
 
     const conn = String(t?.connection_id || '');
+    const resolvedName = displayConnectionName(conn, t?.connection_name);
+    const connectionName = resolvedName === conn && /^connection_[0-9a-f]+$/i.test(conn)
+      ? 'Unnamed connection'
+      : resolvedName;
     const name = String(t?.tag || t?.name || '');
     const displayName = conn === '_system' ? displaySystemTagName(name) : name;
     const datatype = String(t?.datatype || '');
@@ -28182,7 +28202,7 @@ function renderLiveTagsInto(tbody, tags) {
       : '';
 
     tr.innerHTML = `
-      <td><code>${escapeHtml(displayConnectionName(conn))}</code></td>
+      <td><code>${escapeHtml(connectionName)}</code></td>
       <td><code>${escapeHtml(displayName)}</code></td>
       <td><code>${escapeHtml(datatype)}</code></td>
       <td class="${cls}"><code>${status}</code></td>
@@ -28197,10 +28217,10 @@ function renderLiveTagsInto(tbody, tags) {
       button.type = 'button';
       button.className = 'btn live-tag-write';
       button.textContent = 'Write';
-      button.setAttribute('aria-label', `Write ${displayConnectionName(conn)} / ${displayName}`);
+      button.setAttribute('aria-label', `Write ${connectionName} / ${displayName}`);
       button.disabled = liveTagWriteInFlight || !canWrite;
       if (!canWrite) button.title = 'Write tags permission is required.';
-      button.addEventListener('click', () => { void writeLiveTag(conn, name); });
+      button.addEventListener('click', () => { void writeLiveTag(conn, name, connectionName, instance); });
       tr.querySelector('.live-tag-action').appendChild(button);
     }
 
@@ -28223,7 +28243,7 @@ function renderLiveTags(tagsResp) {
 
   updateWorkspaceLiveTagFilterLabel();
   if (isPanelActive('tab-workspace')) {
-    renderLiveTagsInto(els.workspaceLiveTagsTbody, tags);
+    renderLiveTagsInto(els.workspaceLiveTagsTbody, tags, tagsResp?.instance);
     const selected = state.selectedNodeId ? findWorkspaceNodeById(state.workspaceTreeRoot, state.selectedNodeId) : null;
     const selectedType = String(selected?.type || '');
     if (selected && (selectedType === 'system_folder' || selectedType === 'system_group')) {
@@ -28299,6 +28319,7 @@ function liveTagsBuildVisibleResponse() {
     offset: start,
     limit,
     virtual_index: true,
+    instance: page.instance || '',
     scopeKey: page.scopeKey || '',
     search: page.search || ''
   };
@@ -28348,7 +28369,7 @@ function sessionSystemRowsForLiveParams(params) {
   });
 }
 
-async function loadVisibleLiveTags() {
+async function loadVisibleLiveTags(retryOnInstanceChange = true) {
   if (document.visibilityState === 'hidden') return liveTagsBuildVisibleResponse();
   const page = state.liveTagsPaging || { offset: 0, limit: 250, search: '', scopeKey: '', index: [], valueByKey: new Map() };
   state.liveTagsPaging = page;
@@ -28356,11 +28377,17 @@ async function loadVisibleLiveTags() {
   const generation = page.requestGeneration = (page.requestGeneration || 0) + 1;
   const isCurrent = () => state.liveTagsPaging === page && page.requestGeneration === generation
     && document.visibilityState !== 'hidden';
+  let responseInstance = '';
+  const onResponse = (res) => { responseInstance = res.headers.get(LIVE_TAGS_INSTANCE_HEADER) || ''; };
+  const reloadAfterInstanceChange = () => retryOnInstanceChange
+    ? loadVisibleLiveTags(false)
+    : liveTagsBuildVisibleResponse();
 
   if (!page.indexLoaded) {
     params.set('limit', '0');
-    const indexResp = await apiGet(`/api/opcbridge/tags?${params.toString()}`, { timeoutMs: 30000 });
+    const indexResp = await apiGet(`/api/opcbridge/tags?${params.toString()}`, { timeoutMs: 30000, onResponse });
     if (!isCurrent()) return liveTagsBuildVisibleResponse();
+    if (updateLiveTagsInstance(page, responseInstance)) return reloadAfterInstanceChange();
     const indexByKey = new Map();
     [...(Array.isArray(indexResp?.tags) ? indexResp.tags : []), ...sessionSystemRowsForLiveParams(params)].forEach((row) => {
       const key = liveTagKey(row);
@@ -28394,8 +28421,9 @@ async function loadVisibleLiveTags() {
     .map((row) => ({ connection_id: String(row?.connection_id || ''), name: String(row?.name || row?.tag || '') }))
     .filter((row) => row.connection_id && row.name);
   if (queryTags.length) {
-    const liveResp = await apiPostJson('/api/opcbridge/tags/query', { tags: queryTags }, { timeoutMs: 15000 });
+    const liveResp = await apiPostJson('/api/opcbridge/tags/query', { tags: queryTags }, { timeoutMs: 15000, onResponse });
     if (!isCurrent()) return liveTagsBuildVisibleResponse();
+    if (updateLiveTagsInstance(page, responseInstance)) return reloadAfterInstanceChange();
     const valueByKey = page.valueByKey instanceof Map ? page.valueByKey : new Map();
     (Array.isArray(liveResp?.tags) ? liveResp.tags : []).forEach((row) => {
       const key = liveTagKey(row);
@@ -28404,6 +28432,19 @@ async function loadVisibleLiveTags() {
     page.valueByKey = valueByKey;
   }
   return liveTagsBuildVisibleResponse();
+}
+
+function updateLiveTagsInstance(page, instance) {
+  if (!instance || page.instance === instance) return false;
+  const changed = Boolean(page.instance) || page.indexLoaded;
+  page.instance = instance;
+  if (changed) {
+    // A connection filter from the former server may carry a node-local ID.
+    state.liveTagFilter = { type: 'all', label: 'All' };
+    resetLiveTagsViewport();
+    renderLiveTags(liveTagsBuildVisibleResponse());
+  }
+  return changed;
 }
 
 function wireLiveTagsPagingUi() {

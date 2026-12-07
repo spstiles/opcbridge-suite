@@ -22,3 +22,21 @@ test('friendly connection names reject case/space duplicates and allow self-rena
  c.state.workspaceDeletePaths.add('a');
  await vm.runInContext('validateUniqueConnectionName("Field Ops")',c);
 });
+
+test('Live Tags write errors identify the friendly target without exposing its internal ID', () => {
+  const context = vm.createContext({});
+  const start = source.indexOf('function liveTagWriteError(');
+  vm.runInContext(source.slice(start, source.indexOf('async function writeLiveTag(', start)), context);
+
+  const id = 'connection_abc123';
+  assert.equal(
+    context.liveTagWriteError(`Connection/tag not found for write: [${id}].LabValue0`, id, 'TestServer'),
+    'This connection or tag is unavailable on the current server. Reload SCADA and select the tag again.'
+  );
+  assert.equal(
+    context.liveTagWriteError(`Write failed for [${id}].LabValue0: timed out`, id, 'TestServer'),
+    'Write failed for [TestServer].LabValue0: timed out'
+  );
+  const denied = 'PLC write denied: no confirmed active role.';
+  assert.equal(context.liveTagWriteError(denied, id, 'TestServer'), denied);
+});

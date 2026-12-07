@@ -294,3 +294,48 @@ test('Overview shows active sweep and sample age, with clear warmup and idle sta
   info.reason = 'no successful reads within the connection health window';
   assert.match(render(), /PLC: FAILED - no successful reads within the connection health window/);
 });
+
+test('Live Tags discards the former node index and connection filter after failover', async () => {
+  const source = require('node:fs').readFileSync(require('node:path').join(__dirname, '../public/app.js'), 'utf8');
+  const oldTag = { connection_id: 'old-id', name: 'LabValue0' };
+  const newTag = { connection_id: 'new-id', name: 'LabValue0' };
+  const page = { instance: 'old-node', indexLoaded: true, index: [oldTag], valueByKey: new Map() };
+  const state = { liveTagsPaging: page, liveTagFilter: { type: 'device', connection_id: 'old-id' } };
+  const requested = [];
+  const cleared = [];
+  const respondFromNewNode = (onResponse) => onResponse({ headers: { get: () => 'new-node' } });
+  const context = require('node:vm').createContext({
+    state, Map, document: { visibilityState: 'visible' }, els: {},
+    LIVE_TAGS_INSTANCE_HEADER: 'x-opcbridge-live-tags-instance',
+    liveTagsQueryParamsForCurrentScope: () => ({
+      params: new URLSearchParams(state.liveTagFilter.connection_id ? { connection_id: state.liveTagFilter.connection_id } : {})
+    }),
+    liveTagsBuildVisibleResponse: () => ({ instance: page.instance, tags: page.index }),
+    renderLiveTags: (response) => cleared.push(response.tags),
+    scadaViewerDemand: { release() {} },
+    apiGet: async (url, { onResponse }) => {
+      assert.equal(new URL(url, 'http://local').searchParams.has('connection_id'), false);
+      respondFromNewNode(onResponse);
+      return { tags: [newTag] };
+    },
+    apiPostJson: async (path, body, { onResponse }) => {
+      assert.equal(path, '/api/opcbridge/tags/query');
+      requested.push(body.tags[0].connection_id);
+      respondFromNewNode(onResponse);
+      return { tags: [] };
+    },
+    sessionSystemRowsForLiveParams: () => [], liveTagKey: (row) => row.connection_id,
+    isPanelActive: () => false, compareLiveTagIndexRows: () => 0
+  });
+  require('node:vm').runInContext(source.slice(source.indexOf('function resetLiveTagsViewport()'),
+    source.indexOf('function liveTagKey(')), context);
+  require('node:vm').runInContext(source.slice(source.indexOf('async function loadVisibleLiveTags('),
+    source.indexOf('function wireLiveTagsPagingUi(')), context);
+  const result = await context.loadVisibleLiveTags();
+  assert.equal(state.liveTagFilter.type, 'all');
+  assert.equal(cleared.length, 1);
+  assert.equal(cleared[0].length, 0);
+  assert.deepEqual(requested, ['old-id', 'new-id']);
+  assert.equal(result.instance, 'new-node');
+  assert.equal(result.tags[0], newTag);
+});

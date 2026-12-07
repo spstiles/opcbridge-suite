@@ -35,9 +35,12 @@ test('tag write proxy checks session permission before sending privileged writes
   let authStatus;
   const responses = [];
   const writes = [];
+  const responseHeaders = {};
+  const res = { setHeader: (name, value) => { responseHeaders[name] = value; } };
   const proxyCtx = vm.createContext({
     URL,
     Buffer,
+    crypto: { randomUUID: () => "current-node" },
     ADMIN_TOKEN: 'internal-admin',
     WRITE_TOKEN: 'internal-write',
     fetchOpcbridgeAuthStatus: async (req) => {
@@ -67,13 +70,21 @@ test('tag write proxy checks session permission before sending privileged writes
 
   for (const status of [{}, { user: { permissions: ['opcbridge.edit_config'] } }, new Error('offline')]) {
     authStatus = status;
-    await proxyCtx.proxy(req, {}, target, 'opcbridge');
+    await proxyCtx.proxy(req, res, target, 'opcbridge');
   }
   assert.deepEqual(responses, [403, 403, 503]);
   assert.equal(writes.length, 0);
 
   authStatus = { user: { permissions: ['opcbridge.write_tags'] } };
-  await proxyCtx.proxy(req, {}, target, 'opcbridge');
+  const instanceHeader = 'x-opcbridge-live-tags-instance';
+  req.headers[instanceHeader] = 'former-node';
+  await proxyCtx.proxy(req, res, target, 'opcbridge');
+  assert.deepEqual(responses, [403, 403, 503, 409]);
+  assert.equal(responseHeaders[instanceHeader], 'current-node');
+  assert.equal(writes.length, 0);
+
+  req.headers[instanceHeader] = responseHeaders[instanceHeader];
+  await proxyCtx.proxy(req, res, target, 'opcbridge');
   assert.equal(writes.length, 1);
   assert.equal(writes[0].options.path, '/write');
   assert.equal(writes[0].options.headers['X-Admin-Token'], 'internal-admin');
