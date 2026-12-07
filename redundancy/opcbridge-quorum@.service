@@ -1,0 +1,25 @@
+[Unit]
+Description=OPCBridge quorum member (%i)
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/etc/opcbridge-quorum/%i/etcd.json
+
+[Service]
+Type=exec
+User=opcbridge-quorum
+Group=opcbridge-quorum
+WorkingDirectory=/etc/opcbridge-quorum/%i
+StateDirectory=opcbridge-quorum/%i
+StateDirectoryMode=0700
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/env etcd --config-file /etc/opcbridge-quorum/%i/etcd.json
+Restart=on-failure
+RestartSec=2
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

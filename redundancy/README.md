@@ -1,5 +1,63 @@
 # Three-node quorum lab
 
+## Linux service packaging
+
+The suite installer registers `opcbridge-quorum@peer.service` whenever
+it installs the OPCBridge component on a systemd host. On a separate
+Linux witness, run `sudo ./install_witness.sh` from the checkout to register
+`opcbridge-quorum@witness.service`. The witness installer installs only the
+quorum unit and its service account. Both units run etcd directly and use
+the same etcd release. Put its executable in `/usr/local/bin` or `/usr/bin`
+before enrolling any of the three machines.
+
+The installers leave both instances inactive on a fresh install. The
+instances expect an enrolled, TLS-configured `etcd.json` in
+`/etc/opcbridge-quorum/peer` or `/etc/opcbridge-quorum/witness`. Use the
+matching `/var/lib/opcbridge-quorum/peer` or
+`/var/lib/opcbridge-quorum/witness` as its absolute data directory.
+SCADA enrollment and Windows witness packaging are still pending.
+Use the procedure below to test the native role service with an existing
+lab cluster.
+
+### Test the native role service on enrolled Linux peers
+
+On both OPCBridge VMs, update the checkout and install the OPCBridge
+component with `sudo ./install.sh --components opcbridge`. For an install
+using `--no-build`, build the role binary first with
+`./redundancy/build.sh` if it is missing or out of date.
+
+Keep the existing etcd and screen-sync processes running. Stop
+`simulate-role` on both peers. From each checkout, run:
+
+```sh
+sudo ./redundancy/enable_lab_role.sh MEMBER_DIRECTORY SHARED_IPV4 INTERFACE
+```
+
+Use the same member directory and shared IP that you used for
+`simulate-role`. Supply the interface that carries the shared IP on that
+VM, for example `ens33`. The script restarts OPCBridge with its I/O guard
+enabled and starts the native role service. It uses the existing local
+etcd instance and `etcdctl`. The witness and its simulator can stay as
+they are for this test.
+
+Watch the service on both peers with
+`sudo journalctl -fu opcbridge-redundancy-role`. Verify a write to the
+simulated PLC through the shared IP. Stop the role service on the active
+peer with `sudo systemctl stop opcbridge-redundancy-role`. Wait for the
+other peer to report active and write a different value through the
+same SCADA address. Start the stopped service again with
+`sudo systemctl start opcbridge-redundancy-role` and verify that it
+returns as standby. Stopping the service leaves the bridge's I/O guard
+enabled.
+
+This service replaces the role simulator for the stop/start failover
+test. The Python planned-switchover command still requires
+`simulate-role`; native planned switchover and enrollment are separate
+steps. If the existing etcd processes are started manually, bring them
+back up after a reboot so the native role service can confirm quorum.
+
+## Lab overview
+
 This lab runs a standalone etcd member on each of two OPCBridge machines
 and one witness machine. It exercises Raft over mutually authenticated TLS.
 The status probe only reads cluster state. No OPCBridge services, tag

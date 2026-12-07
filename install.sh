@@ -629,6 +629,10 @@ install_deps() {
     fi
   done
 
+  if printf '%s\n' "${COMPONENTS[@]}" | grep -qx 'opcbridge'; then
+    pkgs+=(iproute2 iputils-arping)
+  fi
+
   # Data logger deps
   if printf '%s\n' "${COMPONENTS[@]}" | grep -qx 'hmi'; then
     pkgs+=(python3 python3-olefile)
@@ -1058,6 +1062,7 @@ build_if_needed() {
 
   if printf '%s\n' "${COMPONENTS[@]}" | grep -qx 'opcbridge'; then
     (cd "$ROOT_DIR/opcbridge" && ./build.sh)
+    "$ROOT_DIR/redundancy/build.sh"
   fi
 
   if printf '%s\n' "${COMPONENTS[@]}" | grep -qx 'alarms'; then
@@ -1095,6 +1100,7 @@ install_opcbridge() {
   [[ -x "$src" ]] || { echo "Missing $src (build first)" >&2; exit 1; }
 
   install -m 0755 "$src" "$PREFIX/bin/opcbridge"
+  install -m 0755 "$ROOT_DIR/build/opcbridge-redundancy-role" "$PREFIX/bin/opcbridge-redundancy-role"
 
   install -m 0755 "$ROOT_DIR/opcbridge/scripts/provision-opcua-identity.sh" \
     "$PREFIX/bin/opcbridge-provision-opcua-identity"
@@ -1760,6 +1766,7 @@ verify_component_installation() {
   case "$component" in
     opcbridge) required=(
       "$PREFIX/bin/opcbridge"
+      "$PREFIX/bin/opcbridge-redundancy-role"
       "$PREFIX/bin/opcbridge-provision-opcua-identity"
       "$PREFIX/VERSION"
       "$CONFIG_ROOT/certs/opcua/identity.json"
@@ -1923,6 +1930,29 @@ install_systemd_units() {
   have_cmd systemctl || { echo "systemctl not found; skipping service install."; return 0; }
 
 	if printf '%s\n' "${COMPONENTS[@]}" | grep -qx 'opcbridge'; then
+	    source "$ROOT_DIR/redundancy/install-quorum-unit.sh"
+	    install_quorum_unit peer "$ROOT_DIR/redundancy"
+	    write_unit "opcbridge-redundancy-role.service" "[Unit]
+Description=OPCBridge lab redundancy role controller
+Wants=network-online.target
+After=network-online.target opcbridge.service
+ConditionPathExists=/etc/opcbridge-quorum/role.env
+
+[Service]
+Type=exec
+EnvironmentFile=/etc/opcbridge-quorum/role.env
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=\"${PREFIX}/bin/opcbridge-redundancy-role\" \${OPCBRIDGE_MEMBER_DIR} \${OPCBRIDGE_SHARED_IP} \${OPCBRIDGE_SHARED_INTERFACE}
+KillMode=mixed
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=12s
+NoNewPrivileges=true
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target
+"
 	    write_unit "opcbridge.service" "[Unit]
 	Description=opcbridge industrial data bridge
 	After=network.target
