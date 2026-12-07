@@ -32,6 +32,29 @@ fences shared IP ownership and PLC traffic remain design decisions. The model
 receives quorum partitions and proof of revocation as test inputs. It does
 not exchange votes, persist state, or manage services.
 
+## Driver request authority
+
+In redundancy mode, both PLC reads and writes require a current active
+grant. The local gate starts closed and uses a boot-time deadline so time
+spent suspended counts toward grant expiry. When admitting queued work,
+capture the election revision. Validate that same revision at driver
+dispatch, after any wait for a connection or lifecycle lock. A new grant
+does not authorize work queued under an old grant.
+
+A request already sent under a valid grant may finish and report its
+result. Discard an unsent queue entry once its grant expires or is
+revoked. If a sent write loses its reply, report the outcome as unknown
+and do not replay it on the newly active peer. Any follow-up read or
+additional write still needs current authority.
+
+The isolated Linux lab can opt in to an expiring local grant published
+by the role process. The core checks it at driver dispatch, and queued
+logic writes carry the original grant. The role process waits for the
+last local deadline before releasing its cluster lease normally. Standby
+value presentation and production service configuration are still pending.
+The local check relies on the host and drivers obeying the gate. External fencing remains the protection against a
+faulty node that continues transmitting.
+
 ## Witness delivery and VM testing
 
 Ship the same witness protocol as a standalone service for Linux (systemd)

@@ -203,7 +203,7 @@ def planned_switchover(directory, etcdctl, status_port):
             request("lease", "revoke", f"{lease_id:x}")
 
 
-def simulated_role(directory, etcdctl, shared_ip=None, status_port=2382):
+def simulated_role(directory, etcdctl, shared_ip=None, status_port=2382, io_authority_file=None):
     member, request = local_client(directory, etcdctl)
     if member not in MEMBERS[:2]:
         raise ValueError("Run the simulated role on an OPCBridge peer.")
@@ -211,6 +211,11 @@ def simulated_role(directory, etcdctl, shared_ip=None, status_port=2382):
     if shared_ip is not None:
         from shared_ip import SharedIP
         shared_ip = SharedIP(shared_ip)
+
+    grant_file = None
+    if io_authority_file is not None:
+        from io_grant import IoGrant, boot_ms
+        grant_file = IoGrant(io_authority_file)
 
     lease = None
     vacant_since = None
@@ -226,16 +231,21 @@ def simulated_role(directory, etcdctl, shared_ip=None, status_port=2382):
                                  if shared_ip else {})}), flush=True)
             previous = state
 
-    def renew(lease_id):
+    def renew(lease_id, revision):
         started = time.monotonic()
+        boot_started = boot_ms() if grant_file else 0
         renewal = checked_etcd(request, "lease", "keep-alive", "--once", f"{lease_id:x}")
         ttl = int(renewal.get("TTL", 0))
         if ttl <= 0:
             raise ConnectionError("Simulated role lease expired.")
         if shared_ip:
             shared_ip.refresh(started + ttl - 1)
+        if grant_file:
+            grant_file.publish(revision, boot_started + (ttl - 1) * 1000)
 
     def revoke(lease_id):
+        if grant_file:
+            grant_file.withdraw()
         if shared_ip and not shared_ip.withdraw():
             return
         if lease_id is not None:
@@ -266,9 +276,11 @@ def simulated_role(directory, etcdctl, shared_ip=None, status_port=2382):
                             lease = None
                             announce("releasing", preferred=target)
                         else:
-                            renew(lease)
+                            renew(lease, int(active["mod_revision"]))
                             announce("active", owner, preferred)
                     else:
+                        if grant_file and grant_file.expires:
+                            grant_file.withdraw()
                         if shared_ip:
                             shared_ip.withdraw()
                         lease = None
@@ -281,6 +293,8 @@ def simulated_role(directory, etcdctl, shared_ip=None, status_port=2382):
                             ], [f'put {HANDOFF_ACK_KEY} {record_value(handoff)} --lease={int(handoff["lease"]):x}'])
                         announce("standby", owner, preferred)
                 else:
+                    if grant_file and grant_file.expires:
+                        grant_file.withdraw()
                     if shared_ip:
                         shared_ip.withdraw()
                     lease = None
@@ -300,8 +314,11 @@ def simulated_role(directory, etcdctl, shared_ip=None, status_port=2382):
                         if handoff:
                             changes.extend([f"del {HANDOFF_KEY}", f"del {HANDOFF_ACK_KEY}"])
                         if role_transaction(request, compares, changes):
-                            if shared_ip:
-                                renew(lease)
+                            if shared_ip or grant_file:
+                                confirmed = read_role_records(request).get(ACTIVE_KEY, {})
+                                if int(confirmed.get("lease", 0)) != lease:
+                                    raise ConnectionError("The acquired active role could not be confirmed.")
+                                renew(lease, int(confirmed["mod_revision"]))
                             announce("active", member, member)
                         else:
                             revoke(lease)
@@ -338,6 +355,7 @@ def main():
     role = commands.add_parser("simulate-role", help="Run the lab-only active role on one peer")
     role.add_argument("directory", type=Path)
     role.add_argument("--etcdctl", default="etcdctl")
+    role.add_argument("--io-authority-file", type=Path, help="Publish a local PLC I/O grant for the isolated lab")
     role.add_argument("--status-port", type=int, default=2382, help="Loopback screen sync status port")
     role.add_argument("--shared-ip", type=ipaddress.IPv4Address,
                       help="Move an unused IPv4 test address between Linux peers")
@@ -378,7 +396,7 @@ def main():
             initialize(args.directory, addresses)
             return 0
         if args.action == "simulate-role":
-            return simulated_role(args.directory, args.etcdctl, args.shared_ip, args.status_port)
+            return simulated_role(args.directory, args.etcdctl, args.shared_ip, args.status_port, args.io_authority_file)
         if args.action == "switchover":
             return planned_switchover(args.directory, args.etcdctl, args.status_port)
         if args.action == "compare-screens":

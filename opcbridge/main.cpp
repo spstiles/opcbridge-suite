@@ -54,6 +54,7 @@
 #include "modbus_read_recovery.h"
 #include "ethernetip_recovery.h"
 #include "poll_health.h"
+#include "redundancy_io_authority_file.h"
 
 // Version info (wired in via build.sh)
 #ifndef OPCBRIDGE_VERSION
@@ -124,6 +125,62 @@ extern "C" {
 #endif
 
 using json = nlohmann::json;
+
+static RedundancyIoAuthorityFile redundancyIo(std::getenv("OPCBRIDGE_REDUNDANCY_AUTHORITY_FILE"));
+
+struct RedundancyIoScope {
+    using Ticket = RedundancyIoAuthorityFile::Ticket;
+    static thread_local const RedundancyIoScope *current;
+    const RedundancyIoScope *previous;
+    std::optional<Ticket> ticket;
+
+    explicit RedundancyIoScope(std::optional<Ticket> queued = std::nullopt)
+        : previous(current), ticket(previous ? previous->ticket :
+              (queued ? queued : (redundancyIo.enabled() ? redundancyIo.admit() : std::nullopt)))
+    {
+        current = this;
+    }
+    ~RedundancyIoScope() { current = previous; }
+};
+
+thread_local const RedundancyIoScope *RedundancyIoScope::current = nullptr;
+
+static bool plc_io_authorized()
+{
+    if (!redundancyIo.enabled()) return true;
+    const auto *scope = RedundancyIoScope::current;
+    return scope ? (scope->ticket && redundancyIo.canDispatch(*scope->ticket)) : redundancyIo.admit().has_value();
+}
+
+static int32_t authorized_plc_create(const char *attributes, int timeout)
+{
+    return plc_io_authorized() ? plc_tag_create(attributes, timeout) : PLCTAG_ERR_NOT_ALLOWED;
+}
+
+static int authorized_plc_read(int32_t handle, int timeout)
+{
+    return plc_io_authorized() ? plc_tag_read(handle, timeout) : PLCTAG_ERR_NOT_ALLOWED;
+}
+
+static int authorized_plc_write(int32_t handle, int timeout)
+{
+    return plc_io_authorized() ? plc_tag_write(handle, timeout) : PLCTAG_ERR_NOT_ALLOWED;
+}
+
+template <typename Dispatch>
+static auto authorized_ua_request(Dispatch &&dispatch)
+{
+    using Result = decltype(dispatch());
+    if (plc_io_authorized()) return dispatch();
+    if constexpr (std::is_same_v<Result, UA_StatusCode>) {
+        return Result{UA_STATUSCODE_BADUSERACCESSDENIED};
+    } else {
+        Result denied{};
+        denied.responseHeader.serviceResult = UA_STATUSCODE_BADUSERACCESSDENIED;
+        return denied;
+    }
+}
+
 namespace fs = std::filesystem;
 
 // -----------------------------
@@ -499,7 +556,7 @@ static std::vector<RemoteUaChild> remote_ua_browse_children(UA_Client *client, c
     request.nodesToBrowse[0].referenceTypeId = UA_NODEID_NUMERIC(0, UA_NS0ID_HIERARCHICALREFERENCES);
     request.nodesToBrowse[0].includeSubtypes = true;
     request.nodesToBrowse[0].resultMask = UA_BROWSERESULTMASK_ALL;
-    auto response = UA_Client_Service_browse(client, request);
+    auto response = authorized_ua_request([&] { return UA_Client_Service_browse(client, request); });
     UA_StatusCode status = response.responseHeader.serviceResult;
     if (status == UA_STATUSCODE_GOOD) status = response.resultsSize == 1 ? response.results[0].statusCode : UA_STATUSCODE_BADUNEXPECTEDERROR;
     if (status == UA_STATUSCODE_GOOD) status = append(response.results[0]);
@@ -508,7 +565,7 @@ static std::vector<RemoteUaChild> remote_ua_browse_children(UA_Client *client, c
         UA_BrowseNextRequest next; UA_BrowseNextRequest_init(&next);
         next.continuationPointsSize = 1;
         next.continuationPoints = &continuation;
-        auto page = UA_Client_Service_browseNext(client, next);
+        auto page = authorized_ua_request([&] { return UA_Client_Service_browseNext(client, next); });
         UA_ByteString_clear(&continuation);
         status = page.responseHeader.serviceResult;
         if (status == UA_STATUSCODE_GOOD) status = page.resultsSize == 1 ? page.results[0].statusCode : UA_STATUSCODE_BADUNEXPECTEDERROR;
@@ -1134,7 +1191,8 @@ bool write_tag_by_name(std::vector<DriverContext> &drivers,
                        std::mutex &driverMutex,
                        std::string *errorOut = nullptr,
                        PlcWriteTiming *timingOut = nullptr,
-                       uint64_t expectedEpoch = 0);
+                       uint64_t expectedEpoch = 0,
+                       std::optional<RedundancyIoScope::Ticket> queuedAuthority = std::nullopt);
 void mqtt_publish_raw(const std::string &topic, const std::string &payload);
 bool mqtt_publish_snapshot(const TagSnapshot &snap, const TagSnapshot *prevSnap);
 
@@ -6651,8 +6709,10 @@ bool write_tag_by_name(std::vector<DriverContext> &drivers,
                        std::mutex &driverMutex,
                        std::string *errorOut,
                        PlcWriteTiming *timingOut,
-                       uint64_t expectedEpoch)
+                       uint64_t expectedEpoch,
+                       std::optional<RedundancyIoScope::Ticket> queuedAuthority)
 {
+    RedundancyIoScope authorityScope(queuedAuthority);
     auto fail = [&](const std::string &message) {
         if (errorOut) *errorOut = message;
         return false;
@@ -7039,6 +7099,7 @@ bool write_tag_by_name(std::vector<DriverContext> &drivers,
         if (!parse_string_to_tagvalue(value_str, cfg.datatype, parsed)) {
             return fail("Remote OPC UA write value cannot be parsed as " + cfg.datatype + ".");
         }
+        if (!plc_io_authorized()) return fail("PLC write denied: no confirmed active role.");
         UA_Client *client = UA_Client_new();
         if (!client) return fail("Unable to allocate OPC UA client.");
         UA_StatusCode configureRc = configure_remote_opcua_client(client, conn);
@@ -7048,8 +7109,8 @@ bool write_tag_by_name(std::vector<DriverContext> &drivers,
             return fail(msg);
         }
         UA_StatusCode rc = conn.opcua_username.empty()
-            ? UA_Client_connect(client, conn.opcua_endpoint.c_str())
-            : UA_Client_connectUsername(client, conn.opcua_endpoint.c_str(), conn.opcua_username.c_str(), conn.opcua_password.c_str());
+            ? authorized_ua_request([&] { return UA_Client_connect(client, conn.opcua_endpoint.c_str()); })
+            : authorized_ua_request([&] { return UA_Client_connectUsername(client, conn.opcua_endpoint.c_str(), conn.opcua_username.c_str(), conn.opcua_password.c_str()); });
         if (rc != UA_STATUSCODE_GOOD) {
             const std::string msg = "Remote OPC UA connect failed: " + std::string(UA_StatusCode_name(rc));
             UA_Client_delete(client);
@@ -7083,7 +7144,7 @@ bool write_tag_by_name(std::vector<DriverContext> &drivers,
                     UA_String v = UA_STRING(const_cast<char*>(arg.c_str())); UA_Variant_setScalarCopy(&variant, &v, &UA_TYPES[UA_TYPES_STRING]);
                 }
             }, parsed);
-            rc = UA_Client_writeValueAttribute(client, nodeId, &variant);
+            rc = authorized_ua_request([&] { return UA_Client_writeValueAttribute(client, nodeId, &variant); });
         }
         UA_Variant_clear(&variant);
         UA_NodeId_clear(&nodeId);
@@ -7098,6 +7159,8 @@ bool write_tag_by_name(std::vector<DriverContext> &drivers,
         }
         return true;
     }
+
+    if (!plc_io_authorized()) return fail("PLC write denied: no confirmed active role.");
 
     // Keep handles stable across the operation, then give this write priority
     // over polling reads for its connection only.
@@ -7143,7 +7206,7 @@ bool write_tag_by_name(std::vector<DriverContext> &drivers,
                 return fail(msg);
             }
 
-            writeHandle = plc_tag_create(tagStr.c_str(), conn.default_timeout_ms);
+            writeHandle = authorized_plc_create(tagStr.c_str(), conn.default_timeout_ms);
             std::string readyErr;
             if (!wait_for_tag_ready(writeHandle, conn.default_timeout_ms, readyErr)) {
                 const std::string msg = "Array element write failed creating parent handle for [" + conn_id + "]." + logical_name + ": " + readyErr;
@@ -7154,7 +7217,7 @@ bool write_tag_by_name(std::vector<DriverContext> &drivers,
             destroyParentHandle = true;
         }
 
-        const int readStatus = plc_tag_read(writeHandle, conn.default_read_ms);
+        const int readStatus = authorized_plc_read(writeHandle, conn.default_read_ms);
         if (readStatus != PLCTAG_STATUS_OK) {
             const std::string msg = "Array element write failed reading parent array for [" + conn_id + "]." + logical_name + ": " + plc_tag_decode_error(readStatus);
             std::cerr << msg << "\n";
@@ -7220,7 +7283,7 @@ bool write_tag_by_name(std::vector<DriverContext> &drivers,
             scaledValue = rawValue;
         }
 
-        const int writeStatus = plc_tag_write(writeHandle, conn.default_write_ms);
+        const int writeStatus = authorized_plc_write(writeHandle, conn.default_write_ms);
         if (writeStatus != PLCTAG_STATUS_OK) {
             const std::string msg = "Array element plc_tag_write failed for [" + conn_id + "]." + logical_name + ": " + plc_tag_decode_error(writeStatus);
             std::cerr << msg << "\n";
@@ -7400,7 +7463,7 @@ bool write_tag_by_name(std::vector<DriverContext> &drivers,
         if (srcElementIndex >= 0 && srcConfiguredHandle >= 0) {
             srcHandle = srcConfiguredHandle;
         } else {
-            srcHandle = plc_tag_create(srcTagStr.c_str(), conn.default_timeout_ms);
+            srcHandle = authorized_plc_create(srcTagStr.c_str(), conn.default_timeout_ms);
             destroySrcHandle = true;
         }
         std::string readyErr;
@@ -7412,7 +7475,7 @@ bool write_tag_by_name(std::vector<DriverContext> &drivers,
         }
 
         // Read source fresh
-        int rs = plc_tag_read(srcHandle, conn.default_read_ms);
+        int rs = authorized_plc_read(srcHandle, conn.default_read_ms);
         if (rs != PLCTAG_STATUS_OK) {
             const std::string msg = "Derived write read failed for source [" + conn_id + "]." + srcName + ": " + plc_tag_decode_error(rs);
             std::cerr << msg << "\n";
@@ -7449,7 +7512,7 @@ bool write_tag_by_name(std::vector<DriverContext> &drivers,
             return fail(msg);
         }
 
-        int ws = plc_tag_write(srcHandle, conn.default_write_ms);
+        int ws = authorized_plc_write(srcHandle, conn.default_write_ms);
         if (ws != PLCTAG_STATUS_OK) {
             const std::string msg = "Derived write plc_tag_write failed for source [" + conn_id + "]." + srcName + ": " + plc_tag_decode_error(ws);
             std::cerr << msg << "\n";
@@ -7458,7 +7521,7 @@ bool write_tag_by_name(std::vector<DriverContext> &drivers,
         }
 
         // Verify by re-reading
-        int vs = plc_tag_read(srcHandle, conn.default_read_ms);
+        int vs = authorized_plc_read(srcHandle, conn.default_read_ms);
         if (vs != PLCTAG_STATUS_OK) {
             const std::string msg = "Derived write verify read failed for source [" + conn_id + "]." + srcName + ": " + plc_tag_decode_error(vs);
             std::cerr << msg << "\n";
@@ -7569,7 +7632,7 @@ bool write_tag_by_name(std::vector<DriverContext> &drivers,
             return fail(msg);
         }
 
-        handle = plc_tag_create(tagStr.c_str(), conn.default_timeout_ms);
+        handle = authorized_plc_create(tagStr.c_str(), conn.default_timeout_ms);
         std::string readyErr;
         if (!wait_for_tag_ready(handle, conn.default_timeout_ms, readyErr)) {
             const std::string msg = "Write failed creating temporary handle for [" + conn_id + "]." + logical_name + ": " + readyErr;
@@ -7578,7 +7641,7 @@ bool write_tag_by_name(std::vector<DriverContext> &drivers,
             return fail(msg);
         }
         if (!is_modbus_connection(conn)) {
-            const int readStatus = plc_tag_read(handle, conn.default_read_ms);
+            const int readStatus = authorized_plc_read(handle, conn.default_read_ms);
             if (readStatus != PLCTAG_STATUS_OK) {
                 const std::string msg = "Write failed reading temporary handle for [" + conn_id + "]." + logical_name + ": " + plc_tag_decode_error(readStatus);
                 std::cerr << msg << "\n";
@@ -7652,7 +7715,7 @@ bool write_tag_by_name(std::vector<DriverContext> &drivers,
         scaledValue = rawValue;
     }
 
-    int status = plc_tag_write(handle, conn.default_write_ms);
+    int status = authorized_plc_write(handle, conn.default_write_ms);
     if (status != PLCTAG_STATUS_OK) {
         const std::string msg = "plc_tag_write failed for [" + conn_id + "]." + logical_name + ": " + plc_tag_decode_error(status);
         std::cerr << msg << "\n";
@@ -7740,7 +7803,7 @@ bool write_tag_by_name(std::vector<DriverContext> &drivers,
                 continue;
             }
 
-            int32_t status = plc_tag_read(t.handle,
+            int32_t status = authorized_plc_read(t.handle,
                                           driver.conn.default_read_ms);
 
             const bool isArray = (t.cfg.elem_count > 1);
@@ -7999,7 +8062,7 @@ static bool build_driver_context_for_connection(const ConnectionConfig &conn_cfg
             continue;
         }
 
-        const int32_t handle = plc_tag_create(tag_str.c_str(), conn_cfg.default_timeout_ms);
+        const int32_t handle = authorized_plc_create(tag_str.c_str(), conn_cfg.default_timeout_ms);
         std::string readyErr;
         bool pending = false;
         if (!accept_startup_handle(handle, conn_cfg.startup_handle_wait_ms, pending, readyErr)) {
@@ -24652,7 +24715,7 @@ window.addEventListener("load", startAutoRefresh);
 	                    auto connectionGate = connection_plc_mutex(conn_id);
 	                    std::shared_lock<WriterPrioritySharedMutex> plcConnectionLock(*connectionGate);
 
-                    status = plc_tag_read(handle, conn.default_read_ms);
+                    status = authorized_plc_read(handle, conn.default_read_ms);
                     if (status == PLCTAG_STATUS_OK) {
                         TagRuntime tmp;
                         tmp.cfg = cfg;
@@ -25811,8 +25874,8 @@ window.addEventListener("load", startAutoRefresh);
 							if (configureRc != UA_STATUSCODE_GOOD) throw std::runtime_error("Security setup failed: " + std::string(UA_StatusCode_name(configureRc)));
 							const std::string username = body.value("username", std::string{});
 							const std::string password = body.value("password", std::string{});
-							UA_StatusCode rc = username.empty() ? UA_Client_connect(client, endpoint.c_str())
-							    : UA_Client_connectUsername(client, endpoint.c_str(), username.c_str(), password.c_str());
+							UA_StatusCode rc = username.empty() ? authorized_ua_request([&] { return UA_Client_connect(client, endpoint.c_str()); })
+							    : authorized_ua_request([&] { return UA_Client_connectUsername(client, endpoint.c_str(), username.c_str(), password.c_str()); });
 							if (rc != UA_STATUSCODE_GOOD) throw std::runtime_error("Connection failed: " + std::string(UA_StatusCode_name(rc)));
 
 							auto objects = remote_ua_browse_children(client, UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER));
@@ -25855,7 +25918,7 @@ window.addEventListener("load", startAutoRefresh);
                                         }
 										UA_NodeId_clear(&tagId);
 									}
-									UA_ReadResponse readResp = UA_Client_Service_read(client, readReq);
+									UA_ReadResponse readResp = authorized_ua_request([&] { return UA_Client_Service_read(client, readReq); });
                                     if (readResp.responseHeader.serviceResult != UA_STATUSCODE_GOOD) {
                                         const auto failure = readResp.responseHeader.serviceResult;
                                         UA_ReadResponse_clear(&readResp); UA_ReadRequest_clear(&readReq);
@@ -29857,9 +29920,9 @@ window.addEventListener("load", startAutoRefresh);
 								if (remoteUaConnected) return true;
 								if (std::chrono::steady_clock::now() < remoteUaConnectRetryAfter) return false;
 								UA_StatusCode rc = spec.conn.opcua_username.empty()
-									? UA_Client_connect(remoteUaClient, spec.conn.opcua_endpoint.c_str())
-									: UA_Client_connectUsername(remoteUaClient, spec.conn.opcua_endpoint.c_str(),
-									                            spec.conn.opcua_username.c_str(), spec.conn.opcua_password.c_str());
+									? authorized_ua_request([&] { return UA_Client_connect(remoteUaClient, spec.conn.opcua_endpoint.c_str()); })
+									: authorized_ua_request([&] { return UA_Client_connectUsername(remoteUaClient, spec.conn.opcua_endpoint.c_str(),
+									                            spec.conn.opcua_username.c_str(), spec.conn.opcua_password.c_str()); });
 								remoteUaConnected = (rc == UA_STATUSCODE_GOOD);
 								if (remoteUaConnected) set_connection_runtime_issue(spec.metrics, "");
 								if (!remoteUaConnected) {
@@ -29922,8 +29985,8 @@ window.addEventListener("load", startAutoRefresh);
                                     std::fill(remoteUaItemRetry.begin(), remoteUaItemRetry.end(), std::chrono::steady_clock::time_point{});
 								UA_CreateSubscriptionRequest subRequest = UA_CreateSubscriptionRequest_default();
 								subRequest.requestedPublishingInterval = 250.0;
-								UA_CreateSubscriptionResponse subResponse = UA_Client_Subscriptions_create(
-									remoteUaClient, subRequest, &remoteUaSubscriptionState, nullptr, nullptr);
+								UA_CreateSubscriptionResponse subResponse = authorized_ua_request([&] { return UA_Client_Subscriptions_create(
+									remoteUaClient, subRequest, &remoteUaSubscriptionState, nullptr, nullptr); });
 								if (subResponse.responseHeader.serviceResult != UA_STATUSCODE_GOOD || subResponse.subscriptionId == 0) {
 									set_connection_runtime_issue(spec.metrics, "upstream connected, but OPC UA subscription creation failed: " + std::string(UA_StatusCode_name(subResponse.responseHeader.serviceResult)));
 									std::cerr << "Remote OPC UA subscription '" << spec.conn.id << "' failed: "
@@ -29979,7 +30042,7 @@ window.addEventListener("load", startAutoRefresh);
                                     deletion.subscriptionId = remoteUaSubscriptionId;
                                     deletion.monitoredItemIds = removeIds.data()+begin;
                                     deletion.monitoredItemIdsSize = std::min(deleteBatch, removeIds.size()-begin);
-                                    auto response = UA_Client_MonitoredItems_delete(remoteUaClient, deletion);
+                                    auto response = authorized_ua_request([&] { return UA_Client_MonitoredItems_delete(remoteUaClient, deletion); });
                                     if (response.responseHeader.serviceResult == UA_STATUSCODE_GOOD) {
                                         for (size_t i=0; i<deletion.monitoredItemIdsSize && i<response.resultsSize; ++i)
                                             if (response.results[i] == UA_STATUSCODE_GOOD || response.results[i] == UA_STATUSCODE_BADMONITOREDITEMIDINVALID)
@@ -30022,8 +30085,8 @@ window.addEventListener("load", startAutoRefresh);
 									request.timestampsToReturn = UA_TIMESTAMPSTORETURN_BOTH;
 									request.itemsToCreate = items.data();
 									request.itemsToCreateSize = items.size();
-									UA_CreateMonitoredItemsResponse response = UA_Client_MonitoredItems_createDataChanges(
-										remoteUaClient, request, contexts.data(), callbacks.data(), deleteCallbacks.data());
+									UA_CreateMonitoredItemsResponse response = authorized_ua_request([&] { return UA_Client_MonitoredItems_createDataChanges(
+										remoteUaClient, request, contexts.data(), callbacks.data(), deleteCallbacks.data()); });
 									const bool created = response.responseHeader.serviceResult == UA_STATUSCODE_GOOD;
 									if (created) {
 										for (size_t i = 0; i < count; ++i) {
@@ -30043,7 +30106,7 @@ window.addEventListener("load", startAutoRefresh);
 									UA_CreateMonitoredItemsResponse_clear(&response);
 									for (auto &item : items) UA_MonitoredItemCreateRequest_clear(&item);
 									if (!created) {
-										UA_Client_Subscriptions_deleteSingle(remoteUaClient, remoteUaSubscriptionId);
+										authorized_ua_request([&] { return UA_Client_Subscriptions_deleteSingle(remoteUaClient, remoteUaSubscriptionId); });
 										remoteUaSubscriptionId = 0;
 										remoteUaSubscriptionRetryAfter = std::chrono::steady_clock::now() + std::chrono::seconds(30);
 										return false;
@@ -30086,7 +30149,7 @@ window.addEventListener("load", startAutoRefresh);
 								request.nodesToRead = nodes.data();
 								request.nodesToReadSize = nodes.size();
 								request.timestampsToReturn = UA_TIMESTAMPSTORETURN_BOTH;
-								UA_ReadResponse response = UA_Client_Service_read(remoteUaClient, request);
+								UA_ReadResponse response = authorized_ua_request([&] { return UA_Client_Service_read(remoteUaClient, request); });
 								const uint64_t elapsedUs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
 									std::chrono::steady_clock::now() - started).count());
 								const uint64_t perTagUs = indices.empty() ? elapsedUs : elapsedUs / indices.size();
@@ -30124,7 +30187,7 @@ window.addEventListener("load", startAutoRefresh);
 								    now - remoteUaLastIterate < std::chrono::milliseconds(25)) return;
 								remoteUaLastIterate = now;
 								if (!ensureRemoteUaSubscription()) return;
-								UA_StatusCode iterateStatus = UA_Client_run_iterate(remoteUaClient, 0);
+								UA_StatusCode iterateStatus = authorized_ua_request([&] { return UA_Client_run_iterate(remoteUaClient, 0); });
                                 if (remoteUaSubscriptionInactive) {
                                     remoteUaSubscriptionInactive = false;
                                     iterateStatus = UA_STATUSCODE_BADTIMEOUT;
@@ -30135,8 +30198,8 @@ window.addEventListener("load", startAutoRefresh);
                                     remoteUaLastHealthCheck = now;
                                     UA_Variant serverState;
                                     UA_Variant_init(&serverState);
-                                    iterateStatus = UA_Client_readValueAttribute(remoteUaClient,
-                                        UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERSTATUS_STATE), &serverState);
+                                    iterateStatus = authorized_ua_request([&] { return UA_Client_readValueAttribute(remoteUaClient,
+                                        UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERSTATUS_STATE), &serverState); });
                                     UA_Variant_clear(&serverState);
                                     if (spec.metrics) spec.metrics->remote_ua_verified_ts_ms.store(
                                         iterateStatus == UA_STATUSCODE_GOOD ? std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -30259,7 +30322,7 @@ window.addEventListener("load", startAutoRefresh);
                                     PLCTAG_STATUS_PENDING, PLCTAG_ERR_TIMEOUT,
                                     [&](size_t i) {
                                         if (spec.active_poll_test) record_active_poll_test_read(spec.conn.id, spec.tags[i].cfg.logical_name);
-                                        return plc_tag_read(spec.tags[i].handle, 0);
+                                        return authorized_plc_read(spec.tags[i].handle, 0);
                                     },
                                     [&](size_t i) { return plc_tag_status(spec.tags[i].handle); },
                                     [&](size_t i) { plc_tag_abort(spec.tags[i].handle); },
@@ -30308,6 +30371,17 @@ window.addEventListener("load", startAutoRefresh);
 								    g_configGeneration.load(std::memory_order_relaxed) != spec.gen) {
 									return;
 								}
+                                RedundancyIoScope authorityScope;
+                                if (!plc_io_authorized()) {
+                                    if (remoteUaConnected && remoteUaClient) {
+                                        UA_Client_disconnect(remoteUaClient);
+                                        remoteUaConnected = false;
+                                        remoteUaSubscriptionId = 0;
+                                        remoteUaPrefetch.clear();
+                                    }
+                                    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+                                    continue;
+                                }
 								auto nowSteady = std::chrono::steady_clock::now();
 								serviceRemoteUaSubscription(nowSteady);
 								if (heap.empty()) {
@@ -30340,7 +30414,7 @@ window.addEventListener("load", startAutoRefresh);
                                         auto gate = connection_plc_mutex(spec.conn.id);
                                         std::shared_lock<WriterPrioritySharedMutex> connectionLock(*gate);
                                         if (!spec.stop_requested->load() && g_configGeneration.load() == spec.gen) {
-                                            const int rc = plc_tag_read(t.handle, spec.conn.default_read_ms);
+                                            const int rc = authorized_plc_read(t.handle, spec.conn.default_read_ms);
                                             spec.metrics->idle_probe.completed(t.cfg.logical_name, rc == PLCTAG_STATUS_OK,
                                                 rc == PLCTAG_ERR_NOT_FOUND || rc == PLCTAG_ERR_BAD_PARAM);
                                         }
@@ -30457,7 +30531,7 @@ window.addEventListener("load", startAutoRefresh);
 
 		                                        if (!tagStr.empty()) {
 		                                            const auto openStarted = std::chrono::steady_clock::now();
-		                                            const int32_t newHandle = plc_tag_create(tagStr.c_str(), spec.conn.default_timeout_ms);
+		                                            const int32_t newHandle = authorized_plc_create(tagStr.c_str(), spec.conn.default_timeout_ms);
 		                                            bool pending = false;
 		                                            std::string readyErr;
 		                                            if (!accept_startup_handle(newHandle, spec.conn.startup_handle_wait_ms, pending, readyErr)) {
@@ -30547,7 +30621,7 @@ window.addEventListener("load", startAutoRefresh);
                                             t1 = prefetchedLogix->second.finished;
                                         } else {
                                             if (spec.active_poll_test) record_active_poll_test_read(spec.conn.id, t.cfg.logical_name);
-                                            status = plc_tag_read(t.handle, spec.conn.default_read_ms);
+                                            status = authorized_plc_read(t.handle, spec.conn.default_read_ms);
                                             t1 = std::chrono::steady_clock::now();
                                         }
                                         snap.poll_read = {t0, t1, spec.freshness_epoch};
@@ -31401,6 +31475,7 @@ window.addEventListener("load", startAutoRefresh);
 	            std::string conn;
 	            std::string name;
 	            std::string value;
+                std::optional<RedundancyIoScope::Ticket> authority;
 	            std::chrono::steady_clock::time_point enqueued_at;
 	            bool queued = false;
 	            bool in_progress = false;
@@ -31435,6 +31510,15 @@ window.addEventListener("load", startAutoRefresh);
 	                if (errorOut) *errorOut = "missing connection or tag name";
 	                return false;
 	            }
+	            auto authority = redundancyIo.enabled() ? redundancyIo.admit() : std::nullopt;
+	            if (redundancyIo.enabled() && !authority) {
+	                if (!is_memory_connection_id(c)) {
+	                    if (errorOut) *errorOut = "PLC write denied: no confirmed active role.";
+	                    return false;
+	                }
+	                // Local memory writes do not acquire a later PLC grant.
+	                authority = RedundancyIoScope::Ticket{0};
+	            }
 	            const std::string key = make_tag_key(c, n);
 	            {
 	                std::lock_guard<std::mutex> lock(logicAsyncWriteMutex);
@@ -31442,6 +31526,7 @@ window.addEventListener("load", startAutoRefresh);
 	                entry.conn = c;
 	                entry.name = n;
 	                entry.value = value;
+	                entry.authority = authority;
 	                entry.enqueued_at = std::chrono::steady_clock::now();
 	                if (!entry.queued && !entry.in_progress) {
 	                    entry.queued = true;
@@ -31488,7 +31573,7 @@ window.addEventListener("load", startAutoRefresh);
 	                std::string writeErr;
 	                PlcWriteTiming timing;
 	                const bool ok = write_tag_by_name(
-	                    drivers, job.conn, job.name, job.value, tagTable, driverMutex, &writeErr, &timing
+	                    drivers, job.conn, job.name, job.value, tagTable, driverMutex, &writeErr, &timing, 0, job.authority
 	                );
 	                const uint64_t totalExecutionMs = static_cast<uint64_t>(std::max<int64_t>(0,
 	                    std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -31515,7 +31600,10 @@ window.addEventListener("load", startAutoRefresh);
 	                    auto it = logicAsyncWrites.find(key);
 	                    if (it == logicAsyncWrites.end()) continue;
 	                    it->second.in_progress = false;
-	                    if (it->second.value != job.value) {
+	                    const auto revision = [](const std::optional<RedundancyIoScope::Ticket> &authority) {
+	                        return authority ? authority->revision : 0;
+	                    };
+	                    if (it->second.value != job.value || revision(it->second.authority) != revision(job.authority)) {
 	                        if (!it->second.queued) {
 	                            it->second.queued = true;
 	                            logicAsyncWriteReady.push_back(key);

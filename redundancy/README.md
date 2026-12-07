@@ -261,3 +261,26 @@ If quorum is lost during a proposed write, a timeout means the result is
 unknown. Read the register after quorum returns to check the outcome. The register itself is stored in the lab's etcd cluster.
 This demonstrates resource-side fencing with a simulated target. It does not
 fence OPCBridge's ordinary writes to actual PLCs.
+
+### Opt in to local PLC dispatch testing
+
+Use an isolated Linux lab with simulated upstream devices. Both bridge
+instances must use the updated core and the same local grant path on
+their respective hosts. For a throwaway bridge launched in a terminal,
+set `OPCBRIDGE_REDUNDANCY_AUTHORITY_FILE=/run/opcbridge-io-grant` in its
+environment. The option is off when the environment variable is absent.
+A bridge with the option enabled starts with PLC I/O blocked until a
+valid grant appears.
+
+Start each peer's usual `simulate-role` command as root and append
+`--io-authority-file /run/opcbridge-io-grant`. Keep the existing shared-IP
+argument if you are also testing the HMI URL. The per-host grant is valid
+for at most four seconds and is refreshed only after a successful active
+lease renewal. On normal relinquishment, the controller removes the
+grant and waits out its final deadline before releasing its etcd lease.
+Keep the simulator reachable from both peers during testing.
+
+This mode gates normal Modbus, EtherNet/IP, and remote OPC UA driver
+dispatch in the lab. It cannot stop a previously submitted library
+operation from completing or enforce the rule against a faulty host.
+PLC data already cached on a standby can still appear in a client.
