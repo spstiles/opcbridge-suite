@@ -28,7 +28,7 @@ test('URLs without a screen override retain the configured default selection',()
   assert.equal(resolve('/touch').screen,'');
 });
 
-test('an unset startup screen is automatic only when exactly one screen exists', () => {
+test('an unset startup screen falls back to the first screen alphabetically', () => {
   const context = vm.createContext({});
   const start = source.indexOf('const getConfiguredStartupScreenId =');
   vm.runInContext(source.slice(start, source.indexOf('const populateDefaultScreenOptions', start)), context);
@@ -36,7 +36,7 @@ test('an unset startup screen is automatic only when exactly one screen exists',
   const only = [{ id: 'Only Screen' }];
   assert.equal(choose([], '', ''), '');
   assert.equal(choose(only, '', ''), 'Only Screen');
-  assert.equal(choose([...only, { id: 'Second Screen' }], '', ''), '');
+  assert.equal(choose([{ id: 'Zebra' }, ...only, { id: 'Alpha' }], '', ''), 'Alpha');
   assert.equal(choose(only, '', 'Configured Screen'), 'Configured Screen');
   assert.equal(choose(only, '', 'console_background'), 'Only Screen');
   assert.equal(choose(only, '', 'overview'), 'Only Screen');
@@ -62,6 +62,12 @@ test('Settings shows automatic startup without saving an explicit default', () =
   vm.runInContext('populateDefaultScreenOptions(select, "")', context);
   assert.equal(select.value, '');
   assert.equal(select.options[0].textContent, 'Automatic (Only Screen)');
+  context.availableScreens = [{ id: 'Zebra' }, { id: 'Alpha' }, { id: 'alpha 2' }];
+  vm.runInContext('populateDefaultScreenOptions(select, "")', context);
+  assert.equal(select.value, '');
+  assert.deepEqual(select.options.map(option => option.textContent), [
+    'Automatic (Alpha)', 'Alpha', 'alpha 2', 'Zebra'
+  ]);
   vm.runInContext('populateDefaultScreenOptions(select, "console_background")', context);
   assert.equal(select.value, '');
   vm.runInContext('populateDefaultScreenOptions(select, "Old Overview.screen")', context);

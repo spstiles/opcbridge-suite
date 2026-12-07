@@ -14394,20 +14394,25 @@ const getConfiguredStartupScreenId = (screens, value) => {
   return id;
 };
 
+const getAlphabeticalStartupScreenIds = (screens) =>
+  [...new Set(screens.map((screen) => screen.id).filter(Boolean))]
+    .sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" }));
+
 const resolveStartupScreenId = (screens, overrideId, configuredId) =>
   overrideId || getConfiguredStartupScreenId(screens, configuredId) ||
-  (screens.length === 1 ? screens[0].id || "" : "");
+  getAlphabeticalStartupScreenIds(screens)[0] || "";
 
 const populateDefaultScreenOptions = (targetSelect, preferredId) => {
   if (!targetSelect) return;
   const configuredId = getConfiguredStartupScreenId(availableScreens, preferredId);
-  const automaticId = resolveStartupScreenId(availableScreens, "", "");
+  const ids = getAlphabeticalStartupScreenIds(availableScreens);
+  const automaticId = ids[0];
   targetSelect.innerHTML = "";
   const automatic = document.createElement("option");
   automatic.value = "";
   automatic.textContent = automaticId ? `Automatic (${automaticId})` : "No default screen";
   targetSelect.appendChild(automatic);
-  for (const id of new Set(availableScreens.map((screen) => screen.id).filter(Boolean))) {
+  for (const id of ids) {
     const opt = document.createElement("option");
     opt.value = id;
     opt.textContent = id;
