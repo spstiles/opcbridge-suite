@@ -28150,7 +28150,8 @@ async function writeLiveTag(connectionId, tagName) {
       : `Write could not be confirmed for ${target}. ${err.message}`;
   } finally {
     liveTagWriteInFlight = false;
-    tbody.querySelectorAll('.live-tag-write').forEach((button) => { button.disabled = false; });
+    const canWrite = hasPerm('opcbridge.write_tags');
+    tbody.querySelectorAll('.live-tag-write').forEach((button) => { button.disabled = !canWrite; });
   }
 }
 
@@ -28187,19 +28188,20 @@ function renderLiveTagsInto(tbody, tags) {
       <td class="${cls}"><code>${status}</code></td>
       <td><code>${escapeHtml(value)}</code></td>
       <td><code>${writable}</code></td>
+      <td class="live-tag-action"></td>
       <td><code>${ts}</code></td>
-      <td></td>
     `;
 
-    if (canWrite && t?.writable === true && t.enabled !== false && conn && conn !== '_system' && name && status !== 'ARRAY') {
+    if (t?.writable === true && t.enabled !== false && conn && conn !== '_system' && name && !t.is_array_root) {
       const button = document.createElement('button');
       button.type = 'button';
       button.className = 'btn live-tag-write';
       button.textContent = 'Write';
       button.setAttribute('aria-label', `Write ${displayConnectionName(conn)} / ${displayName}`);
-      button.disabled = liveTagWriteInFlight;
+      button.disabled = liveTagWriteInFlight || !canWrite;
+      if (!canWrite) button.title = 'Write tags permission is required.';
       button.addEventListener('click', () => { void writeLiveTag(conn, name); });
-      tr.lastElementChild.appendChild(button);
+      tr.querySelector('.live-tag-action').appendChild(button);
     }
 
     tbody.appendChild(tr);

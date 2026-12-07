@@ -1649,7 +1649,7 @@ pre.mono { margin: 0; padding: 12px; overflow: auto; }
 }
 
 .btn:disabled { opacity: .45; cursor: not-allowed; }
-.live-tags-table td:last-child { padding-block: 2px; }
+.live-tags-table td.live-tag-action { padding-block: 2px; }
 .btn.live-tag-write {
   min-height: 22px;
   padding: 1px 5px;
