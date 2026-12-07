@@ -1,4 +1,5 @@
 #include <nlohmann/json.hpp>
+#include "../opcbridge/httplib.h"
 #include <openssl/evp.h>
 
 #include <algorithm>
@@ -185,6 +186,8 @@ std::string revisionMatches(const char *key, const Json &item)
     return std::string("mod(\"") + key + "\") = \"" + std::to_string(number(item, "mod_revision")) + "\"\n";
 }
 
+#include "session_broker.h"
+
 class LocalAuthority {
 public:
     LocalAuthority(std::string address, std::string interface)
@@ -356,13 +359,15 @@ void runRole(const Etcd &etcd, Authority &local)
 int main(int argc, char **argv)
 {
     if (argc != 4) {
-        std::cerr << "Usage: opcbridge-redundancy-role MEMBER_DIRECTORY SHARED_IPV4 INTERFACE\n";
+        std::cerr << "Usage: opcbridge-redundancy-role MEMBER_DIRECTORY SHARED_IPV4 INTERFACE\n"
+                     "       opcbridge-redundancy-role --session-broker MEMBER_DIRECTORY SOCKET\n";
         return 2;
     }
-    std::signal(SIGTERM, [](int) { stopping = 1; });
-    std::signal(SIGINT, [](int) { stopping = 1; });
     if (setenv("ETCDCTL_API", "3", 1) != 0) return 1;
     try {
+        if (std::string(argv[1]) == "--session-broker") return runSessionBroker(Etcd(argv[2]), argv[3]);
+        std::signal(SIGTERM, [](int) { stopping = 1; });
+        std::signal(SIGINT, [](int) { stopping = 1; });
         const Etcd etcd(argv[1]);
         LocalAuthority local(argv[2], argv[3]);
         runRole(etcd, local);

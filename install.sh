@@ -1953,6 +1953,28 @@ ProtectSystem=full
 [Install]
 WantedBy=multi-user.target
 "
+	    write_unit "opcbridge-redundancy-sessions.service" "[Unit]
+Description=OPCBridge lab shared session broker
+After=network.target
+ConditionPathExists=/etc/opcbridge-quorum/role.env
+
+[Service]
+Type=exec
+Group=${SERVICE_GROUP}
+EnvironmentFile=/etc/opcbridge-quorum/role.env
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+RuntimeDirectory=opcbridge-redundancy-sessions
+RuntimeDirectoryMode=0750
+UMask=0077
+ExecStart=\"${PREFIX}/bin/opcbridge-redundancy-role\" --session-broker \${OPCBRIDGE_MEMBER_DIR} /run/opcbridge-redundancy-sessions/session.sock
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=true
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target
+"
 	    write_unit "opcbridge.service" "[Unit]
 	Description=opcbridge industrial data bridge
 	After=network.target

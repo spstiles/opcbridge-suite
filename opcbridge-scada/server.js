@@ -3408,6 +3408,10 @@ async function proxy(req, res, target, prefixName) {
     headers['Cookie'] = String(req.headers['cookie']);
   }
 
+  if (prefixName === 'opcbridge' && upstreamPathname === '/auth/login' && req.headers.host) {
+    headers['X-OPCBridge-Login-Host'] = String(req.headers.host);
+  }
+
   // For most opcbridge requests we inject the admin token (server-side secret) so the browser never sees it.
   // But for /auth/* we must NOT inject it, otherwise every user looks "logged in" (service token would satisfy auth).
   if (prefixName === 'opcbridge' && ADMIN_TOKEN && !upstreamPathname.startsWith('/auth/')) {

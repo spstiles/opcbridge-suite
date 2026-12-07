@@ -56,6 +56,34 @@ test. The Python planned-switchover command still requires
 steps. If the existing etcd processes are started manually, bring them
 back up after a reboot so the native role service can confirm quorum.
 
+### Test shared-IP sign-in and logout
+
+Install the updated OPCBridge and SCADA components on both peers. Update
+the HMI component as well if testing sign-in from the HMI. On each peer,
+run `enable_lab_role.sh` with its usual three arguments followed by
+`--shared-sessions`. This restarts that peer's core and role service.
+LMDE3 can keep its existing quorum and PLC simulator setup.
+
+Use a test account from the same identity directory on both peers. For
+example, leave one peer on its Local Directory and use **Users → Identity
+Source** on the other peer to select **Central Directory** and sync from
+the first peer's regular address. The two account records must agree on
+credentials, groups, and permissions. Independently creating users with
+the same username and password produces different account records.
+
+1. Sign out of any existing session at the shared IP, then sign in again.
+2. Stop the active peer's role service and wait for the standby to take
+   over. Verify SCADA still shows you signed in and accepts a fresh write
+   to the simulated PLC through the shared IP.
+3. Sign out, bring the first role service back, and switch back.
+   Verify that SCADA remains signed out.
+
+The opt-in broker uses the existing quorum over a restricted local Unix
+socket. It stores a digest of the browser token in etcd. Each peer
+checks the account against its current identity directory. Login and
+logout through the shared IP require quorum. Logins through the regular
+node addresses keep using local sessions.
+
 ## Lab overview
 
 This lab runs a standalone etcd member on each of two OPCBridge machines

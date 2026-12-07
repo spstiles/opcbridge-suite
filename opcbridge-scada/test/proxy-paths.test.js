@@ -91,4 +91,11 @@ test('tag write proxy checks session permission before sending privileged writes
   assert.deepEqual(writes[0].body, {
     connection_id: 'lab', name: 'LabValue[0]', value: '42', token: 'internal-write'
   });
+
+  await proxyCtx.proxy({
+    ...req, url: '/api/opcbridge/auth/login',
+    headers: { ...req.headers, host: '192.0.2.50:3010', 'x-opcbridge-login-host': 'untrusted' }
+  }, res, target, 'opcbridge');
+  assert.equal(writes[1].options.headers['X-OPCBridge-Login-Host'], '192.0.2.50:3010');
+  assert.equal(writes[1].options.headers['X-Admin-Token'], undefined);
 });

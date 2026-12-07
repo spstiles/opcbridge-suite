@@ -453,6 +453,9 @@ const createApp = () => {
       const url = `http://${host}:${port}${upstreamPath}`;
 
       const headers = { Accept: req.headers["accept"] || "*/*" };
+      if (upstreamPath.split("?")[0] === "/auth/login" && req.headers.host) {
+        headers["X-OPCBridge-Login-Host"] = String(req.headers.host);
+      }
       if (req.method !== "GET" && req.method !== "HEAD") headers["Content-Type"] = "application/json";
       if (req.headers["cookie"]) headers["Cookie"] = String(req.headers["cookie"]);
       if (req.headers["x-admin-token"]) headers["X-Admin-Token"] = String(req.headers["x-admin-token"]);
@@ -642,6 +645,9 @@ const createApp = () => {
       const url = `http://${host}:${port}${upstreamPath}`;
 
       const headers = { Accept: req.headers["accept"] || "*/*" };
+      if (upstreamPath.split("?")[0] === "/auth/login" && req.headers.host) {
+        headers["X-OPCBridge-Login-Host"] = String(req.headers.host);
+      }
       if (req.headers["content-type"]) headers["Content-Type"] = String(req.headers["content-type"]);
       if (req.headers["cookie"]) headers["Cookie"] = String(req.headers["cookie"]);
 

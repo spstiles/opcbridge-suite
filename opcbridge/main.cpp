@@ -90,6 +90,7 @@
 #define CPPHTTPLIB_OPENSSL_SUPPORT
 #endif
 #include "httplib.h"
+#include "redundancy_sessions.h"
 #include <unordered_map>
 #include <unordered_set>
 #include <sqlite3.h>
@@ -126,6 +127,8 @@ extern "C" {
 
 using json = nlohmann::json;
 
+static const RedundancySessions redundancySessions(std::getenv("OPCBRIDGE_SHARED_SESSION_SOCKET"),
+                                                   std::getenv("OPCBRIDGE_SHARED_SESSION_HOST"));
 static RedundancyIoAuthorityFile redundancyIo(std::getenv("OPCBRIDGE_REDUNDANCY_AUTHORITY_FILE"));
 
 struct RedundancyIoScope {
@@ -4206,6 +4209,57 @@ static std::string get_cookie_value(const httplib::Request &req, const std::stri
     return "";
 }
 
+// Caller holds g_userStoreMutex. An independently configured user with the
+// same username must not inherit a shared session or the other peer's grants.
+static std::string shared_session_identity(const AuthUserRecord &user, const std::string &token) {
+    auto groups = user.groups;
+    auto permissions = group_permissions(groups);
+    std::sort(groups.begin(), groups.end());
+    std::sort(permissions.begin(), permissions.end());
+    return RedundancySessions::digest(json::array({"opcbridge-shared-session-v1", token,
+        user.username, user.salt_b64, user.hash_b64,
+        user.iterations, groups, permissions}).dump());
+}
+
+static bool get_shared_session(const std::string &token, AdminSessionInfo &out, bool refreshActivity) {
+    auto session = redundancySessions.request(token, {{"operation", "read"}});
+    if (!session) return false;
+    try {
+        const auto username = session->at("username").get<std::string>();
+        const auto identity = session->at("identity").get<std::string>();
+        const auto lastActivity = session->at("activity_ms").get<int64_t>();
+        const auto issuedIdle = session->at("idle_seconds").get<int64_t>();
+        int64_t idle = issuedIdle;
+        std::vector<std::string> groups;
+        {
+            std::lock_guard<std::mutex> lock(g_userStoreMutex);
+            const auto user = std::find_if(g_authUsers.begin(), g_authUsers.end(), [&](const auto &item) {
+                return item.username == username;
+            });
+            if (user == g_authUsers.end() || user->username == "service" ||
+                shared_session_identity(*user, token) != identity) return false;
+            groups = user->groups;
+            const int64_t localIdle = static_cast<int64_t>(g_authTimeoutMinutes) * 60;
+            if (localIdle > 0) idle = idle > 0 ? std::min(idle, localIdle) : localIdle;
+        }
+        const auto now = std::chrono::system_clock::now();
+        const auto elapsed = timepoint_to_ms(now) - lastActivity;
+        if (idle > 0 && elapsed >= idle * 1000) return false;
+        if (refreshActivity && elapsed >= 1000) {
+            session = redundancySessions.request(token, {{"operation", "touch"}, {"identity", identity}});
+            if (!session) return false;
+        }
+        out.username = username;
+        out.groups = groups;
+        out.last_activity_at = ms_to_timepoint(session->at("activity_ms").get<int64_t>());
+        out.expires_at = idle > 0 ? out.last_activity_at + std::chrono::seconds(idle)
+                                : now + std::chrono::hours(24 * 365 * 10);
+        return true;
+    } catch (const std::exception &) {
+        return false;
+    }
+}
+
 static bool get_session_from_request(const httplib::Request &req, AdminSessionInfo &out, bool refreshActivity = true) {
     std::string token = req.get_header_value("X-Admin-Token");
     const bool headerPresent = !token.empty();
@@ -4222,6 +4276,8 @@ static bool get_session_from_request(const httplib::Request &req, AdminSessionIn
         out.last_activity_at = std::chrono::system_clock::now();
         return true;
     }
+
+    if (RedundancySessions::isSharedToken(token)) return get_shared_session(token, out, refreshActivity);
 
     cleanup_expired_admin_sessions();
     std::lock_guard<std::mutex> lock(g_adminMutex);
@@ -28494,7 +28550,34 @@ window.addEventListener("load", startAutoRefresh);
 	                    // A zero timeout intentionally keeps the session until explicit logout.
 	                    auto expiry = now + std::chrono::hours(24 * 365 * 10);
 
-		                    {
+                        const bool shared = redundancySessions.issuesFor(req);
+                        if (shared) {
+                            token = "r1-" + token;
+                            std::string identity;
+                            {
+                                std::lock_guard<std::mutex> lock(g_userStoreMutex);
+                                const auto verified = std::find_if(authUsers.begin(), authUsers.end(), [&](const auto &user) {
+                                    return user.username == username;
+                                });
+                                const auto current = std::find_if(g_authUsers.begin(), g_authUsers.end(), [&](const auto &user) {
+                                    return user.username == username;
+                                });
+                                if (verified != authUsers.end() && current != g_authUsers.end()) {
+                                    identity = shared_session_identity(*current, token);
+                                    if (shared_session_identity(*verified, token) != identity) identity.clear();
+                                }
+                            }
+                            if (identity.empty() || !redundancySessions.request(token, {
+                                {"operation", "create"}, {"username", username}, {"identity", identity},
+                                {"idle_seconds", static_cast<int64_t>(authTimeoutMinutes) * 60}
+                            })) {
+                                res.status = 503;
+                                res.set_content(json{{"ok", false},
+                                    {"error", "Could not establish a shared login session. Try again when the redundant pair is available."}}.dump(),
+                                    "application/json");
+                                return;
+                            }
+                        } else {
 		                        std::lock_guard<std::mutex> lock(g_adminMutex);
 		                        AdminSessionInfo info;
 		                        info.expires_at = expiry;
@@ -28508,7 +28591,7 @@ window.addEventListener("load", startAutoRefresh);
 		                        {"username", username},
 		                        {"groups", groups}
 		                    });
-		                    save_admin_sessions_store();
+                        if (!shared) save_admin_sessions_store();
 
 		                    resp["ok"] = true;
 	                    resp["admin_token"] = token;
@@ -29541,6 +29624,15 @@ window.addEventListener("load", startAutoRefresh);
 		                    // Also allow in JSON body
 		                    token = body.value("admin_token", std::string{});
 		                }
+
+                        if (RedundancySessions::isSharedToken(token) &&
+                            !redundancySessions.request(token, {{"operation", "logout"}})) {
+                            res.status = 503;
+                            res.set_content(json{{"ok", false},
+                                {"error", "Could not confirm shared logout. Try again when the redundant pair is available."}}.dump(),
+                                "application/json");
+                            return;
+                        }
 
 		                bool erased = false;
 		                std::string erasedUsername;

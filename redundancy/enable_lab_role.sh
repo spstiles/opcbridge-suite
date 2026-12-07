@@ -2,14 +2,14 @@
 set -euo pipefail
 
 usage() {
-  echo 'Usage: sudo ./redundancy/enable_lab_role.sh MEMBER_DIRECTORY SHARED_IPV4 INTERFACE'
+  echo 'Usage: sudo ./redundancy/enable_lab_role.sh MEMBER_DIRECTORY SHARED_IPV4 INTERFACE [--shared-sessions]'
   echo 'Use only on an enrolled Linux lab peer after stopping simulate-role on both peers.'
 }
 
 case "${1:-}" in
   -h|--help) usage; exit 0;;
 esac
-if [[ $# -ne 3 || $EUID -ne 0 ]]; then
+if [[ ( $# -ne 3 && $# -ne 4 ) || $EUID -ne 0 || ( $# -eq 4 && "$4" != --shared-sessions ) ]]; then
   usage >&2
   exit 2
 fi
@@ -52,8 +52,18 @@ for command in etcdctl ip arping flock; do
   fi
 done
 unit=opcbridge-redundancy-role.service
+sessions_unit=opcbridge-redundancy-sessions.service
+sessions_dropin=/etc/systemd/system/opcbridge.service.d/31-redundancy-sessions.conf
+shared_sessions=0
+if [[ "${4:-}" == --shared-sessions || -f "$sessions_dropin" ]]; then
+  shared_sessions=1
+fi
 if ! systemctl cat "$unit" >/dev/null; then
   echo 'Install the updated OPCBridge component before enabling the lab role.' >&2
+  exit 1
+fi
+if [[ "$shared_sessions" -eq 1 ]] && ! systemctl cat "$sessions_unit" >/dev/null; then
+  echo 'Install the updated OPCBridge component before enabling shared sessions.' >&2
   exit 1
 fi
 systemctl stop "$unit"
@@ -77,7 +87,20 @@ member_dir="${member_dir//\"/\\\"}"
 printf 'OPCBRIDGE_MEMBER_DIR="%s"\nOPCBRIDGE_SHARED_IP=%s\nOPCBRIDGE_SHARED_INTERFACE=%s\n' \
   "$member_dir" "$shared_ip" "$interface" > "$role_env"
 mv -fT "$role_env" /etc/opcbridge-quorum/role.env
+if [[ "$shared_sessions" -eq 1 ]]; then
+  cat > "$sessions_dropin" <<UNIT
+[Service]
+Wants=opcbridge-redundancy-sessions.service
+After=opcbridge-redundancy-sessions.service
+Environment=OPCBRIDGE_SHARED_SESSION_HOST=$shared_ip
+Environment=OPCBRIDGE_SHARED_SESSION_SOCKET=/run/opcbridge-redundancy-sessions/session.sock
+UNIT
+fi
 systemctl daemon-reload
+if [[ "$shared_sessions" -eq 1 ]]; then
+  systemctl enable "$sessions_unit"
+  systemctl restart "$sessions_unit"
+fi
 systemctl restart opcbridge.service
 systemctl enable --now "$unit"
 echo "Follow role changes with sudo journalctl -fu $unit"
