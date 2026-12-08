@@ -59,10 +59,16 @@ back up after a reboot so the native role service can confirm quorum.
 ### Test shared-IP sign-in and logout
 
 Install the updated OPCBridge and SCADA components on both peers. Update
-the HMI component as well if testing sign-in from the HMI. On each peer,
-run `enable_lab_role.sh` with its usual three arguments followed by
-`--shared-sessions`. This restarts that peer's core and role service.
-LMDE3 can keep its existing quorum and PLC simulator setup.
+the HMI component as well if testing sign-in from the HMI. On each
+previously configured peer, run this from the checkout:
+
+```sh
+sudo ./redundancy/enable_lab_role.sh --shared-sessions
+```
+
+This reuses the peer's enrollment and shared IP, starts the session
+broker, and restarts OPCBridge. Keep the existing etcd processes
+running. LMDE3 needs no update.
 
 Use a test account from the same identity directory on both peers. For
 example, leave one peer on its Local Directory and use **Users → Identity
