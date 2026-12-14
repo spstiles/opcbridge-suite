@@ -25093,6 +25093,17 @@ window.addEventListener("load", startAutoRefresh);
 		                res.set_content(resp.dump(2), "application/json");
 		            });
 
+                    // The local redundancy agent compares applied configuration over peer TLS.
+                    svr.Get("/redundancy/workspace-revision", [&](const httplib::Request &req, httplib::Response &res) {
+                        if (!redundancyIo.enabled() ||
+                            (req.remote_addr != "127.0.0.1" && req.remote_addr != "::1")) {
+                            res.status = 404;
+                            return;
+                        }
+                        const auto digest = runtimeConfigState.appliedDigest(RedundancySessions::digest);
+                        res.set_content(json{{"digest", digest}}.dump(), "application/json");
+                    });
+
 		            // /runtime/logs - concise in-process diagnostics for SCADA/log UI.
 		            svr.Get("/runtime/logs", [&](const httplib::Request &req, httplib::Response &res) {
 		                int limit = 400;

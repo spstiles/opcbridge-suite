@@ -15,6 +15,13 @@ class DirectPeerRequests(HTTPRedirectHandler):
         return None
 
 
+def workspace_status(local_digest, peer_digest):
+    for digest in (local_digest, peer_digest):
+        if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+            return "unknown"
+    return "matches" if local_digest == peer_digest else "differs"
+
+
 def read_inventory(base_url):
     opener = build_opener(ProxyHandler({}), DirectPeerRequests())
 
@@ -139,12 +146,18 @@ def run_screen_sync(directory, port, read_cluster, status_port=STATUS_PORT):
     client = build_opener(ProxyHandler({}), DirectPeerRequests(),
                           HTTPSHandler(context=tls_context(ssl.Purpose.SERVER_AUTH)))
 
-    def request(opener, url, data=None):
+    def request(opener, url, data=None, timeout=6):
         req = Request(url, data=data, method="PUT" if data is not None else "GET")
         if data is not None:
             req.add_header("Content-Type", "application/json")
-        with opener.open(req, timeout=6) as response:
+        with opener.open(req, timeout=timeout) as response:
             return json.load(response)
+
+    def local_workspace_digest():
+        try:
+            return request(local, "http://127.0.0.1:8080/redundancy/workspace-revision", timeout=0.5).get("digest")
+        except (OSError, ValueError, AttributeError):
+            return None
 
     def file_path(path):
         return "/api/screens/file?" + urlencode({"path": path})
@@ -167,7 +180,8 @@ def run_screen_sync(directory, port, read_cluster, status_port=STATUS_PORT):
     def get_active_role():
         return read_cluster()[1]
 
-    def summary(quorum_ok=False, role=None, reachable=False, state="unknown", last_sync_ms=0):
+    def summary(quorum_ok=False, role=None, reachable=False, state="unknown", last_sync_ms=0,
+                workspace="unknown"):
         return {
             "quorum_ok": quorum_ok,
             "active_node": role[0] if role else "",
@@ -175,6 +189,7 @@ def run_screen_sync(directory, port, read_cluster, status_port=STATUS_PORT):
             "standby_reachable": reachable,
             "screen_sync_state": state,
             "last_sync_time_ms": last_sync_ms,
+            "workspace_applied_state": workspace,
         }
 
     snapshot = (time.monotonic(), summary())
@@ -255,7 +270,7 @@ def run_screen_sync(directory, port, read_cluster, status_port=STATUS_PORT):
                     if not role or role[0] != other:
                         self.send_error(409, "This peer is not the standby")
                         return
-                    self.reply(get_summary())
+                    self.reply({**get_summary(), "workspace_digest": local_workspace_digest()})
                     return
                 if route.path == "/status":
                     if not role or role[0] != other:
@@ -285,7 +300,10 @@ def run_screen_sync(directory, port, read_cluster, status_port=STATUS_PORT):
                 if get_active_role() != role:
                     self.send_error(409, "Active role changed")
                     return
-                self.reply({"revision": role[1], "data": payload})
+                result = {"revision": role[1], "data": payload}
+                if route.path == "/api/screens":
+                    result["workspace_digest"] = local_workspace_digest()
+                self.reply(result)
             except (OSError, ValueError, KeyError, TypeError):
                 self.send_error(503, "Screen source unavailable")
 
@@ -321,6 +339,7 @@ def run_screen_sync(directory, port, read_cluster, status_port=STATUS_PORT):
                         if payload["revision"] != role[1]:
                             raise ValueError("Active role changed")
                         current = payload["data"]
+                        peer_workspace = payload.get("workspace_digest")
                         local_inventory = read_inventory(local_url)
                         conflicted = bool(local_inventory.keys() - current.keys())
                         for path, digest in current.items():
@@ -354,7 +373,8 @@ def run_screen_sync(directory, port, read_cluster, status_port=STATUS_PORT):
                             last_matching_inventory = current.copy()
                             last_sync_ms = time.time_ns() // 1_000_000
                         publish(quorum_ok=True, role=role, reachable=True,
-                                state="conflict" if conflicted else "synced", last_sync_ms=last_sync_ms)
+                                state="conflict" if conflicted else "synced", last_sync_ms=last_sync_ms,
+                                workspace=workspace_status(local_workspace_digest(), peer_workspace))
                         if role != epoch:
                             epoch = role
                             announce(f"Ready: following saves from {other}")
@@ -362,13 +382,14 @@ def run_screen_sync(directory, port, read_cluster, status_port=STATUS_PORT):
                         epoch = None
                         announce("Active: serving saved screens to the standby")
                         result = request(client, remote_url + "/summary")
+                        workspace = workspace_status(local_workspace_digest(), result.get("workspace_digest"))
                         quorum_ok, fresh_role = read_cluster()
                         confirmed = fresh_role == role and result.get("revision") == role[1]
                         if confirmed:
                             last_sync_ms = max(last_sync_ms, result["last_sync_time_ms"])
                         publish(quorum_ok=quorum_ok, role=fresh_role, reachable=fresh_role == role,
                                 state=result["screen_sync_state"] if confirmed else "unknown",
-                                last_sync_ms=last_sync_ms)
+                                last_sync_ms=last_sync_ms, workspace=workspace if confirmed else "unknown")
                     else:
                         publish(quorum_ok=quorum_ok, last_sync_ms=last_sync_ms)
                         announce("Waiting for a confirmed active peer")

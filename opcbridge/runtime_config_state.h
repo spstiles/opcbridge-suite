@@ -38,6 +38,7 @@ public:
     void applied(const Snapshot &loaded, const std::string &connection = {}) {
         if (!loaded.error.empty()) return;
         std::lock_guard<std::mutex> lock(mutex_);
+        appliedDigest_.clear();
         if (connection.empty()) {
             applied_ = loaded.files;
             initialized_ = true;
@@ -59,8 +60,19 @@ public:
         return !initialized_ || !saved.error.empty() || saved.files != applied_;
     }
 
+    template<class Digest>
+    std::string appliedDigest(Digest digest) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!initialized_) return {};
+        if (appliedDigest_.empty()) {
+            appliedDigest_ = digest(nlohmann::json(applied_).dump());
+        }
+        return appliedDigest_;
+    }
+
 private:
     mutable std::mutex mutex_;
     Files applied_;
+    mutable std::string appliedDigest_;
     bool initialized_ = false;
 };

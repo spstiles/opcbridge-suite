@@ -144,6 +144,12 @@ After reboot, open SCADA on either peer's regular address and check its
 active peer are confirmed, the shared IP should load again. Keep the
 saved VM addresses stable so etcd can bind after reboot.
 
+With updated OPCBridge, SCADA and screen-sync agents on both peers,
+Overview also compares the connections and tags applied by each runtime.
+Separately created connections can differ because their IDs are part of
+the applied configuration. The comparison reports differences without
+copying files or changing peer eligibility.
+
 ### Start the lab in foreground terminals
 
 On each machine, open a terminal in its member directory and start etcd in

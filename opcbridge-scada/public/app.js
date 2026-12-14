@@ -28952,7 +28952,7 @@ function renderComponentVersions(payload) {
 async function refreshRedundancyStatus() {
   const element = els.overviewRedundancyStatus;
   try {
-    const { configured, status, services } = await apiGet('/api/redundancy/status', { timeoutMs: 3000 });
+    const { configured, status, services, workspace } = await apiGet('/api/redundancy/status', { timeoutMs: 3000 });
     element.hidden = !configured;
     if (!configured) return;
     const summary = status
@@ -28967,7 +28967,12 @@ async function refreshRedundancyStatus() {
       const reason = item.result && item.result !== 'success' ? ` (${item.result})` : '';
       return [`${label} ${item.state}${reason}`];
     });
-    element.textContent = [summary, ...failedServices].join(' • ');
+    const workspaceStatus = {
+      matches: 'Applied Workspace matches on both peers',
+      differs: 'Applied Workspace differs between peers',
+      unknown: 'Applied Workspace comparison unavailable'
+    }[workspace];
+    element.textContent = [summary, workspaceStatus, ...failedServices].filter(Boolean).join(' • ');
   } catch {
     if (!element.hidden) element.textContent = 'Redundancy status unavailable.';
   }

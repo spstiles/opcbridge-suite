@@ -3888,6 +3888,7 @@ const server = http.createServer(async (req, res) => {
   if (url.pathname === '/api/redundancy/status' && req.method === 'GET') {
     const configured = fs.existsSync('/etc/opcbridge-quorum/role.env');
     let status = null;
+    let workspace = 'unknown';
     const services = {};
     if (configured) {
       try {
@@ -3895,6 +3896,17 @@ const server = http.createServer(async (req, res) => {
         const age = Date.now() - Number(record.updated_ms);
         if (age >= 0 && age < 12000) status = record;
       } catch {}
+      if (status?.quorum_ok && status.active_node) {
+        try {
+          const sync = await fetchUpstreamJson({ headers: {} }, { host: '127.0.0.1', port: 2382 },
+            '/summary', { timeoutMs: 750 });
+          const summary = sync.json;
+          if (sync.status === 200 && summary?.quorum_ok && summary.active_node === status.active_node &&
+              ['matches', 'differs'].includes(summary.workspace_applied_state)) {
+            workspace = summary.workspace_applied_state;
+          }
+        } catch {}
+      }
       if (!status?.quorum_ok) {
         const unitNames = ['opcbridge-lab-etcd.service', 'opcbridge-redundancy-role.service'];
         const raw = await new Promise(resolve => {
@@ -3910,7 +3922,7 @@ const server = http.createServer(async (req, res) => {
         }
       }
     }
-    sendJson(res, 200, { configured, status, services });
+    sendJson(res, 200, { configured, status, services, workspace });
     return;
   }
 

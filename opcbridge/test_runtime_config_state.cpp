@@ -20,6 +20,13 @@ int main() {
     RuntimeConfigState state;
     const auto initial = capture();
     state.applied(initial);
+    int digestCalls = 0;
+    auto digest = [&](const std::string &serialized) {
+        ++digestCalls;
+        return serialized;
+    };
+    const auto initialDigest = state.appliedDigest(digest);
+    assert(!initialDigest.empty());
     assert(!state.pending(capture()));
     // Formatting/key ordering alone does not count as a saved change.
     put("connections/A.json", "{\n  \"enabled\": true, \"id\": \"A\"\n}");
@@ -27,10 +34,13 @@ int main() {
     put("connections/A.json", R"({"id":"A","enabled":false})");
     const auto forReload = capture();
     assert(state.pending(forReload));
+    assert(state.appliedDigest(digest) == initialDigest);
+    assert(digestCalls == 1);
     // An unsuccessful load never calls applied(), so pending remains true.
     assert(state.pending(capture()));
     put("connections/B.json", R"({"id":"B","enabled":false})");
     state.applied(forReload); // A newer save during the load must not be cleared.
+    assert(state.appliedDigest(digest) != initialDigest);
     assert(state.pending(capture()));
     state.applied(capture(), "B");
     assert(!state.pending(capture()));
