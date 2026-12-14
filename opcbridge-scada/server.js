@@ -3362,6 +3362,11 @@ async function proxy(req, res, target, prefixName) {
   if (prefixName === 'opcbridge' && ['/tags', '/tags/query', '/write'].includes(upstreamPathname)) {
     res.setHeader(LIVE_TAGS_INSTANCE_HEADER, LIVE_TAGS_INSTANCE);
   }
+  if (prefixName === 'opcbridge' && upstreamPathname === '/tags/query' && req.method === 'HEAD') {
+    res.writeHead(204, { 'Cache-Control': 'no-store' });
+    res.end();
+    return;
+  }
 
   if (prefixName === 'opcbridge' && upstreamPathname === '/write') {
     if (req.method !== 'POST') {

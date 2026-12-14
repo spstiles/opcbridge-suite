@@ -28391,7 +28391,8 @@ async function loadVisibleLiveTags(retryOnInstanceChange = true) {
     ? loadVisibleLiveTags(false)
     : liveTagsBuildVisibleResponse();
 
-  if (!page.indexLoaded) {
+  const hadIndex = page.indexLoaded;
+  if (!hadIndex) {
     params.set('limit', '0');
     const indexResp = await apiGet(`/api/opcbridge/tags?${params.toString()}`, { timeoutMs: 30000, onResponse });
     if (!isCurrent()) return liveTagsBuildVisibleResponse();
@@ -28438,6 +28439,16 @@ async function loadVisibleLiveTags(retryOnInstanceChange = true) {
       if (key) valueByKey.set(key, row);
     });
     page.valueByKey = valueByKey;
+  } else if (hadIndex) {
+    // An empty scope has no value query to signal that the shared IP moved.
+    const response = await fetchWithTimeout('/api/opcbridge/tags/query', {
+      method: 'HEAD', cache: 'no-store', credentials: 'same-origin'
+    }, 3000);
+    if (!isCurrent()) return liveTagsBuildVisibleResponse();
+    if (response.ok) {
+      onResponse(response);
+      if (updateLiveTagsInstance(page, responseInstance)) return reloadAfterInstanceChange();
+    }
   }
   return liveTagsBuildVisibleResponse();
 }

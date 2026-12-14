@@ -77,6 +77,14 @@ test('tag write proxy checks session permission before sending privileged writes
 
   authStatus = { user: { permissions: ['opcbridge.write_tags'] } };
   const instanceHeader = 'x-opcbridge-live-tags-instance';
+  let probeStatus;
+  await proxyCtx.proxy({ url: '/api/opcbridge/tags/query', method: 'HEAD' }, {
+    ...res, writeHead: (status) => { probeStatus = status; }, end() {}
+  }, target, 'opcbridge');
+  assert.equal(probeStatus, 204);
+  assert.equal(responseHeaders[instanceHeader], 'current-node');
+  assert.equal(writes.length, 0);
+
   req.headers[instanceHeader] = 'former-node';
   await proxyCtx.proxy(req, res, target, 'opcbridge');
   assert.deepEqual(responses, [403, 403, 503, 409]);
