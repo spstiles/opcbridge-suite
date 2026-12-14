@@ -146,12 +146,26 @@ def run_screen_sync(directory, port, read_cluster, status_port=STATUS_PORT):
     client = build_opener(ProxyHandler({}), DirectPeerRequests(),
                           HTTPSHandler(context=tls_context(ssl.Purpose.SERVER_AUTH)))
 
-    def request(opener, url, data=None, timeout=6):
+    def request(opener, url, data=None, timeout=6, max_bytes=None):
         req = Request(url, data=data, method="PUT" if data is not None else "GET")
         if data is not None:
             req.add_header("Content-Type", "application/json")
         with opener.open(req, timeout=timeout) as response:
+            if max_bytes is not None:
+                raw = response.read(max_bytes + 1)
+                if len(raw) > max_bytes:
+                    raise ValueError("Workspace catalog exceeds the preview size limit.")
+                return json.loads(raw)
             return json.load(response)
+
+    def workspace_catalog(opener, url):
+        data = request(opener, url, max_bytes=16 * 1024 * 1024)
+        if data.get("ok") is not True or data.get("complete") is not True:
+            raise ValueError("A saved Workspace catalog could not be read completely.")
+        return {"connections": data["connections"], "tags": data["tags"]}
+
+    def local_workspace_catalog():
+        return workspace_catalog(local, "http://127.0.0.1:8080/workspace/config")
 
     def local_workspace_digest():
         try:
@@ -234,6 +248,14 @@ def run_screen_sync(directory, port, read_cluster, status_port=STATUS_PORT):
             if route.path == "/summary":
                 self.reply(get_summary())
                 return
+            if route.path == "/workspace-preview":
+                try:
+                    source = workspace_catalog(client, remote_url + "/workspace-catalog")
+                    self.reply({"source_peer": other, "target_peer": member,
+                                "source": source, "target": local_workspace_catalog()})
+                except (OSError, ValueError, KeyError, AttributeError, TypeError):
+                    self.send_error(503, "The saved Workspace catalog is unavailable on one or both peers")
+                return
             if route.path != "/status":
                 self.send_error(404)
                 return
@@ -261,6 +283,12 @@ def run_screen_sync(directory, port, read_cluster, status_port=STATUS_PORT):
                 self.send_error(403)
                 return
             route = urlsplit(self.path)
+            if route.path == "/workspace-catalog":
+                try:
+                    self.reply({"ok": True, "complete": True, **local_workspace_catalog()})
+                except (OSError, ValueError, KeyError, AttributeError, TypeError):
+                    self.send_error(503, "The local Workspace catalog is unavailable")
+                return
             if route.path not in ("/api/screens", "/api/screens/file", "/status", "/summary"):
                 self.send_error(404)
                 return

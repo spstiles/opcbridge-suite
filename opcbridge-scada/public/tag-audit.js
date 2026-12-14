@@ -183,7 +183,27 @@
         return suffix === '' || !!(suffix && /^(?:\[\d+\])+(?:\.\d+)?$/.test(suffix));
       }).sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }) || a.location.localeCompare(b.location));
     }
-    return { scan, rows, csv, details, assignments, uses, headers, warnings, tagCount: records.size };
+    function affectedUses(connection, names) {
+      const byTag = new Map(names.map(name => [name, new Map()]));
+      const recordUse = (name, use) => {
+        byTag.get(name)?.set(JSON.stringify(use), use);
+      };
+      for (const name of names) {
+        for (const use of records.get(key(connection, name))?.uses.values() || []) {
+          recordUse(name, use);
+        }
+      }
+      for (const { connection: source, name, component, location, usage } of references.values()) {
+        if (source !== connection) continue;
+        for (const match of name.matchAll(/\[\d+\]/g)) {
+          if (/^(?:\[\d+\])+(?:\.\d+)?$/.test(name.slice(match.index))) {
+            recordUse(name.slice(0, match.index), { component, location, usage });
+          }
+        }
+      }
+      return new Map([...byTag].map(([name, uses]) => [name, [...uses.values()]]));
+    }
+    return { scan, rows, csv, details, assignments, uses, affectedUses, headers, warnings, tagCount: records.size };
   }
   const connectionInfo = (config, fallbackId = '') => {
     const id = String(config.id || config.connection_id || fallbackId).trim();

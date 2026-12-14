@@ -3885,6 +3885,25 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (url.pathname === '/api/redundancy/workspace-preview' && req.method === 'GET') {
+    try {
+      const auth = await fetchOpcbridgeAuthStatus(req, cfg);
+      if (!authStatusHasPerm(auth, 'opcbridge.edit_config')) {
+        sendJson(res, 403, { ok: false, error: 'Workspace editing permission is required.' });
+        return;
+      }
+      const result = await fetchUpstreamJson({ headers: {} }, { host: '127.0.0.1', port: 2382 },
+        '/workspace-preview', { timeoutMs: 18000 });
+      if (result.status !== 200 || !result.json?.source || !result.json?.target) {
+        throw new Error('Workspace catalogs unavailable.');
+      }
+      sendJson(res, 200, { ...result.json, instance: LIVE_TAGS_INSTANCE });
+    } catch {
+      sendJson(res, 502, { ok: false, error: 'Could not read both saved Workspaces. Check that both lab sync agents are running.' });
+    }
+    return;
+  }
+
   if (url.pathname === '/api/redundancy/status' && req.method === 'GET') {
     const configured = fs.existsSync('/etc/opcbridge-quorum/role.env');
     let status = null;

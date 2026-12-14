@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="dark" />
   <title>OPCBridge SCADA</title>
   <link rel="icon" href="favicon.svg?v=20260510" type="image/svg+xml" />
-  <link rel="stylesheet" href="styles.css?v=0.2.62-live-tag-column-widths" />
+  <link rel="stylesheet" href="styles.css?v=workspace-preview" />
 </head>
 <body>
   <header class="topbar">
@@ -74,6 +74,7 @@
           <div class="small" id="overviewHealthMeta"></div>
           <div class="small" id="overviewHealthConnections"></div>
           <div id="overviewRedundancyStatus" class="small" hidden></div>
+          <button type="button" class="btn" id="overviewWorkspacePreview" hidden>Preview connection import</button>
           <details class="details" style="margin-top: 10px;">
             <summary class="small">Raw JSON</summary>
             <pre class="mono" id="healthJson">Loading…</pre>
@@ -3092,11 +3093,11 @@
   <script src="vendor/codemirror/lib/codemirror.min.js"></script>
   <script src="vendor/codemirror/mode/javascript/javascript.min.js"></script>
   <script src="vendor/codemirror/addon/edit/matchbrackets.min.js"></script>
-  <script src="tag-audit.js"></script>
+  <script src="tag-audit.js?v=workspace-preview"></script>
   <script src="logger-columns.js"></script>
   <script src="viewer-demand.js"></script>
   <script src="tag-validation.js"></script>
-  <script src="app.js?v=0.2.62-workspace-revision"></script>
+  <script src="app.js?v=0.2.62-workspace-preview"></script>
   <script src="backup-library-ui.js"></script>
 </body>
 </html>

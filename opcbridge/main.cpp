@@ -25719,6 +25719,7 @@ window.addEventListener("load", startAutoRefresh);
 					svr.Get("/workspace/config", [&](const httplib::Request &, httplib::Response &res) {
 						json root;
 						root["ok"] = false;
+						root["complete"] = true;
 						root["connections"] = json::array();
 						root["tags"] = json::array();
 
@@ -25734,11 +25735,15 @@ window.addEventListener("load", startAutoRefresh);
 							const std::vector<std::string> connKeys = {
 								"id",
 								"description",
+								"name",
+								"enabled",
 								"driver",
 								"plc_type",
 								"gateway",
 								"path",
 								"slot",
+								"polling_mode", "polling_pacing", "poll_active_only", "poll_batch_size",
+								"poll_time_budget_ms", "poll_max_reads_per_sec", "poll_lanes", "startup_handle_wait_ms",
 								"default_timeout_ms",
 								"default_read_ms",
 								"default_write_ms",
@@ -25759,6 +25764,7 @@ window.addEventListener("load", startAutoRefresh);
 										"zero_based_address",
 										"path",
 										"source_tag",
+										"source_connection_id",
 										"bit",
 										"initial_value",
 										"invert",
@@ -25798,17 +25804,20 @@ window.addEventListener("load", startAutoRefresh);
 									paths.push_back(entry.path().string());
 								}
 								std::sort(paths.begin(), paths.end());
+								std::unordered_set<std::string> connectionIds;
 								for (const auto &path : paths) {
 									try {
 										json c = load_json_with_comments(path);
-										if (!c.is_object()) continue;
+										if (!c.is_object()) { root["complete"] = false; continue; }
 										std::string id = c.value("id", std::string{});
-										if (id.empty()) continue;
+										if (id.empty()) { root["complete"] = false; continue; }
+										if (!connectionIds.insert(id).second) root["complete"] = false;
 										fs::path p(path);
 										json safe = pick(c, connKeys);
 										safe["__path"] = std::string("connections/") + p.filename().string();
 										root["connections"].push_back(safe);
 									} catch (const std::exception &ex) {
+										root["complete"] = false;
 										std::cerr << "[workspace] Error reading connection file " << path
 												  << ": " << ex.what() << "\n";
 									}
@@ -25837,12 +25846,13 @@ window.addEventListener("load", startAutoRefresh);
 										const std::string path = entry.path().string();
 										try {
 											json jf = load_json_with_comments(path);
-											if (!jf.is_object()) continue;
+											if (!jf.is_object()) { root["complete"] = false; continue; }
 											const std::string cid = jf.value("connection_id", std::string{});
-											if (cid.empty()) continue;
-											if (!jf.contains("tags") || !jf["tags"].is_array()) continue;
+											if (cid.empty()) { root["complete"] = false; continue; }
+											if (!jf.contains("tags") || !jf["tags"].is_array()) { root["complete"] = false; continue; }
 											candidates.push_back({cid, path, entry.path().filename().string()});
 										} catch (const std::exception &ex) {
+											root["complete"] = false;
 											std::cerr << "[workspace] Error reading tag file " << path
 													  << ": " << ex.what() << "\n";
 										}
@@ -25873,24 +25883,25 @@ window.addEventListener("load", startAutoRefresh);
 										const auto &pickFile = kv.second;
 										try {
 											json jf = load_json_with_comments(pickFile.path);
-											if (!jf.is_object()) continue;
+											if (!jf.is_object()) { root["complete"] = false; continue; }
 											std::string connId = jf.value("connection_id", std::string{});
-											if (connId.empty()) continue;
-											if (!jf.contains("tags") || !jf["tags"].is_array()) continue;
+											if (connId.empty()) { root["complete"] = false; continue; }
+											if (!jf.contains("tags") || !jf["tags"].is_array()) { root["complete"] = false; continue; }
 
 											for (const auto &t : jf["tags"]) {
-												if (!t.is_object()) continue;
-												const std::string name = t.value("name", std::string{});
-												if (!name.empty()) {
-													const std::string key = connId + ":" + name;
-													if (!seenTags.insert(key).second) continue;
-												}
-												json flat = t;
+                                                if (!t.is_object()) { root["complete"] = false; continue; }
+                                                const std::string name = t.value("name", std::string{});
+                                                if (name.empty() || !seenTags.insert(connId + ":" + name).second) {
+                                                    root["complete"] = false;
+                                                    continue;
+                                                }
+                                                json flat = t;
 												flat["connection_id"] = connId;
 												flat["source_file"]   = pickFile.filename;
 												root["tags"].push_back(pick(flat, tagKeys));
 											}
 										} catch (const std::exception &ex) {
+											root["complete"] = false;
 											std::cerr << "[workspace] Error reading tag file " << pickFile.path
 													  << ": " << ex.what() << "\n";
 										}

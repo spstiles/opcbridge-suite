@@ -11,6 +11,7 @@
   // Overview
   overviewHealthOverall: document.getElementById('overviewHealthOverall'),
   overviewRedundancyStatus: document.getElementById('overviewRedundancyStatus'),
+  overviewWorkspacePreview: document.getElementById('overviewWorkspacePreview'),
   overviewHealthWatchdog: document.getElementById('overviewHealthWatchdog'),
   overviewHealthMeta: document.getElementById('overviewHealthMeta'),
   overviewHealthConnections: document.getElementById('overviewHealthConnections'),
@@ -28954,6 +28955,7 @@ async function refreshRedundancyStatus() {
   try {
     const { configured, status, services, workspace } = await apiGet('/api/redundancy/status', { timeoutMs: 3000 });
     element.hidden = !configured;
+    if (els.overviewWorkspacePreview) els.overviewWorkspacePreview.hidden = !configured || !canEditConfig();
     if (!configured) return;
     const summary = status
       ? `Redundancy • Quorum ${status.quorum_ok ? 'confirmed' : 'unconfirmed'} • Active peer ${status.active_node || 'none'} • ${status.detail}`
@@ -30440,42 +30442,7 @@ document.getElementById('workspaceTagAuditBtn')?.addEventListener('click', () =>
       } catch { connectionWarnings.push('Connection names could not be loaded.'); }
       audit = TagAudit.create(tagResult.tags, names);
       connectionWarnings.forEach(warning => audit.warnings.add(warning));
-      const scanConfig = async (component, url, select, patterns = false) => {
-        progress(`Scanning ${component}…`);
-        try {
-          const config = select(await fetchJson(url));
-          if (!config || typeof config !== 'object') throw new Error('Configuration was not returned.');
-          audit.scan(config, component, component, patterns);
-        }
-        catch (err) { audit.warnings.add(`${component} could not be inspected: ${err.message}`); }
-        await new Promise(resolve => setTimeout(resolve, 0));
-      };
-      await scanConfig('Data Logger', '/api/logger/config', data => data.config, true);
-      await scanConfig('Historian', '/api/historian/config', data => data.config, true);
-      await scanConfig('Alarms', '/api/opcbridge/config/alarms', data => data.json);
-      await scanConfig('Flows', '/api/flow/flows', data => {
-        if (!Array.isArray(data.drafts) || !Array.isArray(data.deployed)) throw new Error('Flow definitions were not returned.');
-        return { drafts: data.drafts, deployed: data.deployed };
-      });
-      progress('Scanning Automation…');
-      try {
-        const raw = await apiGetText(`/api/opcbridge/config/file?path=${encodeURIComponent(LOGIC_CONFIG_PATH)}`);
-        audit.scan(parseJsonc(raw), 'Automation', 'Automation');
-      } catch (err) { audit.warnings.add(`Automation could not be inspected: ${err.message}`); }
-      try {
-        progress('Listing HMI screens…');
-        const list = await fetchJson('/api/hmi/api/screens');
-        if (!Array.isArray(list.screens)) throw new Error('Screen listing was unavailable.');
-        for (const [index, screen] of list.screens.entries()) {
-          progress(`Scanning HMI screen ${index + 1} of ${list.screens.length}: ${screen.ref || screen.path}`);
-          try {
-            const data = await fetchJson(`/api/hmi/api/screens/file?path=${encodeURIComponent(screen.path || screen.ref)}`);
-            if (!Array.isArray(data.parsed?.objects)) throw new Error('Screen object list could not be parsed.');
-            audit.scan(data.parsed.objects, 'HMI', String(screen.path || screen.ref));
-          } catch (err) { audit.warnings.add(`HMI ${screen.path || screen.ref}: ${err.message}`); }
-          await new Promise(resolve => setTimeout(resolve, 0));
-        }
-      } catch (err) { audit.warnings.add(`HMI screens could not be inspected: ${err.message}`); }
+      await scanSavedTagReferences(audit, fetchJson, progress);
       rows = audit.rows(); page = 0;
       const head = document.createElement('tr');
       audit.headers.slice(0, 7).forEach(value => { const th = document.createElement('th'); th.textContent = value; head.appendChild(th); });
@@ -30490,6 +30457,238 @@ document.getElementById('workspaceTagAuditBtn')?.addEventListener('click', () =>
   });
   query('[data-run]').focus();
 });
+
+async function scanSavedTagReferences(audit, fetchJson, progress) {
+  const scanConfig = async (component, url, select, patterns = false) => {
+    progress(`Scanning ${component}…`);
+    try {
+      const config = select(await fetchJson(url));
+      if (!config || typeof config !== 'object') throw new Error('Configuration was not returned.');
+      audit.scan(config, component, component, patterns);
+    }
+    catch (err) { audit.warnings.add(`${component} could not be inspected: ${err.message}`); }
+    await new Promise(resolve => setTimeout(resolve, 0));
+  };
+  await scanConfig('Data Logger', '/api/logger/config', data => data.config, true);
+  await scanConfig('Historian', '/api/historian/config', data => data.config, true);
+  await scanConfig('Alarms', '/api/opcbridge/config/alarms', data => data.json);
+  await scanConfig('Flows', '/api/flow/flows', data => {
+    if (!Array.isArray(data.drafts) || !Array.isArray(data.deployed)) throw new Error('Flow definitions were not returned.');
+    return { drafts: data.drafts, deployed: data.deployed };
+  });
+  progress('Scanning Automation…');
+  try {
+    const raw = await apiGetText(`/api/opcbridge/config/file?path=${encodeURIComponent(LOGIC_CONFIG_PATH)}`);
+    audit.scan(parseJsonc(raw), 'Automation', 'Automation');
+  } catch (err) { audit.warnings.add(`Automation could not be inspected: ${err.message}`); }
+  try {
+    progress('Listing HMI screens…');
+    const list = await fetchJson('/api/hmi/api/screens');
+    if (!Array.isArray(list.screens)) throw new Error('Screen listing was unavailable.');
+    for (const [index, screen] of list.screens.entries()) {
+      progress(`Scanning HMI screen ${index + 1} of ${list.screens.length}: ${screen.ref || screen.path}`);
+      try {
+        const data = await fetchJson(`/api/hmi/api/screens/file?path=${encodeURIComponent(screen.path || screen.ref)}`);
+        if (!Array.isArray(data.parsed?.objects)) throw new Error('Screen object list could not be parsed.');
+        audit.scan(data.parsed.objects, 'HMI', String(screen.path || screen.ref));
+      } catch (err) { audit.warnings.add(`HMI ${screen.path || screen.ref}: ${err.message}`); }
+      await new Promise(resolve => setTimeout(resolve, 0));
+    }
+  } catch (err) { audit.warnings.add(`HMI screens could not be inspected: ${err.message}`); }
+}
+
+function connectionPreviewName(connection) {
+  return String(connection.description || connection.name || '').trim() ||
+    String(connection.gateway || '').trim() || 'Unnamed connection';
+}
+
+function connectionPreviewDiff(source, target, sourceId, targetId) {
+  const incoming = source.connections.find(connection => connection.id === sourceId);
+  const receiving = target.connections.find(connection => connection.id === targetId);
+  if (!incoming || (targetId && !receiving)) throw new Error('Select valid source and destination connections.');
+
+  const stableJson = (object, excluded) => JSON.stringify(
+    Object.fromEntries(Object.keys(object).filter(key => !excluded.includes(key)).sort().map(key => [key, object[key]])),
+    (_key, value) => value && typeof value === 'object' && !Array.isArray(value)
+      ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]))
+      : value
+  );
+  const excludedConnectionFields = ['id', 'name', 'description', '__path'];
+  const settingsChanged = Boolean(receiving) &&
+    stableJson(incoming, excludedConnectionFields) !== stableJson(receiving, excludedConnectionFields);
+  const incomingTags = new Map(source.tags.filter(tag => tag.connection_id === sourceId).map(tag => [tag.name, tag]));
+  const receivingTags = new Map(receiving
+    ? target.tags.filter(tag => tag.connection_id === targetId).map(tag => [tag.name, tag])
+    : []);
+  const excludedTagFields = ['connection_id', 'source_file'];
+  const changes = [];
+  for (const [name, before] of receivingTags) {
+    const after = incomingTags.get(name);
+    const normalized = after?.source_connection_id === sourceId
+      ? { ...after, source_connection_id: targetId }
+      : after;
+    if (!after) changes.push({ name, change: 'Remove', before });
+    else if (stableJson(before, excludedTagFields) !== stableJson(normalized, excludedTagFields)) {
+      changes.push({ name, change: 'Change', before, after });
+    } else if (settingsChanged) changes.push({ name, change: 'Review destination', before, after });
+  }
+  for (const [name, after] of incomingTags) {
+    if (!receivingTags.has(name)) changes.push({ name, change: 'Add', after });
+  }
+  changes.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+  const warnings = [];
+  if (!receiving && target.connections.some(connection => connection.id === sourceId ||
+      connectionPreviewName(connection).toLowerCase() === connectionPreviewName(incoming).toLowerCase())) {
+    warnings.push('A separate import would need a distinct connection name and identity.');
+  }
+  if ([...incomingTags.values()].some(tag => tag.source_connection_id && tag.source_connection_id !== sourceId)) {
+    warnings.push('Some source tags refer to another connection. Verify those bindings before importing.');
+  }
+  return { incoming, receiving, settingsChanged, changes, warnings };
+}
+
+async function openWorkspaceConnectionPreview() {
+  if (!canEditConfig()) return;
+  document.getElementById('workspaceConnectionPreviewOverlay')?.remove();
+  const overlay = document.createElement('div');
+  overlay.id = 'workspaceConnectionPreviewOverlay';
+  overlay.className = 'modal-overlay workspace-connection-preview';
+  overlay.innerHTML = `<section class="modal workspace-tag-information" role="dialog" aria-modal="true" aria-labelledby="workspaceConnectionPreviewTitle">
+    <div class="modal-titlebar"><div class="modal-title" id="workspaceConnectionPreviewTitle">Preview connection import</div><button class="btn" data-close>Close</button></div>
+    <div class="workspace-tag-information-body">
+      <p data-direction></p>
+      <div class="row-actions" data-controls hidden>
+        <label>Source connection <select data-source></select></label>
+        <label>Destination <select data-target></select></label>
+        <button type="button" class="btn primary" data-run>Preview</button>
+      </div>
+      <p role="status" data-status>Reading saved Workspaces…</p>
+      <div data-results></div>
+    </div>
+  </section>`;
+  const get = selector => overlay.querySelector(selector);
+  const close = () => { overlay.remove(); els.overviewWorkspacePreview?.focus(); };
+  get('[data-close]').addEventListener('click', close);
+  overlay.addEventListener('keydown', event => { if (event.key === 'Escape') close(); });
+  document.body.appendChild(overlay);
+  get('[data-close]').focus();
+
+  const sourceSelect = get('[data-source]');
+  const targetSelect = get('[data-target]');
+  const run = get('[data-run]');
+  const status = get('[data-status]');
+  const results = get('[data-results]');
+  let catalog;
+  try {
+    catalog = await apiGet('/api/redundancy/workspace-preview', { timeoutMs: 22000 });
+    const ethernetIp = connection => (connection.driver || 'ab_eip') === 'ab_eip';
+    const addOption = (select, value, label) => {
+      const option = document.createElement('option');
+      option.value = value;
+      option.textContent = label;
+      select.appendChild(option);
+    };
+    const sourceConnections = catalog.source.connections.filter(ethernetIp);
+    if (!sourceConnections.length) {
+      status.textContent = 'The source peer has no saved Allen-Bradley EtherNet/IP connections.';
+      return;
+    }
+    get('[data-direction]').textContent = `Saved Workspace on ${catalog.source_peer} → ${catalog.target_peer}`;
+    sourceConnections.forEach(connection => addOption(sourceSelect, connection.id, connectionPreviewName(connection)));
+    addOption(targetSelect, '', 'Add a separate connection');
+    catalog.target.connections.filter(ethernetIp).forEach(connection =>
+      addOption(targetSelect, connection.id, `Replace ${connectionPreviewName(connection)}`));
+    get('[data-controls]').hidden = false;
+    status.textContent = 'Choose a connection to compare. Preview reads saved configuration.';
+  } catch (err) {
+    status.textContent = err.message;
+    return;
+  }
+
+  const append = (parent, tag, text) => {
+    const node = document.createElement(tag);
+    node.textContent = text;
+    parent.appendChild(node);
+    return node;
+  };
+  const endpoint = connection => connection
+    ? [connection.gateway, connection.path || `slot ${connection.slot ?? 0}`].filter(Boolean).join(' · ')
+    : '';
+  const tagSource = tag => tag ? [
+    tag.source_tag || tag.plc_tag_name || tag.name,
+    tag.datatype,
+    tag.writable ? 'Writable' : 'Read-only',
+    tag.enabled === false ? 'Disabled' : '',
+    tag.scan_ms != null ? `${tag.scan_ms} ms` : ''
+  ].filter(Boolean).join(' · ') : '';
+  const fetchJson = async url => {
+    const result = await apiGet(url, { timeoutMs: 30000 });
+    if (result?.ok === false) throw new Error(result.error || 'Service returned an error.');
+    return result;
+  };
+  run.onclick = async () => {
+    sourceSelect.disabled = targetSelect.disabled = run.disabled = true;
+    results.replaceChildren();
+    status.textContent = 'Comparing saved connections and tags…';
+    try {
+      const preview = connectionPreviewDiff(catalog.source, catalog.target, sourceSelect.value, targetSelect.value);
+      const warnings = [...preview.warnings];
+      let affectedUses = new Map();
+      const affected = preview.changes.filter(item => item.before).map(item => item.name);
+      if (affected.length) {
+        const names = Object.fromEntries(catalog.target.connections.map(connection => [connection.id, connectionPreviewName(connection)]));
+        const audit = TagAudit.create(catalog.target.tags, names);
+        await scanSavedTagReferences(audit, fetchJson, text => { status.textContent = text; });
+        affectedUses = audit.affectedUses(preview.receiving.id, affected);
+        warnings.push(...audit.warnings);
+      }
+      // Keep the preview tied to the same destination if the shared address moves during a scan.
+      const response = await fetchWithTimeout('/api/opcbridge/tags/query', {
+        method: 'HEAD', cache: 'no-store', credentials: 'same-origin'
+      }, 3000);
+      if (!response.ok || response.headers.get(LIVE_TAGS_INSTANCE_HEADER) !== catalog.instance) {
+        throw new Error('The SCADA peer changed. Reopen the preview to read the current Workspace.');
+      }
+      const before = preview.receiving;
+      const after = preview.incoming;
+      append(results, 'p', `Incoming connection: ${connectionPreviewName(after)} · ${endpoint(after)}`);
+      if (before) append(results, 'p', `Replacing ${connectionPreviewName(before)} · ${endpoint(before)}. The destination identity would be kept.`);
+      if (preview.settingsChanged) append(results, 'p', 'Connection settings differ. Review retained tags as well as changed tags.');
+      const table = append(results, 'table', '');
+      table.className = 'table';
+      const header = append(append(table, 'thead', ''), 'tr', '');
+      ['Tag', 'Change', 'Current assignment', 'Incoming assignment', 'Destination references'].forEach(text => append(header, 'th', text));
+      const body = append(table, 'tbody', '');
+      for (const item of preview.changes) {
+        const row = append(body, 'tr', '');
+        [item.name, item.change, tagSource(item.before), tagSource(item.after)].forEach(text => append(row, 'td', text));
+        const cell = append(row, 'td', '');
+        for (const use of affectedUses.get(item.name) || []) append(cell, 'div', `${use.component} · ${use.location}`);
+      }
+      if (warnings.length) {
+        const details = append(results, 'details', '');
+        append(details, 'summary', `Review notes (${warnings.length})`);
+        const list = append(details, 'ul', '');
+        warnings.forEach(warning => append(list, 'li', warning));
+      }
+      status.textContent = `${preview.changes.length} tag changes or assignments to review. Other connections stay in place.`;
+      if (affected.length) append(results, 'p', 'References are from saved configuration. Dynamic references and external clients may require manual review.');
+    } catch (err) {
+      results.replaceChildren();
+      status.textContent = err.message;
+    } finally {
+      sourceSelect.disabled = targetSelect.disabled = run.disabled = false;
+    }
+  };
+  for (const select of [sourceSelect, targetSelect]) {
+    select.addEventListener('change', () => {
+      results.replaceChildren();
+      status.textContent = 'Ready to preview the selected connection.';
+    });
+  }
+}
+
+els.overviewWorkspacePreview?.addEventListener('click', openWorkspaceConnectionPreview);
 
 async function main() {
   wireThemeUi();

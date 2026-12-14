@@ -150,6 +150,16 @@ Separately created connections can differ because their IDs are part of
 the applied configuration. The comparison reports differences without
 copying files or changing peer eligibility.
 
+From the regular SCADA address of the intended destination, an account
+with Workspace editing permission can open **Overview → Preview
+connection import**. Choose one saved Allen-Bradley EtherNet/IP
+connection from the other peer and preview it as a separate connection
+or as a replacement. Replacement retains the destination connection's
+identity and shows added, removed, and changed tags. The preview scans
+saved references on the destination, including HMI, alarms, Flow and
+Automation, and lists coverage gaps. A preview does not save or apply
+configuration.
+
 ### Start the lab in foreground terminals
 
 On each machine, open a terminal in its member directory and start etcd in
