@@ -30503,9 +30503,8 @@ function connectionPreviewName(connection) {
 }
 
 function connectionPreviewDiff(source, target, sourceId, targetId) {
-  const incoming = source.connections.find(connection => connection.id === sourceId);
-  const receiving = target.connections.find(connection => connection.id === targetId);
-  if (!incoming || (targetId && !receiving)) throw new Error('Select valid source and destination connections.');
+  const { incoming, receiving, incomingTags: sourceTags, receivingTags: targetTags } =
+    connectionImportSelection({ source, target }, sourceId, targetId);
 
   const stableJson = (object, excluded) => JSON.stringify(
     Object.fromEntries(Object.keys(object).filter(key => !excluded.includes(key)).sort().map(key => [key, object[key]])),
@@ -30513,14 +30512,12 @@ function connectionPreviewDiff(source, target, sourceId, targetId) {
       ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]))
       : value
   );
-  const excludedConnectionFields = ['id', 'name', 'description', '__path'];
+  const excludedConnectionFields = ['id', 'name', 'description', '__path', '__merge_complete'];
   const settingsChanged = Boolean(receiving) &&
     stableJson(incoming, excludedConnectionFields) !== stableJson(receiving, excludedConnectionFields);
-  const incomingTags = new Map(source.tags.filter(tag => tag.connection_id === sourceId).map(tag => [tag.name, tag]));
-  const receivingTags = new Map(receiving
-    ? target.tags.filter(tag => tag.connection_id === targetId).map(tag => [tag.name, tag])
-    : []);
-  const excludedTagFields = ['connection_id', 'source_file'];
+  const incomingTags = new Map(sourceTags.map(tag => [tag.name, tag]));
+  const receivingTags = new Map(targetTags.map(tag => [tag.name, tag]));
+  const excludedTagFields = ['connection_id', 'source_file', '__merge_complete'];
   const changes = [];
   for (const [name, before] of receivingTags) {
     const after = incomingTags.get(name);
@@ -30547,6 +30544,100 @@ function connectionPreviewDiff(source, target, sourceId, targetId) {
   return { incoming, receiving, settingsChanged, changes, warnings };
 }
 
+function connectionImportSelection(catalog, sourceId, targetId) {
+  const incoming = catalog.source.connections.find(connection => connection.id === sourceId);
+  const receiving = catalog.target.connections.find(connection => connection.id === targetId);
+  if (!incoming || (targetId && !receiving)) throw new Error('Select valid source and destination connections.');
+  const connectionTags = (workspace, id) => id
+    ? workspace.tags.filter(tag => tag.connection_id === id).sort((a, b) => a.name.localeCompare(b.name))
+    : [];
+  return {
+    incoming, receiving,
+    incomingTags: connectionTags(catalog.source, sourceId),
+    receivingTags: connectionTags(catalog.target, targetId)
+  };
+}
+
+function connectionImportDraft(selection, destinationId, separateName) {
+  const { incoming, receiving, incomingTags, receivingTags } = selection;
+  if ([incoming, ...incomingTags, ...(receiving ? [receiving, ...receivingTags] : [])]
+      .some(record => record.__merge_complete !== true)) {
+    throw new Error('The selected connection or tags contain fields this import cannot copy safely.');
+  }
+  if (incomingTags.some(tag => tag.source_connection_id && tag.source_connection_id !== incoming.id)) {
+    throw new Error('This import needs a mapping for tags that reference another connection.');
+  }
+  if (incomingTags.some(tag => !tag.datatype || (!tag.plc_tag_name && !tag.source_tag &&
+      String(tag.source_type || tag.source || '').trim().toLowerCase() !== 'memory'))) {
+    throw new Error('A source tag is missing its datatype or assignment.');
+  }
+  const aliases = incomingTags.filter(tag => tag.source_tag);
+  if (aliases.length) {
+    const audit = TagAudit.create(incomingTags);
+    for (const tag of aliases) {
+      const error = audit.sourceError(incoming.id, tag.name);
+      if (error) throw new Error(`${tag.name}: ${error}`);
+    }
+  }
+  const name = receiving ? connectionPreviewName(receiving) : String(separateName || '').trim();
+  if (!name) throw new Error('Enter a name for the separate connection.');
+  const { __path, __merge_complete, name: _name, ...fields } = incoming;
+  const connection = { ...fields, id: destinationId, description: name };
+  const tags = incomingTags.map(({ __merge_complete: _complete, source_file, ...tag }) => ({
+    ...tag,
+    connection_id: destinationId,
+    ...(tag.source_connection_id ? { source_connection_id: destinationId } : {})
+  }));
+  return { connection, tags };
+}
+
+async function stageWorkspaceConnectionImport(catalog, sourceId, targetId, separateName) {
+  if (!canEditConfig()) throw new Error('Workspace editing permission is required.');
+  if (window.location.hostname !== catalog.target_host) {
+    throw new Error(`Open SCADA at ${catalog.target_host} to stage this destination's draft.`);
+  }
+  if (state.workspaceSaveInFlight) throw new Error('Wait for the current Workspace operation to finish.');
+  if (!workspaceIsDirty()) await refreshWorkspaceTab({ force: true });
+  if (!state.workspaceConfigLoaded || state.workspaceLoadPromise || state.workspaceSaveInFlight) {
+    throw new Error('The destination Workspace is still unavailable. Refresh it and retry.');
+  }
+
+  const latest = await apiGet('/api/redundancy/workspace-preview', { timeoutMs: 22000 });
+  const selection = connectionImportSelection(catalog, sourceId, targetId);
+  if (latest.instance !== catalog.instance || latest.target_peer !== catalog.target_peer ||
+      JSON.stringify(connectionImportSelection(latest, sourceId, targetId)) !== JSON.stringify(selection)) {
+    throw new Error('The selected configuration changed. Reopen the preview to review it again.');
+  }
+  const destinationId = targetId || generateWorkspaceConnectionId();
+  const path = targetId ? selection.receiving.__path : `connections/${destinationId}.json`;
+  const { connection, tags } = connectionImportDraft(selection, destinationId, separateName);
+  await validateUniqueConnectionName(connection.description, targetId);
+  if (state.workspaceSaveInFlight || state.workspaceLoadPromise || !canEditConfig()) {
+    throw new Error('Workspace changed while checking the import. Try staging again.');
+  }
+  if (targetId && (!state.connFiles.some(file => file.path === path) ||
+      connectionIdForConnFilePath(path) !== destinationId ||
+      state.workspaceConnDirty.has(path) || state.workspaceDeletePaths.has(path) ||
+      computeChangedTagConnectionIds(state.tagConfigLoadedAll, getEffectiveTagsAll()).has(destinationId))) {
+    throw new Error('The destination connection has draft changes. Review them before staging a replacement.');
+  }
+
+  // Finish all checks before mutating the Workspace draft.
+  const nextTags = state.tagConfigAll.filter(tag => tag.connection_id !== destinationId).concat(tags);
+  const tagsChanged = computeChangedTagConnectionIds(state.tagConfigAll, nextTags).has(destinationId);
+  state.workspaceConnDirty.set(path, connection);
+  state.connObjCache.set(path, connection);
+  if (!targetId) state.connFiles.push({ kind: 'connection', path });
+  state.tagConfigAll = nextTags;
+  markTagsDirty(state.tagConfigDirty || tagsChanged);
+  saveWorkspaceDraft();
+  const nodeId = `device:${path}`;
+  state.expanded.add(nodeId);
+  renderWorkspaceTree();
+  selectWorkspaceNodeById(nodeId);
+  setWorkspaceSaveStatus(`Staged ${connection.description}. Review the draft before applying it.`);
+}
+
 async function openWorkspaceConnectionPreview() {
   if (!canEditConfig()) return;
   document.getElementById('workspaceConnectionPreviewOverlay')?.remove();
@@ -30564,10 +30655,19 @@ async function openWorkspaceConnectionPreview() {
       </div>
       <p role="status" data-status>Reading saved Workspaces…</p>
       <div data-results></div>
+      <div data-stage-controls hidden>
+        <label data-name-label>New connection name <input type="text" data-name></label>
+        <button type="button" class="btn" data-stage>Stage import</button>
+      </div>
     </div>
   </section>`;
   const get = selector => overlay.querySelector(selector);
-  const close = () => { overlay.remove(); els.overviewWorkspacePreview?.focus(); };
+  let staging = false;
+  const close = () => {
+    if (staging) return;
+    overlay.remove();
+    els.overviewWorkspacePreview?.focus();
+  };
   get('[data-close]').addEventListener('click', close);
   overlay.addEventListener('keydown', event => { if (event.key === 'Escape') close(); });
   document.body.appendChild(overlay);
@@ -30578,6 +30678,9 @@ async function openWorkspaceConnectionPreview() {
   const run = get('[data-run]');
   const status = get('[data-status]');
   const results = get('[data-results]');
+  const stageControls = get('[data-stage-controls]');
+  const importName = get('[data-name]');
+  const stage = get('[data-stage]');
   let catalog;
   try {
     catalog = await apiGet('/api/redundancy/workspace-preview', { timeoutMs: 22000 });
@@ -30628,6 +30731,7 @@ async function openWorkspaceConnectionPreview() {
   };
   run.onclick = async () => {
     sourceSelect.disabled = targetSelect.disabled = run.disabled = true;
+    stageControls.hidden = true;
     results.replaceChildren();
     status.textContent = 'Comparing saved connections and tags…';
     try {
@@ -30673,6 +30777,13 @@ async function openWorkspaceConnectionPreview() {
       }
       status.textContent = `${preview.changes.length} tag changes or assignments to review. Other connections stay in place.`;
       if (affected.length) append(results, 'p', 'References are from saved configuration. Dynamic references and external clients may require manual review.');
+      if (window.location.hostname === catalog.target_host) {
+        importName.value = connectionPreviewName(preview.incoming);
+        get('[data-name-label]').hidden = Boolean(before);
+        stageControls.hidden = false;
+      } else {
+        append(results, 'p', `Open SCADA at ${catalog.target_host} to stage the destination draft.`);
+      }
     } catch (err) {
       results.replaceChildren();
       status.textContent = err.message;
@@ -30680,8 +30791,25 @@ async function openWorkspaceConnectionPreview() {
       sourceSelect.disabled = targetSelect.disabled = run.disabled = false;
     }
   };
+  stage.onclick = async () => {
+    staging = true;
+    sourceSelect.disabled = targetSelect.disabled = run.disabled = stage.disabled = importName.disabled = true;
+    status.textContent = 'Checking the saved configuration before staging…';
+    try {
+      await stageWorkspaceConnectionImport(catalog, sourceSelect.value, targetSelect.value, importName.value);
+      staging = false;
+      close();
+      setTab('workspace');
+    } catch (err) {
+      status.textContent = err.message;
+    } finally {
+      staging = false;
+      sourceSelect.disabled = targetSelect.disabled = run.disabled = stage.disabled = importName.disabled = false;
+    }
+  };
   for (const select of [sourceSelect, targetSelect]) {
     select.addEventListener('change', () => {
+      stageControls.hidden = true;
       results.replaceChildren();
       status.textContent = 'Ready to preview the selected connection.';
     });

@@ -251,7 +251,7 @@ def run_screen_sync(directory, port, read_cluster, status_port=STATUS_PORT):
             if route.path == "/workspace-preview":
                 try:
                     source = workspace_catalog(client, remote_url + "/workspace-catalog")
-                    self.reply({"source_peer": other, "target_peer": member,
+                    self.reply({"source_peer": other, "target_peer": member, "target_host": host,
                                 "source": source, "target": local_workspace_catalog()})
                 except (OSError, ValueError, KeyError, AttributeError, TypeError):
                     self.send_error(503, "The saved Workspace catalog is unavailable on one or both peers")

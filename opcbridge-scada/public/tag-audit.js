@@ -203,7 +203,8 @@
       }
       return new Map([...byTag].map(([name, uses]) => [name, [...uses.values()]]));
     }
-    return { scan, rows, csv, details, assignments, uses, affectedUses, headers, warnings, tagCount: records.size };
+    const sourceError = (connection, name) => sources.get(key(connection, name))?.error || '';
+    return { scan, rows, csv, details, assignments, uses, affectedUses, sourceError, headers, warnings, tagCount: records.size };
   }
   const connectionInfo = (config, fallbackId = '') => {
     const id = String(config.id || config.connection_id || fallbackId).trim();

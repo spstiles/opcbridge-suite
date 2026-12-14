@@ -87,3 +87,113 @@ test('the peer catalog proxy checks Workspace permission before reading the loop
   assert.equal(requests[0].target.host, '127.0.0.1');
   assert.equal(requests[0].path, '/workspace-preview');
 });
+
+function draftFixture() {
+  const incoming = { id: 'remote', gateway: '192.0.2.22', description: 'Remote PLC', __merge_complete: true };
+  const receiving = { id: 'local', __path: 'connections/local.json', description: 'Local PLC', __merge_complete: true };
+  const oldTag = { connection_id: 'local', name: 'Old', plc_tag_name: 'A', datatype: 'int32', __merge_complete: true };
+  const sourceTag = { connection_id: 'remote', name: 'New', source_tag: 'Base', datatype: 'int32',
+    source_connection_id: 'remote', __merge_complete: true, source_file: 'remote.json' };
+  const unrelated = { connection_id: 'other', name: 'Keep', datatype: 'bool' };
+  const catalog = {
+    target_host: '192.0.2.42', target_peer: 'peer2', instance: 'current',
+    source: { connections: [incoming], tags: [sourceTag, {
+      connection_id: 'remote', name: 'Base', plc_tag_name: 'B', datatype: 'int32', __merge_complete: true
+    }] },
+    target: { connections: [receiving], tags: [oldTag] }
+  };
+  const state = {
+    workspaceConfigLoaded: true,
+    expanded: new Set(),
+    connFiles: [{ path: receiving.__path }, { path: 'connections/other.json' }],
+    workspaceConnDirty: new Map([['connections/other.json', { id: 'other' }]]),
+    workspaceDeletePaths: new Set(),
+    connObjCache: new Map(),
+    tagConfigAll: [oldTag, unrelated],
+    tagConfigLoadedAll: [oldTag, unrelated],
+    tagConfigEdited: new Map([['other::Keep', { ...unrelated, writable: true }]]),
+    tagConfigDirty: true
+  };
+  const window = { location: { hostname: catalog.target_host } };
+  let latest = catalog;
+  let draftWrites = 0;
+  const context = vm.createContext({
+    state, window, TagAudit,
+    canEditConfig: () => true,
+    workspaceIsDirty: () => true,
+    apiGet: async (url) => {
+      assert.equal(url, '/api/redundancy/workspace-preview');
+      return latest;
+    },
+    refreshWorkspaceTab: () => assert.fail('existing draft must not be reloaded'),
+    generateWorkspaceConnectionId: () => 'separate',
+    connectionIdForConnFilePath: () => 'local',
+    computeChangedTagConnectionIds: (before, after) => {
+      const ids = new Set([...before, ...after].map(tag => tag.connection_id));
+      return new Set([...ids].filter(id => JSON.stringify(before.filter(tag => tag.connection_id === id)) !==
+        JSON.stringify(after.filter(tag => tag.connection_id === id))));
+    },
+    getEffectiveTagsAll: () => state.tagConfigAll.map(tag =>
+      state.tagConfigEdited.get(`${tag.connection_id}::${tag.name}`) || tag),
+    validateUniqueConnectionName: async () => {},
+    markTagsDirty: value => { state.tagConfigDirty = value; },
+    saveWorkspaceDraft: () => { draftWrites++; },
+    renderWorkspaceTree: () => {},
+    selectWorkspaceNodeById: () => {},
+    setWorkspaceSaveStatus: () => {}
+  });
+  vm.runInContext(app.slice(app.indexOf('function connectionPreviewName('),
+    app.indexOf('async function openWorkspaceConnectionPreview(')), context);
+  return {
+    catalog, state, context, window,
+    setLatest: value => { latest = value; },
+    draftWrites: () => draftWrites
+  };
+}
+
+test('stage replacement keeps destination identity and unrelated Workspace drafts', async () => {
+  const f = draftFixture();
+  await f.context.stageWorkspaceConnectionImport(f.catalog, 'remote', 'local', '');
+  const connection = f.state.workspaceConnDirty.get('connections/local.json');
+  assert.equal(connection.id, 'local');
+  assert.equal(connection.description, 'Local PLC');
+  assert.equal(connection.gateway, '192.0.2.22');
+  assert.equal(connection.__merge_complete, undefined);
+  assert.equal(f.state.workspaceConnDirty.get('connections/other.json').id, 'other');
+  assert.equal(f.state.tagConfigEdited.get('other::Keep').writable, true);
+  assert.equal(f.state.tagConfigAll.some(tag => tag.name === 'Old'), false);
+  const staged = f.state.tagConfigAll.find(tag => tag.name === 'New');
+  assert.equal(staged.connection_id, 'local');
+  assert.equal(staged.source_connection_id, 'local');
+  assert.equal(staged.source_file, undefined);
+  assert.equal(f.draftWrites(), 1);
+});
+
+test('stage separate creates a distinct destination identity without replacing the local tags', async () => {
+  const f = draftFixture();
+  await f.context.stageWorkspaceConnectionImport(f.catalog, 'remote', '', 'Added PLC');
+  assert.equal(f.state.workspaceConnDirty.get('connections/separate.json').description, 'Added PLC');
+  assert.equal(f.state.tagConfigAll.find(tag => tag.name === 'New').connection_id, 'separate');
+  assert.equal(f.state.tagConfigAll.find(tag => tag.name === 'Old').connection_id, 'local');
+});
+
+test('stage rejects stale catalogs, unsupported fields and the shared browser address', async () => {
+  const f = draftFixture();
+  f.setLatest({ ...f.catalog, instance: 'other-instance' });
+  await assert.rejects(f.context.stageWorkspaceConnectionImport(f.catalog, 'remote', 'local', ''), /changed/);
+  f.setLatest(f.catalog);
+  f.catalog.source.connections[0].__merge_complete = false;
+  await assert.rejects(f.context.stageWorkspaceConnectionImport(f.catalog, 'remote', 'local', ''), /cannot copy safely/);
+  f.window.location.hostname = '192.0.2.50';
+  await assert.rejects(f.context.stageWorkspaceConnectionImport(f.catalog, 'remote', 'local', ''), /Open SCADA/);
+  assert.equal(f.draftWrites(), 0);
+  assert.equal(f.state.workspaceConnDirty.size, 1);
+});
+
+test('stage leaves the draft untouched when a selected alias has no source', async () => {
+  const f = draftFixture();
+  f.catalog.source.tags[0].source_tag = 'Missing';
+  await assert.rejects(f.context.stageWorkspaceConnectionImport(f.catalog, 'remote', 'local', ''), /Alias source not found/);
+  assert.equal(f.draftWrites(), 0);
+  assert.equal(f.state.tagConfigAll.length, 2);
+});

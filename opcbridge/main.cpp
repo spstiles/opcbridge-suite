@@ -25785,6 +25785,7 @@ window.addEventListener("load", startAutoRefresh);
 									"log_periodic",
 									"log_periodic_mode",
 									"log_periodic_interval_sec",
+									"log_periodic_interval",
 									"log_hourly_minute",
 									"log_daily_hour",
 									"log_daily_minute",
@@ -25814,6 +25815,7 @@ window.addEventListener("load", startAutoRefresh);
 										if (!connectionIds.insert(id).second) root["complete"] = false;
 										fs::path p(path);
 										json safe = pick(c, connKeys);
+										safe["__merge_complete"] = safe.size() == c.size();
 										safe["__path"] = std::string("connections/") + p.filename().string();
 										root["connections"].push_back(safe);
 									} catch (const std::exception &ex) {
@@ -25898,7 +25900,9 @@ window.addEventListener("load", startAutoRefresh);
                                                 json flat = t;
 												flat["connection_id"] = connId;
 												flat["source_file"]   = pickFile.filename;
-												root["tags"].push_back(pick(flat, tagKeys));
+												json safe = pick(flat, tagKeys);
+												safe["__merge_complete"] = safe.size() == flat.size() && jf.size() == 2;
+                                                root["tags"].push_back(std::move(safe));
 											}
 										} catch (const std::exception &ex) {
 											root["complete"] = false;

@@ -157,8 +157,11 @@ connection from the other peer and preview it as a separate connection
 or as a replacement. Replacement retains the destination connection's
 identity and shows added, removed, and changed tags. The preview scans
 saved references on the destination, including HMI, alarms, Flow and
-Automation, and lists coverage gaps. A preview does not save or apply
-configuration.
+Automation, and lists coverage gaps. After reviewing the preview, click
+**Stage import** to put the selected connection and tags in that VM's
+Workspace draft. Give a separate import a unique name. If the source or
+destination changed, reopen the preview before staging. Review the draft
+in Workspace before saving or applying it locally.
 
 ### Start the lab in foreground terminals
 
