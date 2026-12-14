@@ -12430,6 +12430,13 @@ function renderRuntimeRebuildStatus(status) {
   const target = String(st.target_connection_id || '').trim();
   const targetName = target ? displayConnectionName(target) : '';
   const gen = Number.isFinite(Number(st.gen)) ? Number(st.gen) : 0;
+  if (done && ok && !requested && !inProgress && gen > 0 && state.liveTagsPaging) {
+    const page = state.liveTagsPaging;
+    if (page.runtimeReloadGeneration !== gen) {
+      page.runtimeReloadGeneration = gen;
+      resetLiveTagsViewport();
+    }
+  }
   const sync = st.opcua_sync && typeof st.opcua_sync === 'object' ? st.opcua_sync : {};
   const syncAttempted = Boolean(sync.attempted);
   const syncOk = syncAttempted ? sync.ok !== false : true;

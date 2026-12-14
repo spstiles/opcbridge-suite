@@ -37,6 +37,30 @@ test('a wait deadline cannot be mistaken for successful completion', async () =>
   await assert.rejects(waiter([])({ maxWaitMs: 0 }), /could not be confirmed/);
 });
 
+test('a confirmed runtime reload invalidates the cached Live Tags list once', () => {
+  const page = { indexLoaded: true, runtimeReloadGeneration: 3 };
+  let invalidations = 0;
+  const context = vm.createContext({
+    state: { liveTagsPaging: page }, els: {},
+    renderWorkspaceSaveBar() {},
+    resetLiveTagsViewport() {
+      page.indexLoaded = false;
+      invalidations++;
+    }
+  });
+  vm.runInContext(source.slice(source.indexOf('function renderRuntimeRebuildStatus('),
+    source.indexOf('function wireOverviewRuntimeUi(')), context);
+
+  context.renderRuntimeRebuildStatus({ gen: 4, in_progress: true });
+  context.renderRuntimeRebuildStatus({ gen: 4, done: true, ok: false });
+  assert.equal(invalidations, 0);
+  context.renderRuntimeRebuildStatus({ gen: 4, done: true, ok: true });
+  assert.equal(invalidations, 1);
+  page.indexLoaded = true;
+  context.renderRuntimeRebuildStatus({ gen: 4, done: true, ok: true });
+  assert.equal(invalidations, 1);
+});
+
 function workspace({ pending = false } = {}) {
   const server = { pending };
   const events = [];
