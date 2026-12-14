@@ -30712,7 +30712,6 @@ async function openWorkspaceConnectionPreview() {
         </div>
         <button type="button" class="btn primary" data-run>Preview</button>
       </div>
-      <div data-drafts></div>
       <p role="status" data-status>Reading saved Workspaces…</p>
       <div data-results></div>
       <div data-stage-controls hidden>
@@ -30720,6 +30719,8 @@ async function openWorkspaceConnectionPreview() {
         <button type="button" class="btn" data-stage>Stage import</button>
         <p role="status" data-stage-status></p>
       </div>
+      <div data-drafts></div>
+      <p role="status" data-apply-status></p>
     </div>
   </section>`;
   const get = selector => overlay.querySelector(selector);
@@ -30744,6 +30745,7 @@ async function openWorkspaceConnectionPreview() {
   const importName = get('[data-name]');
   const stage = get('[data-stage]');
   const stageStatus = get('[data-stage-status]');
+  const applyStatus = get('[data-apply-status]');
   const direction = get('[data-direction]');
   let originalCatalog;
   let catalog;
@@ -30760,7 +30762,7 @@ async function openWorkspaceConnectionPreview() {
     return [connectionPreviewName(connection), connection.gateway, `slot ${connection.slot ?? 0}`, `${count} tags`]
       .filter(Boolean).join(' · ');
   };
-  const renderPeerDrafts = () => {
+  const renderPeerDrafts = (openPeer) => {
     const list = get('[data-drafts]');
     list.replaceChildren();
     if (!originalCatalog.cluster_identity) return;
@@ -30771,6 +30773,7 @@ async function openWorkspaceConnectionPreview() {
       if (!stored) continue;
       const draft = JSON.parse(stored);
       const details = document.createElement('details');
+      details.open = peer === openPeer;
       const summary = document.createElement('summary');
       summary.textContent = `Staged for ${label(peer)}: ${draft.connection.description} (${draft.tags.length} tags)`;
       const note = document.createElement('p');
@@ -30792,6 +30795,7 @@ async function openWorkspaceConnectionPreview() {
       apply.onclick = async () => {
         if (applying || staging || !window.confirm(`Apply ${draft.connection.description} to ${label(peer)}?`)) return;
         applying = true;
+        applyStatus.textContent = '';
         apply.disabled = discard.disabled = true;
         feedback.textContent = `Applying on ${label(peer)}…`;
         try {
@@ -30799,7 +30803,8 @@ async function openWorkspaceConnectionPreview() {
           if (result?.ok !== true) throw new Error(result?.error || 'The destination could not confirm the import.');
           window.localStorage.removeItem(key);
           renderPeerDrafts();
-          status.textContent = `Applied ${draft.connection.description} on ${label(peer)}. Reopen the preview to see the updated Workspaces.`;
+          applyStatus.textContent = `Applied ${draft.connection.description} on ${label(peer)}. Reopen the preview to see the updated Workspaces.`;
+          applyStatus.scrollIntoView({ block: 'nearest' });
         } catch (error) {
           feedback.textContent = error.message;
         } finally {
@@ -30811,6 +30816,7 @@ async function openWorkspaceConnectionPreview() {
       tags.textContent = draft.tags.map(tag => tag.name).join(', ');
       details.append(summary, note, tags, apply, discard, feedback);
       list.appendChild(details);
+      if (peer === openPeer) apply.focus();
     }
   };
   const renderDirection = () => {
@@ -30945,8 +30951,8 @@ async function openWorkspaceConnectionPreview() {
       } else {
         await stagePeerConnectionImport(catalog, sourceSelect.value, targetSelect.value, importName.value);
         staged = true;
-        renderPeerDrafts();
-        stageStatus.textContent = `Import staged for ${label(catalog.target_peer)} in this browser. Review it under Staged for ${label(catalog.target_peer)} above.`;
+        stageStatus.textContent = `Import staged for ${label(catalog.target_peer)} in this browser.`;
+        renderPeerDrafts(catalog.target_peer);
       }
     } catch (err) {
       stageStatus.textContent = `Could not stage import. ${err.message}`;
@@ -30954,7 +30960,7 @@ async function openWorkspaceConnectionPreview() {
       staging = false;
       direction.disabled = sourceSelect.disabled = targetSelect.disabled = run.disabled = false;
       stage.disabled = importName.disabled = staged;
-      if (overlay.isConnected) stageStatus.scrollIntoView({ block: 'nearest' });
+      if (!staged && overlay.isConnected) stageStatus.scrollIntoView({ block: 'nearest' });
     }
   };
   for (const select of [sourceSelect, targetSelect]) {
