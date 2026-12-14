@@ -28379,6 +28379,12 @@ function sessionSystemRowsForLiveParams(params) {
 
 async function loadVisibleLiveTags(retryOnInstanceChange = true) {
   if (document.visibilityState === 'hidden') return liveTagsBuildVisibleResponse();
+  if (state.workspacePeerRefreshPending && isPanelActive('tab-workspace') &&
+      !state.workspaceSaveInFlight && !state.workspaceLoadPromise && !workspaceIsDirty()) {
+    state.workspacePeerRefreshPending = false;
+    state.selectedNodeId = 'project:opcbridge';
+    await refreshWorkspaceTab({ force: true });
+  }
   const page = state.liveTagsPaging || { offset: 0, limit: 250, search: '', scopeKey: '', index: [], valueByKey: new Map() };
   state.liveTagsPaging = page;
   const { params } = liveTagsQueryParamsForCurrentScope();
@@ -28459,6 +28465,8 @@ function updateLiveTagsInstance(page, instance) {
   page.instance = instance;
   if (changed) {
     // A connection filter from the former server may carry a node-local ID.
+    state.workspacePeerRefreshPending = true;
+    state.workspaceConfigLoaded = false;
     state.liveTagFilter = { type: 'all', label: 'All' };
     resetLiveTagsViewport();
     renderLiveTags(liveTagsBuildVisibleResponse());

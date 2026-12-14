@@ -304,6 +304,9 @@ for (const empty of [false, true]) {
     const state = { liveTagsPaging: page, liveTagFilter: { type: 'device', connection_id: 'old-id' } };
     const requested = [];
     const cleared = [];
+    let dirty = empty;
+    let treeRefreshes = 0;
+    let treeConnectionId = oldTag.connection_id;
     const respondFromNewNode = (onResponse) => onResponse({ headers: { get: () => 'new-node' } });
     const context = require('node:vm').createContext({
       state, Map, document: { visibilityState: 'visible' }, els: {},
@@ -321,7 +324,9 @@ for (const empty of [false, true]) {
         return { ok: true, headers: { get: () => 'new-node' } };
       },
       apiGet: async (url, { onResponse }) => {
-        assert.equal(new URL(url, 'http://local').searchParams.has('connection_id'), false);
+        const scope = new URL(url, 'http://local').searchParams.get('connection_id');
+        assert.equal(scope, state.liveTagFilter.connection_id || null);
+        if (scope) assert.equal(scope, newTag.connection_id);
         respondFromNewNode(onResponse);
         return { tags: [newTag] };
       },
@@ -332,7 +337,13 @@ for (const empty of [false, true]) {
         return { tags: [] };
       },
       sessionSystemRowsForLiveParams: () => [], liveTagKey: (row) => row.connection_id,
-      isPanelActive: () => false, compareLiveTagIndexRows: () => 0
+      isPanelActive: () => true, compareLiveTagIndexRows: () => 0,
+      workspaceIsDirty: () => dirty,
+      refreshWorkspaceTab: async (options) => {
+        assert.equal(options.force, true);
+        treeConnectionId = newTag.connection_id;
+        treeRefreshes++;
+      }
     });
     require('node:vm').runInContext(source.slice(source.indexOf('function resetLiveTagsViewport()'),
       source.indexOf('function liveTagKey(')), context);
@@ -345,5 +356,17 @@ for (const empty of [false, true]) {
     assert.deepEqual(requested, [empty ? 'probe' : 'old-id', 'new-id']);
     assert.equal(result.instance, 'new-node');
     assert.equal(result.tags[0], newTag);
+    assert.equal(treeRefreshes, empty ? 0 : 1);
+    if (empty) {
+      assert.equal(treeConnectionId, oldTag.connection_id);
+      dirty = false;
+      await context.loadVisibleLiveTags();
+    }
+    assert.equal(treeRefreshes, 1);
+    state.liveTagFilter = { type: 'device', connection_id: treeConnectionId };
+    context.resetLiveTagsViewport();
+    const scoped = await context.loadVisibleLiveTags();
+    assert.equal(scoped.tags[0], newTag);
+    assert.equal(requested.at(-1), newTag.connection_id);
   });
 }
