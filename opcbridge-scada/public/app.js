@@ -30638,6 +30638,39 @@ async function stageWorkspaceConnectionImport(catalog, sourceId, targetId, separ
   setWorkspaceSaveStatus(`Staged ${connection.description}. Review the draft before applying it.`);
 }
 
+function orientConnectionImport(catalog, destinationPeer) {
+  if (destinationPeer === catalog.target_peer) return catalog;
+  if (destinationPeer !== catalog.source_peer) throw new Error('Select a peer from this cluster.');
+  return { ...catalog, source_peer: catalog.target_peer, target_peer: catalog.source_peer,
+    source: catalog.target, target: catalog.source };
+}
+
+function connectionImportDraftKey(catalog) {
+  if (!/^[a-f0-9]{64}$/.test(catalog.cluster_identity || '')) {
+    throw new Error('The lab sync agents need to be updated before staging from this address.');
+  }
+  return `opcbridge_workspace_import:${catalog.cluster_identity}:${catalog.target_peer}`;
+}
+
+async function stagePeerConnectionImport(catalog, sourceId, targetId, name) {
+  const latest = orientConnectionImport(await apiGet('/api/redundancy/workspace-preview', { timeoutMs: 22000 }),
+    catalog.target_peer);
+  const selection = connectionImportSelection(catalog, sourceId, targetId);
+  if (latest.cluster_identity !== catalog.cluster_identity ||
+      JSON.stringify(connectionImportSelection(latest, sourceId, targetId)) !== JSON.stringify(selection)) {
+    throw new Error('The selected configuration changed. Reopen the preview and review it again.');
+  }
+  const ids = new Set(latest.target.connections.map(connection => connection.id));
+  const draft = connectionImportDraft(selection, targetId || opaqueObjectId('connection', ids), name);
+  if (!targetId && latest.target.connections.some(connection =>
+    connectionPreviewName(connection).toLowerCase() === draft.connection.description.toLowerCase())) {
+    throw new Error('Choose a unique connection name on the destination.');
+  }
+  const key = connectionImportDraftKey(catalog);
+  if (window.localStorage.getItem(key)) throw new Error('Discard the existing staged import on that peer before staging another.');
+  window.localStorage.setItem(key, JSON.stringify({ ...draft, sourcePeer: catalog.source_peer, targetId }));
+}
+
 async function openWorkspaceConnectionPreview() {
   if (!canEditConfig()) return;
   document.getElementById('workspaceConnectionPreviewOverlay')?.remove();
@@ -30647,12 +30680,15 @@ async function openWorkspaceConnectionPreview() {
   overlay.innerHTML = `<section class="modal workspace-tag-information" role="dialog" aria-modal="true" aria-labelledby="workspaceConnectionPreviewTitle">
     <div class="modal-titlebar"><div class="modal-title" id="workspaceConnectionPreviewTitle">Preview connection import</div><button class="btn" data-close>Close</button></div>
     <div class="workspace-tag-information-body">
-      <p data-direction></p>
-      <div class="row-actions" data-controls hidden>
-        <label>Source connection <select data-source></select></label>
-        <label>Destination <select data-target></select></label>
+      <div data-controls hidden>
+        <label>Copy direction <select data-direction></select></label>
+        <div class="workspace-peer-choices" data-peer-choices>
+          <label data-source-panel><span data-source-label></span><select size="6" data-source></select></label>
+          <label data-target-panel><span data-target-label></span><select size="6" data-target></select></label>
+        </div>
         <button type="button" class="btn primary" data-run>Preview</button>
       </div>
+      <div data-drafts></div>
       <p role="status" data-status>Reading saved Workspaces…</p>
       <div data-results></div>
       <div data-stage-controls hidden>
@@ -30681,28 +30717,77 @@ async function openWorkspaceConnectionPreview() {
   const stageControls = get('[data-stage-controls]');
   const importName = get('[data-name]');
   const stage = get('[data-stage]');
+  const direction = get('[data-direction]');
+  let originalCatalog;
   let catalog;
-  try {
-    catalog = await apiGet('/api/redundancy/workspace-preview', { timeoutMs: 22000 });
-    const ethernetIp = connection => (connection.driver || 'ab_eip') === 'ab_eip';
-    const addOption = (select, value, label) => {
-      const option = document.createElement('option');
-      option.value = value;
-      option.textContent = label;
-      select.appendChild(option);
-    };
-    const sourceConnections = catalog.source.connections.filter(ethernetIp);
-    if (!sourceConnections.length) {
-      status.textContent = 'The source peer has no saved Allen-Bradley EtherNet/IP connections.';
-      return;
+  const label = peer => peer === 'peer1' ? 'Peer 1' : 'Peer 2';
+  const ethernetIp = connection => (connection.driver || 'ab_eip') === 'ab_eip';
+  const addOption = (select, value, text) => {
+    const option = document.createElement('option');
+    option.value = value;
+    option.textContent = text;
+    select.appendChild(option);
+  };
+  const connectionLabel = (workspace, connection) => {
+    const count = workspace.tags.filter(tag => tag.connection_id === connection.id).length;
+    return [connectionPreviewName(connection), connection.gateway, `slot ${connection.slot ?? 0}`, `${count} tags`]
+      .filter(Boolean).join(' · ');
+  };
+  const renderPeerDrafts = () => {
+    const list = get('[data-drafts]');
+    list.replaceChildren();
+    if (!originalCatalog.cluster_identity) return;
+    for (const peer of [originalCatalog.source_peer, originalCatalog.target_peer].sort()) {
+      const key = connectionImportDraftKey(orientConnectionImport(originalCatalog, peer));
+      const stored = window.localStorage.getItem(key);
+      if (!stored) continue;
+      const draft = JSON.parse(stored);
+      const details = document.createElement('details');
+      const summary = document.createElement('summary');
+      summary.textContent = `Staged for ${label(peer)}: ${draft.connection.description} (${draft.tags.length} tags)`;
+      const note = document.createElement('p');
+      note.textContent = 'This browser draft is ready for review. Applying an import to the chosen peer from the shared address is pending.';
+      const discard = document.createElement('button');
+      discard.type = 'button';
+      discard.className = 'btn';
+      discard.textContent = 'Discard staged import';
+      discard.onclick = () => { window.localStorage.removeItem(key); renderPeerDrafts(); };
+      const tags = document.createElement('p');
+      tags.textContent = draft.tags.map(tag => tag.name).join(', ');
+      details.append(summary, note, tags, discard);
+      list.appendChild(details);
     }
-    get('[data-direction]').textContent = `Saved Workspace on ${catalog.source_peer} → ${catalog.target_peer}`;
-    sourceConnections.forEach(connection => addOption(sourceSelect, connection.id, connectionPreviewName(connection)));
+  };
+  const renderDirection = () => {
+    catalog = orientConnectionImport(originalCatalog, direction.value);
+    get('[data-source-label]').textContent = `${label(catalog.source_peer)} · Source`;
+    get('[data-target-label]').textContent = `${label(catalog.target_peer)} · Destination`;
+    const panels = [get('[data-source-panel]'), get('[data-target-panel]')];
+    if (catalog.source_peer > catalog.target_peer) panels.reverse();
+    get('[data-peer-choices]').replaceChildren(...panels);
+    sourceSelect.replaceChildren();
+    targetSelect.replaceChildren();
+    catalog.source.connections.filter(ethernetIp).forEach(connection =>
+      addOption(sourceSelect, connection.id, connectionLabel(catalog.source, connection)));
     addOption(targetSelect, '', 'Add a separate connection');
     catalog.target.connections.filter(ethernetIp).forEach(connection =>
-      addOption(targetSelect, connection.id, `Replace ${connectionPreviewName(connection)}`));
+      addOption(targetSelect, connection.id, `Replace ${connectionLabel(catalog.target, connection)}`));
+    sourceSelect.selectedIndex = sourceSelect.options.length ? 0 : -1;
+    targetSelect.selectedIndex = 0;
+    run.disabled = !sourceSelect.options.length;
+    stageControls.hidden = true;
+    results.replaceChildren();
+    status.textContent = run.disabled ? 'The selected source has no saved Allen-Bradley EtherNet/IP connections.'
+      : 'Choose a source and destination, then preview the changes.';
+  };
+  try {
+    originalCatalog = await apiGet('/api/redundancy/workspace-preview', { timeoutMs: 22000 });
+    addOption(direction, originalCatalog.target_peer, `${label(originalCatalog.source_peer)} → ${label(originalCatalog.target_peer)}`);
+    addOption(direction, originalCatalog.source_peer, `${label(originalCatalog.target_peer)} → ${label(originalCatalog.source_peer)}`);
+    direction.addEventListener('change', renderDirection);
     get('[data-controls]').hidden = false;
-    status.textContent = 'Choose a connection to compare. Preview reads saved configuration.';
+    renderDirection();
+    renderPeerDrafts();
   } catch (err) {
     status.textContent = err.message;
     return;
@@ -30730,7 +30815,7 @@ async function openWorkspaceConnectionPreview() {
     return result;
   };
   run.onclick = async () => {
-    sourceSelect.disabled = targetSelect.disabled = run.disabled = true;
+    direction.disabled = sourceSelect.disabled = targetSelect.disabled = run.disabled = true;
     stageControls.hidden = true;
     results.replaceChildren();
     status.textContent = 'Comparing saved connections and tags…';
@@ -30739,23 +30824,26 @@ async function openWorkspaceConnectionPreview() {
       const warnings = [...preview.warnings];
       let affectedUses = new Map();
       const affected = preview.changes.filter(item => item.before).map(item => item.name);
-      if (affected.length) {
+      const localDestination = catalog.target_peer === originalCatalog.target_peer;
+      if (affected.length && localDestination) {
         const names = Object.fromEntries(catalog.target.connections.map(connection => [connection.id, connectionPreviewName(connection)]));
         const audit = TagAudit.create(catalog.target.tags, names);
         await scanSavedTagReferences(audit, fetchJson, text => { status.textContent = text; });
         affectedUses = audit.affectedUses(preview.receiving.id, affected);
         warnings.push(...audit.warnings);
-      }
+      } else if (affected.length) warnings.push('Destination references could not be scanned in this direction. Review them before applying.');
       // Keep the preview tied to the same destination if the shared address moves during a scan.
-      const response = await fetchWithTimeout('/api/opcbridge/tags/query', {
-        method: 'HEAD', cache: 'no-store', credentials: 'same-origin'
-      }, 3000);
-      if (!response.ok || response.headers.get(LIVE_TAGS_INSTANCE_HEADER) !== catalog.instance) {
-        throw new Error('The SCADA peer changed. Reopen the preview to read the current Workspace.');
+      if (affected.length && localDestination) {
+        const response = await fetchWithTimeout('/api/opcbridge/tags/query', {
+          method: 'HEAD', cache: 'no-store', credentials: 'same-origin'
+        }, 3000);
+        if (!response.ok || response.headers.get(LIVE_TAGS_INSTANCE_HEADER) !== catalog.instance) {
+          throw new Error('The SCADA peer changed. Reopen the preview to read the current Workspace.');
+        }
       }
       const before = preview.receiving;
       const after = preview.incoming;
-      append(results, 'p', `Incoming connection: ${connectionPreviewName(after)} · ${endpoint(after)}`);
+      append(results, 'p', `Copy ${connectionPreviewName(after)} from ${label(catalog.source_peer)} to ${label(catalog.target_peer)} · ${endpoint(after)}`);
       if (before) append(results, 'p', `Replacing ${connectionPreviewName(before)} · ${endpoint(before)}. The destination identity would be kept.`);
       if (preview.settingsChanged) append(results, 'p', 'Connection settings differ. Review retained tags as well as changed tags.');
       const table = append(results, 'table', '');
@@ -30777,34 +30865,37 @@ async function openWorkspaceConnectionPreview() {
       }
       status.textContent = `${preview.changes.length} tag changes or assignments to review. Other connections stay in place.`;
       if (affected.length) append(results, 'p', 'References are from saved configuration. Dynamic references and external clients may require manual review.');
-      if (window.location.hostname === catalog.target_host) {
-        importName.value = connectionPreviewName(preview.incoming);
-        get('[data-name-label]').hidden = Boolean(before);
-        stageControls.hidden = false;
-      } else {
-        append(results, 'p', `Open SCADA at ${catalog.target_host} to stage the destination draft.`);
-      }
+      importName.value = connectionPreviewName(preview.incoming);
+      get('[data-name-label]').hidden = Boolean(before);
+      stageControls.hidden = false;
     } catch (err) {
       results.replaceChildren();
       status.textContent = err.message;
     } finally {
-      sourceSelect.disabled = targetSelect.disabled = run.disabled = false;
+      direction.disabled = sourceSelect.disabled = targetSelect.disabled = run.disabled = false;
     }
   };
   stage.onclick = async () => {
     staging = true;
-    sourceSelect.disabled = targetSelect.disabled = run.disabled = stage.disabled = importName.disabled = true;
+    direction.disabled = sourceSelect.disabled = targetSelect.disabled = run.disabled = stage.disabled = importName.disabled = true;
     status.textContent = 'Checking the saved configuration before staging…';
     try {
-      await stageWorkspaceConnectionImport(catalog, sourceSelect.value, targetSelect.value, importName.value);
-      staging = false;
-      close();
-      setTab('workspace');
+      if (catalog.target_peer === originalCatalog.target_peer && window.location.hostname === catalog.target_host) {
+        await stageWorkspaceConnectionImport(catalog, sourceSelect.value, targetSelect.value, importName.value);
+        staging = false;
+        close();
+        setTab('workspace');
+      } else {
+        await stagePeerConnectionImport(catalog, sourceSelect.value, targetSelect.value, importName.value);
+        renderPeerDrafts();
+        stageControls.hidden = true;
+        status.textContent = `Import staged for ${label(catalog.target_peer)}.`;
+      }
     } catch (err) {
       status.textContent = err.message;
     } finally {
       staging = false;
-      sourceSelect.disabled = targetSelect.disabled = run.disabled = stage.disabled = importName.disabled = false;
+      direction.disabled = sourceSelect.disabled = targetSelect.disabled = run.disabled = stage.disabled = importName.disabled = false;
     }
   };
   for (const select of [sourceSelect, targetSelect]) {

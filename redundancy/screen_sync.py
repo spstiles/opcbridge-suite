@@ -117,6 +117,7 @@ def run_screen_sync(directory, port, read_cluster, status_port=STATUS_PORT):
     if not 1 <= port <= 65535:
         raise ValueError("The HMI port must be between 1 and 65535.")
     config = json.loads((directory / "etcd.json").read_text(encoding="utf-8"))
+    cluster_identity = hashlib.sha256((directory / "ca.crt").read_bytes()).hexdigest()
     member = config["name"]
     peers = ("peer1", "peer2")
     if member not in peers:
@@ -252,6 +253,7 @@ def run_screen_sync(directory, port, read_cluster, status_port=STATUS_PORT):
                 try:
                     source = workspace_catalog(client, remote_url + "/workspace-catalog")
                     self.reply({"source_peer": other, "target_peer": member, "target_host": host,
+                                "cluster_identity": cluster_identity,
                                 "source": source, "target": local_workspace_catalog()})
                 except (OSError, ValueError, KeyError, AttributeError, TypeError):
                     self.send_error(503, "The saved Workspace catalog is unavailable on one or both peers")

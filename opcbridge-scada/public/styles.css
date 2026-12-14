@@ -1246,6 +1246,18 @@ pre.mono { margin: 0; padding: 12px; overflow: auto; }
 .workspace-tag-information-body .btn { white-space: normal; text-align: left; margin: 3px 0; }
 .workspace-connection-preview [data-controls][hidden] { display: none; }
 .workspace-connection-preview .table td { white-space: normal; }
+.workspace-peer-choices {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 270px), 1fr));
+  gap: 12px;
+  margin: 10px 0;
+}
+.workspace-peer-choices label {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+.workspace-peer-choices select { width: 100%; }
 .tag-audit-overlay { display: flex; }
 .tag-audit-overlay .tag-audit-modal { width: min(1200px, 96vw); max-width: 96vw; height: 85vh; display: flex; flex-direction: column; }
 .tag-audit-controls { padding: 12px; flex: 0 0 auto; }

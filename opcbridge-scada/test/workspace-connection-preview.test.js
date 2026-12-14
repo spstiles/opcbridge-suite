@@ -197,3 +197,27 @@ test('stage leaves the draft untouched when a selected alias has no source', asy
   assert.equal(f.draftWrites(), 0);
   assert.equal(f.state.tagConfigAll.length, 2);
 });
+
+test('a shared-IP import keeps its selected destination after the serving peer changes', async () => {
+  const f = draftFixture();
+  f.catalog.cluster_identity = 'a'.repeat(64);
+  const drafts = new Map();
+  f.window.localStorage = {
+    getItem: key => drafts.get(key) || null,
+    setItem: (key, value) => drafts.set(key, value)
+  };
+  f.window.location.hostname = '192.0.2.50';
+  f.setLatest({
+    ...f.catalog, instance: 'failover',
+    source_peer: f.catalog.target_peer, target_peer: 'peer1',
+    source: f.catalog.target, target: f.catalog.source
+  });
+  f.catalog.source_peer = 'peer1';
+  await f.context.stagePeerConnectionImport(f.catalog, 'remote', 'local', '');
+  const [[key, raw]] = drafts;
+  assert.match(key, /:peer2$/);
+  assert.equal(JSON.parse(raw).connection.id, 'local');
+  assert.equal(JSON.parse(raw).sourcePeer, 'peer1');
+  assert.equal(f.draftWrites(), 0);
+  await assert.rejects(f.context.stagePeerConnectionImport(f.catalog, 'remote', 'local', ''), /existing staged import/);
+});

@@ -163,6 +163,13 @@ Workspace draft. Give a separate import a unique name. If the source or
 destination changed, reopen the preview before staging. Review the draft
 in Workspace before saving or applying it locally.
 
+From the shared IP, the preview shows both peers side by side and lets
+you choose either copy direction. Staging there creates a browser draft
+for the selected peer. It stays assigned to that peer across failover.
+Destination reference scanning is available when SCADA is serving from
+the selected destination. Applying a staged import from the shared IP
+is pending.
+
 ### Start the lab in foreground terminals
 
 On each machine, open a terminal in its member directory and start etcd in
