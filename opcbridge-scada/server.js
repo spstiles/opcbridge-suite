@@ -1684,11 +1684,7 @@ async function exportRemoteUserDirectory({ address, username, password }) {
 
 async function localCallerCanManageUsers(cookie) {
   if (!cookie) return false;
-  const scheme = String(cfg?.opcbridge?.scheme || 'http');
-  const host = String(cfg?.opcbridge?.host || '127.0.0.1');
-  const port = Number(cfg?.opcbridge?.port || (scheme === 'https' ? 443 : 8080));
-  const originHost = host.includes(':') ? `[${host}]` : host;
-  const status = await remoteUserDirectoryJson({ origin: `${scheme}://${originHost}:${port}`, prefix: '' }, 'GET', '/auth/status', null, cookie);
+  const status = await remoteUserDirectoryJson(localOpcbridgeCandidate(), 'GET', '/auth/status', null, cookie);
   const permissions = Array.isArray(status.json?.user?.permissions) ? status.json.user.permissions.map(String) : [];
   return Boolean(status.ok && status.json?.user_logged_in && permissions.includes('auth.manage_users'));
 }
@@ -1709,9 +1705,10 @@ function writeIdentitySyncConfig(config) {
 }
 
 function localOpcbridgeCandidate() {
-  const scheme = String(cfg?.opcbridge?.scheme || 'http');
-  const host = String(cfg?.opcbridge?.host || '127.0.0.1');
-  const port = Number(cfg?.opcbridge?.port || (scheme === 'https' ? 443 : 8080));
+  const { opcbridge } = readConfig();
+  const scheme = String(opcbridge?.scheme || 'http');
+  const host = String(opcbridge?.host || '127.0.0.1');
+  const port = Number(opcbridge?.port || (scheme === 'https' ? 443 : 8080));
   const originHost = host.includes(':') ? `[${host}]` : host;
   return { origin: `${scheme}://${originHost}:${port}`, prefix: '' };
 }
