@@ -1606,7 +1606,7 @@ function remoteUserDirectoryCandidates(rawAddress) {
   return roots;
 }
 
-function remoteUserDirectoryJson(candidate, method, apiPath, bodyObj = null, cookie = '', extraHeaders = {}) {
+function remoteUserDirectoryJson(candidate, method, apiPath, bodyObj = null, cookie = '', extraHeaders = {}, timeoutMs = 10000) {
   return new Promise((resolve) => {
     const url = new URL(`${candidate.origin}${candidate.prefix}${apiPath}`);
     const transport = url.protocol === 'https:' ? https : http;
@@ -1623,7 +1623,7 @@ function remoteUserDirectoryJson(candidate, method, apiPath, bodyObj = null, coo
       path: `${url.pathname}${url.search}`,
       method,
       headers,
-      timeout: 10000
+      timeout: timeoutMs
     }, (upstream) => {
       const chunks = [];
       let size = 0;
@@ -3882,6 +3882,31 @@ const server = http.createServer(async (req, res) => {
     upstream.on('timeout', () => upstream.destroy(new Error('upstream timeout')));
     upstream.on('error', (err) => sendJson(res, 502, { ok: false, error: String(err.message || err) }));
     upstream.end();
+    return;
+  }
+
+  if (url.pathname === '/api/redundancy/workspace-apply' && req.method === 'POST') {
+    if (String(req.headers['content-type'] || '').split(';')[0].trim() !== 'application/json') {
+      sendJson(res, 415, { ok: false, error: 'Workspace imports require JSON.' });
+      return;
+    }
+    try {
+      const auth = await fetchOpcbridgeAuthStatus(req, cfg);
+      const cookie = String(req.headers.cookie || '').split(';').map(value => value.trim())
+        .find(value => /^OPCBRIDGE_ADMIN_TOKEN=r1-[0-9a-f]{64}$/.test(value));
+      if (!authStatusHasPerm(auth, 'opcbridge.edit_config') || !cookie) {
+        sendJson(res, 403, { ok: false, error: 'A shared session with Workspace editing permission is required.' });
+        return;
+      }
+      const body = JSON.parse((await readBody(req, 16 * 1024 * 1024)).toString('utf8'));
+      const result = await remoteUserDirectoryJson({ origin: 'http://127.0.0.1:2382', prefix: '' },
+        'POST', '/workspace-apply', body, cookie, {}, 45000);
+      sendJson(res, result.status || 502, result.json || {
+        ok: false, error: 'The destination could not confirm the import. Check its Workspace before retrying.'
+      });
+    } catch {
+      sendJson(res, 502, { ok: false, error: 'The destination could not confirm the import. Check its Workspace before retrying.' });
+    }
     return;
   }
 

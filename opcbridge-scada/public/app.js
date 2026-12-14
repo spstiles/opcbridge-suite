@@ -30668,7 +30668,31 @@ async function stagePeerConnectionImport(catalog, sourceId, targetId, name) {
   }
   const key = connectionImportDraftKey(catalog);
   if (window.localStorage.getItem(key)) throw new Error('Discard the existing staged import on that peer before staging another.');
-  window.localStorage.setItem(key, JSON.stringify({ ...draft, sourcePeer: catalog.source_peer, targetId }));
+  window.localStorage.setItem(key, JSON.stringify({
+    ...draft, sourcePeer: catalog.source_peer, sourceId, targetId, selection
+  }));
+}
+
+async function applyPeerConnectionImport(catalog, draft) {
+  if (!draft.selection || !draft.sourceId) throw new Error('Preview and stage this import again to make it ready to apply.');
+  const latest = orientConnectionImport(await apiGet('/api/redundancy/workspace-preview', { timeoutMs: 22000 }),
+    catalog.target_peer);
+  if (latest.cluster_identity !== catalog.cluster_identity || latest.source_peer !== draft.sourcePeer ||
+      JSON.stringify(connectionImportSelection(latest, draft.sourceId, draft.targetId)) !== JSON.stringify(draft.selection)) {
+    throw new Error('The source or destination changed. Preview and stage the import again.');
+  }
+  const { receiving, receivingTags } = draft.selection;
+  const savedConnection = receiving ? { ...receiving } : null;
+  if (savedConnection) {
+    delete savedConnection.__path;
+    delete savedConnection.__merge_complete;
+  }
+  const savedTags = receivingTags.map(({ connection_id, source_file, __merge_complete, ...tag }) => tag);
+  return apiPostJson('/api/redundancy/workspace-apply', {
+    cluster_identity: catalog.cluster_identity, target_peer: catalog.target_peer,
+    expected_connection: savedConnection, expected_tags: savedTags,
+    connection: draft.connection, tags: draft.tags
+  }, { timeoutMs: 50000 });
 }
 
 async function openWorkspaceConnectionPreview() {
@@ -30700,8 +30724,9 @@ async function openWorkspaceConnectionPreview() {
   </section>`;
   const get = selector => overlay.querySelector(selector);
   let staging = false;
+  let applying = false;
   const close = () => {
-    if (staging) return;
+    if (staging || applying) return;
     overlay.remove();
     els.overviewWorkspacePreview?.focus();
   };
@@ -30740,7 +30765,8 @@ async function openWorkspaceConnectionPreview() {
     list.replaceChildren();
     if (!originalCatalog.cluster_identity) return;
     for (const peer of [originalCatalog.source_peer, originalCatalog.target_peer].sort()) {
-      const key = connectionImportDraftKey(orientConnectionImport(originalCatalog, peer));
+      const destination = orientConnectionImport(originalCatalog, peer);
+      const key = connectionImportDraftKey(destination);
       const stored = window.localStorage.getItem(key);
       if (!stored) continue;
       const draft = JSON.parse(stored);
@@ -30748,15 +30774,42 @@ async function openWorkspaceConnectionPreview() {
       const summary = document.createElement('summary');
       summary.textContent = `Staged for ${label(peer)}: ${draft.connection.description} (${draft.tags.length} tags)`;
       const note = document.createElement('p');
-      note.textContent = 'This browser draft is ready for review. Applying an import to the chosen peer from the shared address is pending.';
+      note.textContent = draft.selection
+        ? `This import will change only ${label(peer)}.`
+        : 'This draft predates Apply. Discard it and stage a new preview.';
       const discard = document.createElement('button');
       discard.type = 'button';
       discard.className = 'btn';
       discard.textContent = 'Discard staged import';
       discard.onclick = () => { window.localStorage.removeItem(key); renderPeerDrafts(); };
+      const apply = document.createElement('button');
+      apply.type = 'button';
+      apply.className = 'btn primary';
+      apply.textContent = `Apply to ${label(peer)}`;
+      apply.disabled = !draft.selection;
+      const feedback = document.createElement('p');
+      feedback.setAttribute('role', 'status');
+      apply.onclick = async () => {
+        if (applying || staging || !window.confirm(`Apply ${draft.connection.description} to ${label(peer)}?`)) return;
+        applying = true;
+        apply.disabled = discard.disabled = true;
+        feedback.textContent = `Applying on ${label(peer)}…`;
+        try {
+          const result = await applyPeerConnectionImport(destination, draft);
+          if (result?.ok !== true) throw new Error(result?.error || 'The destination could not confirm the import.');
+          window.localStorage.removeItem(key);
+          renderPeerDrafts();
+          status.textContent = `Applied ${draft.connection.description} on ${label(peer)}. Reopen the preview to see the updated Workspaces.`;
+        } catch (error) {
+          feedback.textContent = error.message;
+        } finally {
+          applying = false;
+          apply.disabled = discard.disabled = false;
+        }
+      };
       const tags = document.createElement('p');
       tags.textContent = draft.tags.map(tag => tag.name).join(', ');
-      details.append(summary, note, tags, discard);
+      details.append(summary, note, tags, apply, discard, feedback);
       list.appendChild(details);
     }
   };
@@ -30803,6 +30856,7 @@ async function openWorkspaceConnectionPreview() {
     : '';
   const tagSource = tag => tag ? [
     tag.source_tag || tag.plc_tag_name || tag.name,
+    tag.path ? `Path ${tag.path}` : '',
     tag.datatype,
     tag.writable ? 'Writable' : 'Read-only',
     tag.enabled === false ? 'Disabled' : '',
@@ -30877,6 +30931,7 @@ async function openWorkspaceConnectionPreview() {
     }
   };
   stage.onclick = async () => {
+    if (applying) return;
     staging = true;
     direction.disabled = sourceSelect.disabled = targetSelect.disabled = run.disabled = stage.disabled = importName.disabled = true;
     stageStatus.textContent = 'Checking the saved configuration before staging…';

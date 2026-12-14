@@ -167,8 +167,13 @@ From the shared IP, the preview shows both peers side by side and lets
 you choose either copy direction. Staging there creates a browser draft
 for the selected peer. It stays assigned to that peer across failover.
 Destination reference scanning is available when SCADA is serving from
-the selected destination. Applying a staged import from the shared IP
-is pending.
+the selected destination. Sign in through the shared IP with Workspace
+editing permission on both peers, then use **Apply to Peer 1** or
+**Apply to Peer 2** under the staged draft. Older browser drafts must be
+restaged. The selected peer compares the current saved connection and
+tags to the preview, rejects unrelated pending runtime changes, and
+confirms the import after its runtime reload. This lab operation applies
+to one peer at a time.
 
 ### Start the lab in foreground terminals
 

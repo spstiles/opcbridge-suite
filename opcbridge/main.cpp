@@ -4597,6 +4597,24 @@ static void write_string_to_file_atomic(const std::string &path,
     }
 }
 
+// An interrupted pair of file writes must be rolled back before the bridge loads drivers.
+static void recover_workspace_import(const fs::path &root) {
+    const auto journal = root / ".workspace-import-rollback.json";
+    if (!fs::exists(journal)) return;
+    const auto files = json::parse(read_file_to_string(journal.string()));
+    if (!files.is_object() || files.size() != 2) throw std::runtime_error("Invalid Workspace import rollback record.");
+    for (const auto &[relative, original] : files.items()) {
+        const auto kind = classify_config_path(relative);
+        const auto file = root / relative;
+        if ((kind != ConfigFileKind::CONNECTION && kind != ConfigFileKind::TAGS) ||
+            fs::is_symlink(file) || (!original.is_null() && !original.is_string()))
+            throw std::runtime_error("Invalid file in Workspace import rollback record.");
+        if (original.is_null()) fs::remove(file);
+        else write_string_to_file_atomic(file.string(), original.get<std::string>());
+    }
+    fs::remove(journal);
+}
+
 // Strip // and /* */ comments while preserving string literals
 std::string strip_json_comments(const std::string &input) {
     enum class State {
@@ -5031,8 +5049,7 @@ static bool update_snapshot_from_plc_at_offset(TagSnapshot &snap,
                                                const TagRuntime &tag,
                                                int byteOffset);
 
-ConnectionConfig load_connection_config(const std::string &path) {
-    json j = load_json_with_comments(path);
+static ConnectionConfig parse_connection_config(const json &j, const std::string &path) {
 
     ConnectionConfig c;
     c.id       = j.at("id").get<std::string>();
@@ -5143,6 +5160,11 @@ ConnectionConfig load_connection_config(const std::string &path) {
     return c;
 }
 
+ConnectionConfig load_connection_config(const std::string &path) {
+    return parse_connection_config(load_json_with_comments(path), path);
+}
+
+
 static std::string normalize_modbus_register_prefix(const std::string &raw) {
     std::string s;
     for (unsigned char ch : trim_copy(raw)) {
@@ -5251,8 +5273,7 @@ static std::string normalize_word_order(const std::string &raw) {
     return {};
 }
 
-	TagFile load_tag_file(const std::string &path) {
-	    json j = load_json_with_comments(path);
+static TagFile parse_tag_file(const json &j, const std::string &path) {
 
     TagFile tf;
     tf.connection_id = j.at("connection_id").get<std::string>();
@@ -5435,6 +5456,11 @@ static std::string normalize_word_order(const std::string &raw) {
     
     return tf;
 }
+
+TagFile load_tag_file(const std::string &path) {
+    return parse_tag_file(load_json_with_comments(path), path);
+}
+
 
 // -----------------------------
 // Libplctag helpers
@@ -15206,6 +15232,7 @@ static json collect_polling_demand(const std::vector<DriverContext> &drivers,
 
 	        std::vector<DriverContext> drivers;
 	        RuntimeConfigState runtimeConfigState;
+            recover_workspace_import(configDir);
 	        const auto initialSavedConfig = RuntimeConfigState::capture(configDir, load_json_with_comments);
 	        const auto initialLoadStarted = std::chrono::steady_clock::now();
 	        if (!load_all_drivers(drivers, configDir)) {
@@ -25092,6 +25119,189 @@ window.addEventListener("load", startAutoRefresh);
 	                res.status = 200;
 		                res.set_content(resp.dump(2), "application/json");
 		            });
+
+                    svr.Post("/redundancy/workspace-apply", [&](const httplib::Request &req, httplib::Response &res) {
+                        auto reply = [&](int code, const std::string &message) {
+                            res.status = code;
+                            res.set_content(json{{"ok", code == 200},
+                                {code == 200 ? "message" : "error", message}}.dump(), "application/json");
+                        };
+                        if (!redundancyIo.enabled() || req.remote_addr != "127.0.0.1") {
+                            reply(404, "Peer Workspace apply is unavailable.");
+                            return;
+                        }
+                        AdminSessionInfo session;
+                        if (!RedundancySessions::isSharedToken(get_cookie_value(req, "OPCBRIDGE_ADMIN_TOKEN")) ||
+                            !get_session_from_request(req, session, false) ||
+                            !session_has_permission(session, "opcbridge.edit_config")) {
+                            reply(403, "A shared session with Workspace editing permission is required.");
+                            return;
+                        }
+                        try {
+                            const auto body = json::parse(req.body);
+                            const auto connection = body.at("connection");
+                            const auto id = connection.at("id").get<std::string>();
+                            if (!std::regex_match(id, std::regex("[a-zA-Z0-9_-]{1,128}")) ||
+                                connection.value("driver", "ab_eip") != "ab_eip" ||
+                                connection.value("description", std::string{}).empty() ||
+                                connection.value("gateway", std::string{}).empty()) {
+                                reply(400, "Expected a named Allen-Bradley EtherNet/IP connection with a gateway.");
+                                return;
+                            }
+                            const auto expectedConnection = body.at("expected_connection");
+                            const auto expectedTags = body.at("expected_tags");
+                            const auto tags = body.at("tags");
+                            auto indexTags = [](const json &rows) {
+                                if (!rows.is_array()) throw std::invalid_argument("Invalid tag list.");
+                                json index = json::object();
+                                for (auto tag : rows) {
+                                    const auto name = tag.at("name").get<std::string>();
+                                    if (name.empty() || index.contains(name))
+                                        throw std::invalid_argument("Missing or duplicate tag name.");
+                                    tag.erase("connection_id");
+                                    index[name] = std::move(tag);
+                                }
+                                return index;
+                            };
+                            const auto expectedIndex = indexTags(expectedTags);
+                            const auto incomingIndex = indexTags(tags);
+                            const json tagFile{{"connection_id", id}, {"tags", json::array()}};
+                            auto nextTags = tagFile;
+                            for (const auto &tag : incomingIndex) {
+                                if (!is_supported_datatype(normalize_config_datatype(tag.value("datatype", std::string{}))) ||
+                                    (tag.value("plc_tag_name", std::string{}).empty() &&
+                                     tag.value("source_tag", std::string{}).empty() &&
+                                     tag.value("source_type", tag.value("source", std::string{})) != "memory") ||
+                                    tag.value("source_connection_id", id) != id) {
+                                    reply(400, "The import contains an invalid or unmapped tag.");
+                                    return;
+                                }
+                                nextTags["tags"].push_back(tag);
+                            }
+
+                            try {
+                                parse_connection_config(connection, joinPath(configDir, "connections/" + id + ".json"));
+                                if (parse_tag_file(nextTags, "Workspace import").tags.size() != incomingIndex.size())
+                                    throw std::invalid_argument("Invalid tag configuration.");
+                            } catch (const std::exception &) {
+                                reply(400, "The destination could not validate the connection or tag definitions.");
+                                return;
+                            }
+
+                            std::unique_lock<std::mutex> reloadLock(g_reloadMutex, std::defer_lock);
+                            std::unique_lock<std::mutex> configLock(driverMutex, std::defer_lock);
+                            std::lock(reloadLock, configLock);
+                            const auto saved = RuntimeConfigState::capture(configDir, load_json_with_comments);
+                            if (g_reloadState.requested || g_reloadState.in_progress ||
+                                runtimeConfigState.pending(saved) || g_full_rebuild_required.load()) {
+                                reply(409, "The destination has pending configuration or a reload in progress. Resolve it before applying the import.");
+                                return;
+                            }
+                            std::string connectionPath, tagPath;
+                            json currentConnection = nullptr;
+                            json currentTags = json::array();
+                            for (const auto &[path, record] : saved.files) {
+                                if (path.rfind("connections/", 0) == 0 && record.value("id", std::string{}) == id) {
+                                    if (!connectionPath.empty()) throw std::invalid_argument("The destination connection ID is ambiguous.");
+                                    connectionPath = path;
+                                    currentConnection = record;
+                                }
+                                if (path.rfind("tags/", 0) == 0 && record.value("connection_id", std::string{}) == id) {
+                                    if (!tagPath.empty() || record.size() != 2)
+                                        throw std::invalid_argument("The destination tag file needs manual review.");
+                                    tagPath = path;
+                                    currentTags = record.at("tags");
+                                }
+                            }
+                            if (currentConnection != expectedConnection || indexTags(currentTags) != expectedIndex ||
+                                (!currentConnection.is_null() && currentConnection.value("driver", "ab_eip") != "ab_eip")) {
+                                reply(409, "The saved destination changed. Preview and stage the import again.");
+                                return;
+                            }
+                            if (connectionPath.empty()) connectionPath = "connections/" + id + ".json";
+                            if (tagPath.empty()) tagPath = "tags/" + id + ".json";
+                            for (const auto &relative : {connectionPath, tagPath}) {
+                                const auto full = fs::path(configDir) / relative;
+                                if (fs::is_symlink(full) || (fs::exists(full) && !saved.files.count(relative))) {
+                                    reply(409, "A destination file cannot be replaced safely.");
+                                    return;
+                                }
+                            }
+                            if ((currentConnection.is_null() && saved.files.count(connectionPath)) ||
+                                (currentTags.empty() && saved.files.count(tagPath) &&
+                                 saved.files.at(tagPath).value("connection_id", std::string{}) != id)) {
+                                reply(409, "A destination filename is already used by another connection.");
+                                return;
+                            }
+                            const auto nameConflict = connection_name_conflict(
+                                connection, fs::path(configDir), fs::path(connectionPath),
+                                [](const std::string &path) { return load_json_with_comments(path); });
+                            if (!nameConflict.empty()) { reply(409, nameConflict); return; }
+
+                            const auto connectionFile = (fs::path(configDir) / connectionPath).string();
+                            const auto tagsFile = (fs::path(configDir) / tagPath).string();
+                            auto expectedApplied = saved;
+                            expectedApplied.files[connectionPath] = connection;
+                            expectedApplied.files[tagPath] = nextTags;
+                            const auto journal = fs::path(configDir) / ".workspace-import-rollback.json";
+                            if (fs::exists(journal) || fs::is_symlink(journal)) {
+                                reply(409, "A previous import requires recovery before another can be applied.");
+                                return;
+                            }
+                            const auto original = [&](const std::string &relative, const std::string &file) -> json {
+                                return saved.files.count(relative) ? json(read_file_to_string(file)) : json(nullptr);
+                            };
+                            const json originals{{connectionPath, original(connectionPath, connectionFile)},
+                                                 {tagPath, original(tagPath, tagsFile)}};
+                            write_string_to_file_atomic(journal.string(), originals.dump());
+                            try {
+                                write_string_to_file_atomic(connectionFile, connection.dump(2) + "\n");
+                                write_string_to_file_atomic(tagsFile, nextTags.dump(2) + "\n");
+                                fs::remove(journal);
+                            } catch (...) {
+                                try {
+                                    recover_workspace_import(configDir);
+                                } catch (...) {
+                                    reply(500, "Saving the import failed. The destination needs Workspace recovery before retrying.");
+                                    return;
+                                }
+                                reply(500, "Saving the import failed. The previous saved configuration was restored.");
+                                return;
+                            }
+                            const auto generation = g_configGeneration.fetch_add(1, std::memory_order_relaxed) + 1;
+                            g_reloadState.requested = true;
+                            g_reloadState.in_progress = false;
+                            g_reloadState.done = false;
+                            g_reloadState.ok = false;
+                            g_reloadState.gen = generation;
+                            g_reloadState.target_connection_id.clear();
+                            g_reloadState.error.clear();
+                            g_reloadState.opcua_sync = OpcUaSyncResult{};
+                            configLock.unlock();
+                            g_reloadCv.notify_all();
+                            if (!g_reloadCv.wait_for(reloadLock, std::chrono::seconds(30), [&]() {
+                                return g_reloadState.done && g_reloadState.gen == generation;
+                            })) {
+                                reply(409, "The import was saved, but reload completion could not be confirmed. Check the destination before retrying.");
+                                return;
+                            }
+                            if (!g_reloadState.ok) {
+                                reply(409, "The import was saved, but the destination reload failed: " + g_reloadState.error);
+                                return;
+                            }
+                            if (runtimeConfigState.pending(expectedApplied) || g_full_rebuild_required.load()) {
+                                reply(409, "The destination reloaded, but the imported revision could not be confirmed.");
+                                return;
+                            }
+                            reply(200, "The destination applied the imported connection and tags.");
+                        } catch (const std::invalid_argument &error) {
+                            reply(400, error.what());
+                        } catch (const nlohmann::json::exception &) {
+                            reply(400, "Invalid Workspace import.");
+                        } catch (const std::exception &) {
+                            reply(500, "The destination could not apply the import. Check its Workspace before retrying.");
+                        }
+                    });
 
                     // The local redundancy agent compares applied configuration over peer TLS.
                     svr.Get("/redundancy/workspace-revision", [&](const httplib::Request &req, httplib::Response &res) {

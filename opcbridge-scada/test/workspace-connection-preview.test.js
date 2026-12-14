@@ -221,3 +221,38 @@ test('a shared-IP import keeps its selected destination after the serving peer c
   assert.equal(f.draftWrites(), 0);
   await assert.rejects(f.context.stagePeerConnectionImport(f.catalog, 'remote', 'local', ''), /existing staged import/);
 });
+
+test('Apply sends the staged destination and its expected saved config even after a peer change', async () => {
+  const f = draftFixture();
+  f.catalog.cluster_identity = 'a'.repeat(64);
+  f.catalog.source_peer = 'peer1';
+  const drafts = new Map();
+  f.window.localStorage = {
+    getItem: key => drafts.get(key) || null, setItem: (key, value) => drafts.set(key, value)
+  };
+  await f.context.stagePeerConnectionImport(f.catalog, 'remote', 'local', '');
+  const draft = JSON.parse([...drafts.values()][0]);
+  const changedServingPeer = {
+    ...f.catalog, source_peer: 'peer2', target_peer: 'peer1',
+    source: f.catalog.target, target: f.catalog.source, instance: 'after-failover'
+  };
+  f.setLatest(changedServingPeer);
+  let submitted = 0;
+  f.context.apiPostJson = async (url, body) => {
+    submitted++;
+    assert.equal(url, '/api/redundancy/workspace-apply');
+    assert.equal(body.target_peer, 'peer2');
+    assert.equal(body.expected_connection.id, 'local');
+    assert.equal(body.expected_connection.__path, undefined);
+    assert.equal(body.expected_tags[0].name, 'Old');
+    assert.equal(body.connection.gateway, '192.0.2.22');
+    return { ok: true };
+  };
+  assert.equal((await f.context.applyPeerConnectionImport(f.catalog, draft)).ok, true);
+  changedServingPeer.source = {
+    ...changedServingPeer.source,
+    tags: [{ ...changedServingPeer.source.tags[0], plc_tag_name: 'ChangedElsewhere' }]
+  };
+  await assert.rejects(f.context.applyPeerConnectionImport(f.catalog, draft), /source or destination changed/);
+  assert.equal(submitted, 1);
+});

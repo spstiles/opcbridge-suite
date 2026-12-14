@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 import tempfile
 from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
@@ -227,13 +228,60 @@ def run_screen_sync(directory, port, read_cluster, status_port=STATUS_PORT):
         def log_message(self, *_args):
             pass
 
-        def reply(self, payload):
+        def reply(self, payload, code=200):
             body = json.dumps(payload).encode()
-            self.send_response(200)
+            self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+
+        def apply_request(self, allow_relay):
+            try:
+                if self.path != "/workspace-apply":
+                    self.reply({"ok": False, "error": "Unsupported action."}, 404)
+                    return
+                token = self.headers.get("Cookie", "")
+                if not re.fullmatch(r"OPCBRIDGE_ADMIN_TOKEN=r1-[0-9a-f]{64}", token):
+                    self.reply({"ok": False, "error": "Sign in again through the shared IP."}, 403)
+                    return
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 0 < length <= 16 * 1024 * 1024:
+                    self.reply({"ok": False, "error": "Invalid import size."}, 400)
+                    return
+                raw = self.rfile.read(length)
+                body = json.loads(raw)
+                target = body["target_peer"]
+                if body["cluster_identity"] != cluster_identity or target not in peers:
+                    self.reply({"ok": False, "error": "The import targets a different cluster."}, 409)
+                    return
+                if target == member:
+                    quorum, _role = read_cluster()
+                    if not quorum:
+                        self.reply({"ok": False, "error": "The destination cannot confirm quorum."}, 409)
+                        return
+                    opener, url = local, "http://127.0.0.1:8080/redundancy/workspace-apply"
+                elif allow_relay:
+                    opener, url = client, remote_url + "/workspace-apply"
+                else:
+                    self.reply({"ok": False, "error": "The import targets a different peer."}, 409)
+                    return
+                req = Request(url, data=raw, method="POST", headers={
+                    "Content-Type": "application/json", "Cookie": token
+                })
+                try:
+                    with opener.open(req, timeout=40) as result:
+                        self.reply(json.load(result), result.status)
+                except HTTPError as error:
+                    try:
+                        payload = json.load(error)
+                    except ValueError:
+                        payload = {"ok": False, "error": "The destination did not accept the import request."}
+                    self.reply(payload, error.code)
+            except (ValueError, KeyError, TypeError):
+                self.reply({"ok": False, "error": "Invalid Workspace import."}, 400)
+            except (OSError, TimeoutError):
+                self.reply({"ok": False, "error": "The destination could not confirm the import. Check its Workspace before retrying."}, 502)
 
         def status_request(self, route):
             query = parse_qs(route.query)
@@ -244,6 +292,9 @@ def run_screen_sync(directory, port, read_cluster, status_port=STATUS_PORT):
             return path, digest
 
     class LocalStatus(StatusHandler):
+        def do_POST(self):
+            self.apply_request(allow_relay=True)
+
         def do_GET(self):
             route = urlsplit(self.path)
             if route.path == "/summary":
@@ -278,6 +329,14 @@ def run_screen_sync(directory, port, read_cluster, status_port=STATUS_PORT):
                 self.reply({"state": "pending"})
 
     class ScreenSource(StatusHandler):
+        def do_POST(self):
+            cert = self.connection.getpeercert()
+            names = {value for item in cert.get("subject", ()) for key, value in item if key == "commonName"}
+            if names != {other}:
+                self.send_error(403)
+                return
+            self.apply_request(allow_relay=False)
+
         def do_GET(self):
             cert = self.connection.getpeercert()
             names = {value for item in cert.get("subject", ()) for key, value in item if key == "commonName"}
