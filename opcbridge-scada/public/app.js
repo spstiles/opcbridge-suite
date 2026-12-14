@@ -30694,6 +30694,7 @@ async function openWorkspaceConnectionPreview() {
       <div data-stage-controls hidden>
         <label data-name-label>New connection name <input type="text" data-name></label>
         <button type="button" class="btn" data-stage>Stage import</button>
+        <p role="status" data-stage-status></p>
       </div>
     </div>
   </section>`;
@@ -30717,6 +30718,7 @@ async function openWorkspaceConnectionPreview() {
   const stageControls = get('[data-stage-controls]');
   const importName = get('[data-name]');
   const stage = get('[data-stage]');
+  const stageStatus = get('[data-stage-status]');
   const direction = get('[data-direction]');
   let originalCatalog;
   let catalog;
@@ -30864,6 +30866,8 @@ async function openWorkspaceConnectionPreview() {
       if (affected.length) append(results, 'p', 'References are from saved configuration. Dynamic references and external clients may require manual review.');
       importName.value = connectionPreviewName(preview.incoming);
       get('[data-name-label]').hidden = Boolean(before);
+      stageStatus.textContent = '';
+      stage.disabled = false;
       stageControls.hidden = false;
     } catch (err) {
       results.replaceChildren();
@@ -30875,7 +30879,8 @@ async function openWorkspaceConnectionPreview() {
   stage.onclick = async () => {
     staging = true;
     direction.disabled = sourceSelect.disabled = targetSelect.disabled = run.disabled = stage.disabled = importName.disabled = true;
-    status.textContent = 'Checking the saved configuration before staging…';
+    stageStatus.textContent = 'Checking the saved configuration before staging…';
+    let staged = false;
     try {
       if (catalog.target_peer === originalCatalog.target_peer && window.location.hostname === catalog.target_host) {
         await stageWorkspaceConnectionImport(catalog, sourceSelect.value, targetSelect.value, importName.value);
@@ -30884,15 +30889,17 @@ async function openWorkspaceConnectionPreview() {
         setTab('workspace');
       } else {
         await stagePeerConnectionImport(catalog, sourceSelect.value, targetSelect.value, importName.value);
+        staged = true;
         renderPeerDrafts();
-        stageControls.hidden = true;
-        status.textContent = `Import staged for ${label(catalog.target_peer)}.`;
+        stageStatus.textContent = `Import staged for ${label(catalog.target_peer)} in this browser. Review it under Staged for ${label(catalog.target_peer)} above.`;
       }
     } catch (err) {
-      status.textContent = err.message;
+      stageStatus.textContent = `Could not stage import. ${err.message}`;
     } finally {
       staging = false;
-      direction.disabled = sourceSelect.disabled = targetSelect.disabled = run.disabled = stage.disabled = importName.disabled = false;
+      direction.disabled = sourceSelect.disabled = targetSelect.disabled = run.disabled = false;
+      stage.disabled = importName.disabled = staged;
+      if (overlay.isConnected) stageStatus.scrollIntoView({ block: 'nearest' });
     }
   };
   for (const select of [sourceSelect, targetSelect]) {
