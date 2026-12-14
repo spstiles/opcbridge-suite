@@ -30682,9 +30682,9 @@ async function openWorkspaceConnectionPreview() {
     <div class="workspace-tag-information-body">
       <div data-controls hidden>
         <label>Copy direction <select data-direction></select></label>
-        <div class="workspace-peer-choices" data-peer-choices>
-          <label data-source-panel><span data-source-label></span><select size="6" data-source></select></label>
-          <label data-target-panel><span data-target-label></span><select size="6" data-target></select></label>
+        <div class="workspace-peer-choices">
+          <label><span data-source-label></span><select size="6" data-source></select></label>
+          <label><span data-target-label></span><select size="6" data-target></select></label>
         </div>
         <button type="button" class="btn primary" data-run>Preview</button>
       </div>
@@ -30760,11 +30760,8 @@ async function openWorkspaceConnectionPreview() {
   };
   const renderDirection = () => {
     catalog = orientConnectionImport(originalCatalog, direction.value);
-    get('[data-source-label]').textContent = `${label(catalog.source_peer)} · Source`;
-    get('[data-target-label]').textContent = `${label(catalog.target_peer)} · Destination`;
-    const panels = [get('[data-source-panel]'), get('[data-target-panel]')];
-    if (catalog.source_peer > catalog.target_peer) panels.reverse();
-    get('[data-peer-choices]').replaceChildren(...panels);
+    get('[data-source-label]').textContent = `Source · ${label(catalog.source_peer)}`;
+    get('[data-target-label]').textContent = `Destination · ${label(catalog.target_peer)}`;
     sourceSelect.replaceChildren();
     targetSelect.replaceChildren();
     catalog.source.connections.filter(ethernetIp).forEach(connection =>
