@@ -121,6 +121,31 @@ machine. The lab certificates expire after 90 days.
 
 ## Start and observe
 
+### Make an existing lab recover after reboot
+
+Install the updated OPCBridge and SCADA components on LMDE1 and LMDE2.
+Update the checkout on LMDE3 as well. Close any old foreground etcd and
+screen-sync windows once. Keep the enrolled member directories and their
+data in place. From the checkout on each VM run:
+
+```sh
+sudo python3 redundancy/lab.py boot-services
+```
+
+The peers reuse the member directories saved in their native role settings.
+The witness discovers its existing bundle in your home directory. If it
+finds more than one, pass the correct member directory to `boot-services`.
+If the OS package's `etcd.service` owns the port on a dedicated lab VM,
+repeat the command with `--replace-package-etcd` to stop and disable that
+service and use the enrolled member.
+
+After reboot, open SCADA on either peer's regular address and check its
+**Overview** for quorum, active peer and role errors. When quorum and an
+active peer are confirmed, the shared IP should load again. Keep the
+saved VM addresses stable so etcd can bind after reboot.
+
+### Start the lab in foreground terminals
+
 On each machine, open a terminal in its member directory and start etcd in
 the foreground. For a restart, use the same directory so etcd can reuse its
 persisted member state.

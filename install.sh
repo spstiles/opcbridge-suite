@@ -1942,6 +1942,8 @@ ConditionPathExists=/etc/opcbridge-quorum/role.env
 Type=exec
 EnvironmentFile=/etc/opcbridge-quorum/role.env
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+RuntimeDirectory=opcbridge-redundancy-role
+RuntimeDirectoryPreserve=yes
 ExecStart=\"${PREFIX}/bin/opcbridge-redundancy-role\" \${OPCBRIDGE_MEMBER_DIR} \${OPCBRIDGE_SHARED_IP} \${OPCBRIDGE_SHARED_INTERFACE}
 KillMode=mixed
 Restart=on-failure

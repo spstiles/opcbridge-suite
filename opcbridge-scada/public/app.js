@@ -10,6 +10,7 @@
 
   // Overview
   overviewHealthOverall: document.getElementById('overviewHealthOverall'),
+  overviewRedundancyStatus: document.getElementById('overviewRedundancyStatus'),
   overviewHealthWatchdog: document.getElementById('overviewHealthWatchdog'),
   overviewHealthMeta: document.getElementById('overviewHealthMeta'),
   overviewHealthConnections: document.getElementById('overviewHealthConnections'),
@@ -28838,6 +28839,7 @@ async function refreshAll() {
   const started = Date.now();
   try {
     void refreshAlarmStatus();
+    if (els.overviewRedundancyStatus) void refreshRedundancyStatus();
     const [health, metrics, reloadStatus] = await Promise.all([
       loadOpcbridgeHealth(),
       loadOpcbridgeMetrics().catch(() => null),
@@ -28921,6 +28923,30 @@ function renderComponentVersions(payload) {
   }).join('');
 }
 
+async function refreshRedundancyStatus() {
+  const element = els.overviewRedundancyStatus;
+  try {
+    const { configured, status, services } = await apiGet('/api/redundancy/status', { timeoutMs: 3000 });
+    element.hidden = !configured;
+    if (!configured) return;
+    const summary = status
+      ? `Redundancy • Quorum ${status.quorum_ok ? 'confirmed' : 'unconfirmed'} • Active peer ${status.active_node || 'none'} • ${status.detail}`
+      : 'Redundancy • Waiting for a status update from the local role service.';
+    const failedServices = Object.entries({
+      'opcbridge-lab-etcd.service': 'Local quorum member',
+      'opcbridge-redundancy-role.service': 'Role service'
+    }).flatMap(([unit, label]) => {
+      const item = services?.[unit];
+      if (!item?.state || item.state === 'active') return [];
+      const reason = item.result && item.result !== 'success' ? ` (${item.result})` : '';
+      return [`${label} ${item.state}${reason}`];
+    });
+    element.textContent = [summary, ...failedServices].join(' • ');
+  } catch {
+    if (!element.hidden) element.textContent = 'Redundancy status unavailable.';
+  }
+}
+
 async function refreshComponentVersions({ force = false } = {}) {
   const now = Date.now();
   if (!force && now - Number(state.componentVersionsFetchedMs || 0) < 30000) return;
@@ -28954,6 +28980,7 @@ async function refreshVisible() {
   const started = Date.now();
   try {
     void refreshAlarmStatus();
+    if (els.overviewRedundancyStatus && isPanelActive('tab-overview')) void refreshRedundancyStatus();
     const [health, metrics, reloadStatus] = await Promise.all([
       loadOpcbridgeHealth(),
       loadOpcbridgeMetrics().catch(() => null),

@@ -277,15 +277,33 @@ private:
     Millis expires_ = 0;
 };
 
+void publishRoleStatus(const std::string &member, bool quorum, const std::string &active,
+                       const std::string &detail)
+{
+    // The service creates this root-owned directory. CLI runs can still log to stdout.
+    constexpr auto directory = "/run/opcbridge-redundancy-role";
+    const auto data = Json{{"member", member}, {"quorum_ok", quorum}, {"active_node", active},
+                           {"detail", detail}, {"updated_ms", wallMillis()}}.dump();
+    char temporary[] = "/run/opcbridge-redundancy-role/.status-XXXXXX";
+    const int fd = mkstemp(temporary);
+    if (fd < 0) return;
+    const bool written = write(fd, data.data(), data.size()) == static_cast<ssize_t>(data.size()) &&
+                         fchmod(fd, 0644) == 0;
+    close(fd);
+    if (!written || rename(temporary, (std::string(directory) + "/status.json").c_str()) != 0)
+        unlink(temporary);
+}
+
 template <typename Authority>
 void runRole(const Etcd &etcd, Authority &local)
 {
     Millis lease = 0;
     std::optional<Millis> vacantSince;
     std::string previous;
-    auto report = [&](const std::string &message) {
+    auto report = [&](const std::string &message, bool quorum = false, const std::string &active = "") {
         if (message != previous) std::cout << etcd.member << ' ' << message << std::endl;
         previous = message;
+        publishRoleStatus(etcd.member, quorum, active, message);
     };
     auto revoke = [&] {
         const auto expiredLease = std::exchange(lease, 0);
@@ -307,8 +325,10 @@ void runRole(const Etcd &etcd, Authority &local)
         if (!stopping) local.refresh(number(active, "mod_revision"), started + (ttl - 1) * 1000);
     };
     while (!stopping) {
+        bool quorum = false;
         try {
             const auto roles = etcd.roles();
+            quorum = true;
             if (stopping) break;
             const auto active = record(roles, activeKey);
             const auto owner = value(active);
@@ -316,10 +336,10 @@ void runRole(const Etcd &etcd, Authority &local)
                 vacantSince.reset();
                 if (lease && number(active, "lease") == lease) {
                     renew(active);
-                    if (!stopping) report("active");
+                    if (!stopping) report("Active", true, etcd.member);
                 } else {
                     if (lease) revoke();
-                    report("standby, active is " + owner);
+                    report("Standby", true, owner);
                 }
             } else {
                 if (lease) revoke();
@@ -336,23 +356,24 @@ void runRole(const Etcd &etcd, Authority &local)
                         "put " + lastActiveKey + " " + etcd.member + "\n\n\n");
                     if (transaction.value("succeeded", false)) {
                         renew(record(etcd.roles(), activeKey));
-                        if (!stopping) report("active");
+                        if (!stopping) report("Active", true, etcd.member);
                     } else {
                         revoke();
                         vacantSince.reset();
                     }
                 } else {
-                    report("waiting, preferred is " + preferred);
+                    report("Waiting for the active role", true);
                 }
             }
         } catch (const std::exception &error) {
-            report(std::string("unavailable: ") + error.what());
+            report(std::string("Unavailable: ") + error.what(), quorum);
             if (lease) revoke();
             vacantSince.reset();
         }
         for (int i = 0; !stopping && i < 10; ++i) std::this_thread::sleep_for(100ms);
     }
     if (lease) revoke();
+    report("Role service stopped");
 }
 } // namespace
 
@@ -372,6 +393,7 @@ int main(int argc, char **argv)
         LocalAuthority local(argv[2], argv[3]);
         runRole(etcd, local);
     } catch (const std::exception &error) {
+        if (std::string(argv[1]) != "--session-broker") publishRoleStatus("", false, "", error.what());
         std::cerr << error.what() << '\n';
         return 1;
     }

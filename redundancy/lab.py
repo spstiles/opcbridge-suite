@@ -349,6 +349,10 @@ def main():
                       metavar="IP", help="Addresses in peer1, peer2, witness order")
     for name in MEMBERS:
         init.add_argument(f"--{name}", type=ipaddress.IPv4Address)
+    boot = commands.add_parser("boot-services", help="Register saved lab processes for automatic startup")
+    boot.add_argument("directory", type=Path, nargs="?")
+    boot.add_argument("--replace-package-etcd", action="store_true")
+    boot.add_argument("--dry-run", action="store_true")
     check = commands.add_parser("status", help="Read local Raft status and test for quorum")
     check.add_argument("directory", type=Path)
     check.add_argument("--etcdctl", default="etcdctl")
@@ -395,6 +399,9 @@ def main():
                 addresses = named
             initialize(args.directory, addresses)
             return 0
+        if args.action == "boot-services":
+            from boot_services import boot_services
+            return boot_services(args.directory, args.replace_package_etcd, args.dry_run)
         if args.action == "simulate-role":
             return simulated_role(args.directory, args.etcdctl, args.shared_ip, args.status_port, args.io_authority_file)
         if args.action == "switchover":

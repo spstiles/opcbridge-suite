@@ -3883,6 +3883,35 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (url.pathname === '/api/redundancy/status' && req.method === 'GET') {
+    const configured = fs.existsSync('/etc/opcbridge-quorum/role.env');
+    let status = null;
+    const services = {};
+    if (configured) {
+      try {
+        const record = JSON.parse(await fs.promises.readFile('/run/opcbridge-redundancy-role/status.json', 'utf8'));
+        const age = Date.now() - Number(record.updated_ms);
+        if (age >= 0 && age < 12000) status = record;
+      } catch {}
+      if (!status?.quorum_ok) {
+        const unitNames = ['opcbridge-lab-etcd.service', 'opcbridge-redundancy-role.service'];
+        const raw = await new Promise(resolve => {
+          child_process.execFile('systemctl', ['show', '--property=Id,ActiveState,Result', ...unitNames],
+            { timeout: 1500 }, (_error, stdout) => resolve(stdout || ''));
+        });
+        for (const section of raw.trim().split(/\n\s*\n/)) {
+          const fields = Object.fromEntries(section.split('\n')
+            .filter(line => line.includes('=')).map(line => line.split('=')));
+          if (unitNames.includes(fields.Id)) {
+            services[fields.Id] = { state: fields.ActiveState, result: fields.Result };
+          }
+        }
+      }
+    }
+    sendJson(res, 200, { configured, status, services });
+    return;
+  }
+
   if (url.pathname === '/api/config') {
     sendJson(res, 200, {
       ok: true,
