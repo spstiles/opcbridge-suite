@@ -3903,11 +3903,21 @@ const server = http.createServer(async (req, res) => {
       }
       const relay = (method, path, body = null, timeout = 15000) => remoteUserDirectoryJson(
         { origin: 'http://127.0.0.1:2382', prefix: '' }, method, path, body, cookie, {}, timeout);
-      const sendRelayResult = result => sendJson(res, result.status || 502, result.json || {
-        ok: false, error: 'Could not confirm the Workspace request.'
-      });
+      const sendRelayResult = (result, step) => {
+        if (result.json && (result.ok || result.json.error)) {
+          sendJson(res, result.status || 502, result.json);
+          return;
+        }
+        const detail = result.status === 404
+          ? 'The sync agent does not recognize this request. Check that it is running the updated branch.'
+          : result.status ? `The sync agent returned HTTP ${result.status}.`
+            : `The sync agent did not respond${result.error ? ` (${result.error})` : ''}.`;
+        sendJson(res, result.status >= 400 ? result.status : 502, {
+          ok: false, error: `Could not ${step}. ${detail}`
+        });
+      };
       if (req.method === 'GET') {
-        sendRelayResult(await relay('GET', '/workspace-plan'));
+        sendRelayResult(await relay('GET', '/workspace-plan'), 'read the Workspace plan');
         return;
       }
       const body = JSON.parse((await readBody(req, 16 * 1024 * 1024)).toString('utf8'));
@@ -3919,12 +3929,15 @@ const server = http.createServer(async (req, res) => {
       const install = async () => {
         const intent = { operation_id: body.operation_id, cluster_identity: body.cluster_identity };
         const decision = await relay('POST', '/workspace-commit', intent);
-        if (!decision.ok || decision.json?.plan?.phase === 'applied') { sendRelayResult(decision); return; }
+        if (!decision.ok || decision.json?.plan?.phase !== 'committed') {
+          sendRelayResult(decision, 'record the Workspace commit');
+          return;
+        }
         const installs = await Promise.allSettled(peers.map(target_peer =>
           relay('POST', '/workspace-install', { ...intent, target_peer }, 15000)));
         const confirmation = await relay('POST', '/workspace-complete', intent);
         if (confirmation.ok && confirmation.json?.plan?.phase === 'applied') {
-          sendRelayResult(confirmation);
+          sendRelayResult(confirmation, 'confirm both applied Workspace revisions');
           return;
         }
         sendJson(res, 202, {
@@ -3952,7 +3965,7 @@ const server = http.createServer(async (req, res) => {
             return;
           }
           const result = await relay('GET', '/workspace-authority');
-          if (!result.ok) { sendRelayResult(result); return; }
+          if (!result.ok || !result.json) { sendRelayResult(result, 'verify the active Workspace peer'); return; }
           authority = result.json;
           if (!authority || authority.cluster_identity !== body.cluster_identity) {
             sendJson(res, 409, { ok: false, error: 'The Workspace plan targets a different cluster.' });
@@ -3994,7 +4007,7 @@ const server = http.createServer(async (req, res) => {
             authority_revision: authority.revision
           });
           if (coordinated && result.ok) await install();
-          else sendRelayResult(result);
+          else sendRelayResult(result, 'record the prepared Workspace plan');
         } else {
           sendJson(res, 200, { ok: true, candidate_revision: revision });
         }

@@ -13,6 +13,7 @@ test('paired validation requires a matching candidate from both peers', async ()
   let peer2 = { ok: true, status: 200, json: { candidate_revision: revision } };
   let recorded;
   let complete = false;
+  let authorityAvailable = true;
   const payload = {
     expected_revisions: { peer1: '1'.repeat(64), peer2: '2'.repeat(64) },
     cluster_identity: 'test', operation_id: '00000000-0000-0000-0000-000000000001', writes: {}, deletions: []
@@ -24,6 +25,7 @@ test('paired validation requires a matching candidate from both peers', async ()
     remoteUserDirectoryJson: async (_target, method, path, body) => {
       if (path === '/workspace-authority' && method === 'GET') {
         requests.push('authority');
+        if (!authorityAvailable) return { ok: false, status: 404, json: null };
         return { ok: true, status: 200, json: { cluster_identity: 'test', revision: 12 } };
       }
       if (path === '/workspace-plan' && method === 'POST') {
@@ -108,4 +110,12 @@ test('paired validation requires a matching candidate from both peers', async ()
   await handler(req, {});
   assert.deepEqual(requests, ['commit', 'install peer1', 'install peer2', 'complete']);
   assert.equal(responses.at(-1).data.plan.phase, 'applied');
+
+  payload.resume = false;
+  authorityAvailable = false;
+  requests.length = 0;
+  await handler(req, {});
+  assert.deepEqual(requests, ['authority']);
+  assert.equal(responses.at(-1).status, 404);
+  assert.match(responses.at(-1).data.error, /verify the active Workspace peer.*sync agent/);
 });
