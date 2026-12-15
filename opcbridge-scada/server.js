@@ -4033,11 +4033,13 @@ const server = http.createServer(async (req, res) => {
   if (url.pathname === '/api/redundancy/status' && req.method === 'GET') {
     const configured = fs.existsSync('/etc/opcbridge-quorum/role.env');
     let status = null;
+    let shared_address = '';
     let workspace = 'unknown';
     const services = {};
     if (configured) {
       try {
         const record = JSON.parse(await fs.promises.readFile('/run/opcbridge-redundancy-role/status.json', 'utf8'));
+        shared_address = record.shared_address || '';
         const age = Date.now() - Number(record.updated_ms);
         if (age >= 0 && age < 12000) status = record;
       } catch {}
@@ -4067,7 +4069,7 @@ const server = http.createServer(async (req, res) => {
         }
       }
     }
-    sendJson(res, 200, { configured, status, services, workspace });
+    sendJson(res, 200, { configured, shared_address, status, services, workspace });
     return;
   }
 

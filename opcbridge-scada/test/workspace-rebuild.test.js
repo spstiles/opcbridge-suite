@@ -79,7 +79,7 @@ function workspace({ pending = false } = {}) {
     connectionIdForConnFilePath: rel => rel.split('/').pop().replace(/\.json$/, ''),
     displayConnectionName: id => id, saveWorkspaceDraft() {},
     prettyJson: JSON.stringify, apiPostJson: async (url, body) => { server.pending = true; events.push({ url, body }); },
-    apiGet: async () => ({ saved_changes_pending: server.pending }),
+    apiGet: async url => url === '/api/redundancy/status' ? { configured: false } : { saved_changes_pending: server.pending },
     opcbridgeReload: async () => { events.push('apply'); server.pending = false; },
     getEffectiveTagsAll: () => [], historianTagRulesFromWorkspaceTags: () => [],
     saveTagsForChangedConnections: async () => [], saveHistorianConfigFromWorkspaceTags: async () => 0,
@@ -112,6 +112,8 @@ test('shared-address Save & Apply retries the same operation and clears edits af
     }
   };
   context.crypto = require('node:crypto').webcrypto;
+  context.apiGet = async url => url === '/api/redundancy/status'
+    ? { configured: true, shared_address: state.workspaceSharedAddress } : {};
   context.invalidateLoggerTagPickerCache = () => {};
   context.apiPostJson = async (url, body) => {
     assert.equal(url, '/api/redundancy/workspace-save-apply');

@@ -27629,9 +27629,8 @@ async function refreshWorkspaceTab({ force = false } = {}) {
       // Let the browser paint the indicator before processing large tag lists.
       await new Promise((resolve) => window.setTimeout(resolve, 0));
       if (force) state.connObjCache.clear();
-      const redundancy = await apiGet('/api/redundancy/status', { timeoutMs: 3000 }).catch(() => null);
-      state.workspaceSharedAddress = redundancy?.status?.shared_address || state.workspaceSharedAddress;
-      if (state.workspaceSharedAddress && window.location.hostname === state.workspaceSharedAddress) {
+      const scope = await workspaceSaveScope();
+      if (scope === 'shared') {
         state.workspacePair = await apiGet('/api/redundancy/workspace-preview', { timeoutMs: 22000 })
           .catch(() => null);
       }
@@ -27687,7 +27686,12 @@ async function saveWorkspaceAll({ apply = true } = {}) {
   renderWorkspaceSaveBar();
   try {
     await new Promise((resolve) => window.setTimeout(resolve, 0));
-    if (state.workspaceSharedAddress && window.location.hostname === state.workspaceSharedAddress) {
+    const scope = await workspaceSaveScope();
+    if (scope === 'unknown') {
+      setWorkspaceSaveStatus('Cannot verify the Workspace address. Check the redundancy role service and retry.');
+      return;
+    }
+    if (scope === 'shared') {
       if (apply) await savePairedWorkspace();
       else setWorkspaceSaveStatus('Use Save & Apply on the shared address to update both peers.');
       return;
@@ -27703,6 +27707,14 @@ async function saveWorkspaceAll({ apply = true } = {}) {
     setWorkspaceLoading();
     renderWorkspaceSaveBar();
   }
+}
+
+async function workspaceSaveScope() {
+  const redundancy = await apiGet('/api/redundancy/status', { timeoutMs: 3000 }).catch(() => null);
+  if (redundancy?.configured === false) return 'local';
+  state.workspaceSharedAddress = redundancy?.shared_address || redundancy?.status?.shared_address || state.workspaceSharedAddress;
+  if (!state.workspaceSharedAddress) return 'unknown';
+  return window.location.hostname === state.workspaceSharedAddress ? 'shared' : 'local';
 }
 
 async function savePairedWorkspace() {
@@ -27891,10 +27903,6 @@ async function applyWorkspaceChanges() {
   if (!canEditConfig()) { openLoginModal(); return; }
   if (state.workspaceSaveInFlight || state.runtimeReloadBusy || state.workspaceLoadPromise) return;
   if (Date.now() < Number(state.workspaceApplyBlockUntil || 0)) return;
-  if (state.workspaceSharedAddress && window.location.hostname === state.workspaceSharedAddress) {
-    setWorkspaceSaveStatus('Use Save & Apply on the shared address to update both peers.');
-    return;
-  }
   if (workspaceIsDirty()) {
     setWorkspaceSaveStatus('Use Save & Apply, or save your changes before clicking Apply.');
     return;
@@ -27905,6 +27913,13 @@ async function applyWorkspaceChanges() {
   renderWorkspaceSaveBar();
   try {
     await new Promise((resolve) => window.setTimeout(resolve, 0));
+    const scope = await workspaceSaveScope();
+    if (scope !== 'local') {
+      setWorkspaceSaveStatus(scope === 'shared'
+        ? 'Use Save & Apply on the shared address to update both peers.'
+        : 'Cannot verify the Workspace address. Check the redundancy role service and retry.');
+      return;
+    }
     await applySavedWorkspaceConfig();
   } finally {
     state.workspaceApplyInFlight = false;
