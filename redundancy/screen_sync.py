@@ -107,7 +107,7 @@ def screen_sync_decision(previous, local, remote):
     return "conflict"
 
 
-def run_screen_sync(directory, port, read_cluster, status_port=STATUS_PORT):
+def run_screen_sync(directory, port, read_cluster, status_port=STATUS_PORT, *, workspace_plans=None):
     import ssl
     import threading
     import time
@@ -178,6 +178,9 @@ def run_screen_sync(directory, port, read_cluster, status_port=STATUS_PORT):
         except (OSError, ValueError, AttributeError):
             return None
 
+    def local_workspace_status():
+        return request(local, "http://127.0.0.1:8080/redundancy/workspace-revision", timeout=1)
+
     def file_path(path):
         return "/api/screens/file?" + urlencode({"path": path})
 
@@ -241,7 +244,7 @@ def run_screen_sync(directory, port, read_cluster, status_port=STATUS_PORT):
 
         def apply_request(self, allow_relay):
             try:
-                if self.path not in ("/workspace-apply", "/workspace-prepare"):
+                if self.path not in ("/workspace-apply", "/workspace-prepare", "/workspace-install"):
                     self.reply({"ok": False, "error": "Unsupported action."}, 404)
                     return
                 token = self.headers.get("Cookie", "")
@@ -296,10 +299,70 @@ def run_screen_sync(directory, port, read_cluster, status_port=STATUS_PORT):
 
     class LocalStatus(StatusHandler):
         def do_POST(self):
+            if self.path in ("/workspace-plan", "/workspace-commit", "/workspace-complete"):
+                self.workspace_plan_request()
+                return
             self.apply_request(allow_relay=True)
+
+        def workspace_plan_request(self):
+            if workspace_plans is None:
+                self.reply({"ok": False, "error": "Workspace plan storage is unavailable."}, 503)
+                return
+            try:
+                cookie = self.headers.get("Cookie", "")
+                if not re.fullmatch(r"OPCBRIDGE_ADMIN_TOKEN=r1-[0-9a-f]{64}", cookie):
+                    self.reply({"ok": False, "error": "Sign in again through the shared IP."}, 403)
+                    return
+                auth = Request("http://127.0.0.1:8080/auth/status", headers={"Cookie": cookie})
+                with local.open(auth, timeout=5) as response:
+                    status = json.load(response)
+                if not status.get("user_logged_in") or "opcbridge.edit_config" not in status.get("user", {}).get("permissions", []):
+                    self.reply({"ok": False, "error": "Workspace editing permission is required."}, 403)
+                    return
+                if urlsplit(self.path).path == "/workspace-authority":
+                    quorum, role = read_cluster()
+                    if not quorum or not role or role[0] != member:
+                        raise RuntimeError("Open SCADA on the active peer before preparing this change.")
+                    self.reply({"ok": True, "cluster_identity": cluster_identity, "revision": int(role[1])})
+                    return
+                if self.command == "GET":
+                    self.reply({"ok": True, "peer": member, "plan": workspace_plans()})
+                    return
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 0 < length <= 4096:
+                    raise ValueError("Invalid Workspace plan size.")
+                intent = json.loads(self.rfile.read(length))
+                if not isinstance(intent, dict) or intent.get("cluster_identity") != cluster_identity:
+                    raise ValueError("The Workspace plan targets a different cluster.")
+                if self.path == "/workspace-commit":
+                    self.reply({"ok": True, "plan": workspace_plans(intent, "commit")})
+                    return
+                if self.path == "/workspace-complete":
+                    plan = workspace_plans()
+                    if not plan or plan["operation_id"] != intent["operation_id"] or plan["phase"] not in ("committed", "applied"):
+                        raise RuntimeError("The committed Workspace operation changed.")
+                    if plan["phase"] == "committed":
+                        local_status = local_workspace_status()
+                        peer_status = request(client, remote_url + "/workspace-revision", timeout=2)
+                        if not all(status.get("ready_for_takeover") and status.get("digest") == plan["candidate_revision"]
+                                   for status in (local_status, peer_status)):
+                            self.reply({"ok": True, "pending": True}, 202)
+                            return
+                    self.reply({"ok": True, "plan": workspace_plans(intent, "complete")})
+                    return
+                self.reply({"ok": True, "plan": workspace_plans(intent)})
+            except (ValueError, TypeError, KeyError) as error:
+                self.reply({"ok": False, "error": str(error)}, 400)
+            except RuntimeError as error:
+                self.reply({"ok": False, "error": str(error)}, 409)
+            except OSError:
+                self.reply({"ok": False, "error": "Could not confirm the Workspace plan with quorum."}, 502)
 
         def do_GET(self):
             route = urlsplit(self.path)
+            if route.path in ("/workspace-plan", "/workspace-authority"):
+                self.workspace_plan_request()
+                return
             if route.path == "/summary":
                 self.reply(get_summary())
                 return
@@ -349,6 +412,12 @@ def run_screen_sync(directory, port, read_cluster, status_port=STATUS_PORT):
                 self.send_error(403)
                 return
             route = urlsplit(self.path)
+            if route.path == "/workspace-revision":
+                try:
+                    self.reply(local_workspace_status())
+                except (OSError, ValueError):
+                    self.send_error(503, "The local Workspace revision is unavailable")
+                return
             if route.path == "/workspace-catalog":
                 try:
                     catalog = local_workspace_catalog()

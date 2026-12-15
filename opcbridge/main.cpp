@@ -6,6 +6,7 @@
 #include "active_sweep.h"
 #include "runtime_config_state.h"
 #include "workspace_prepare.h"
+#include "workspace_prepared_store.h"
 #include "connection_names.h"
 // main.cpp - AB/libplctag "OPC bridge core" with:
 //   - JSON-with-comments config for connections/tags
@@ -15234,6 +15235,7 @@ static json collect_polling_demand(const std::vector<DriverContext> &drivers,
 	        std::vector<DriverContext> drivers;
 	        RuntimeConfigState runtimeConfigState;
             recover_workspace_import(configDir);
+            recover_workspace_install(configDir, load_json_with_comments, write_string_to_file_atomic);
 	        const auto initialSavedConfig = RuntimeConfigState::capture(configDir, load_json_with_comments);
 	        const auto initialLoadStarted = std::chrono::steady_clock::now();
 	        if (!load_all_drivers(drivers, configDir)) {
@@ -25140,6 +25142,11 @@ window.addEventListener("load", startAutoRefresh);
                         }
                         try {
                             const auto body = json::parse(req.body);
+                            const auto operation = body.value("operation_id", std::string{});
+                            if (!operation.empty() && !WorkspacePreparedStore::validOperation(operation)) {
+                                send(400, {{"ok", false}, {"error", "Invalid Workspace operation ID."}});
+                                return;
+                            }
                             RuntimeConfigState::Snapshot candidate;
                             {
                                 std::scoped_lock lock(g_reloadMutex, driverMutex);
@@ -25181,8 +25188,31 @@ window.addEventListener("load", startAutoRefresh);
                                     return;
                                 }
                             }
-                            send(200, {{"ok", true}, {"candidate_revision",
-                                RedundancySessions::digest(json(candidate.files).dump())}});
+                            const auto revision = RedundancySessions::digest(json(candidate.files).dump());
+                            json result{{"ok", true}, {"candidate_revision", revision}};
+                            if (!operation.empty()) {
+                                std::scoped_lock lock(g_reloadMutex, driverMutex);
+                                const auto saved = RuntimeConfigState::capture(configDir, load_json_with_comments);
+                                if (g_reloadState.requested || g_reloadState.in_progress || g_full_rebuild_required.load() ||
+                                    runtimeConfigState.pending(saved) ||
+                                    body.at("expected_revision") != runtimeConfigState.appliedDigest(RedundancySessions::digest)) {
+                                    send(409, {{"ok", false}, {"error", "This peer's Workspace changed during validation."}});
+                                    return;
+                                }
+                                try {
+                                    WorkspacePreparedStore(configDir).save(operation, {
+                                        {"expected_revision", body.at("expected_revision")},
+                                        {"candidate_revision", revision},
+                                        {"base_files", saved.files},
+                                        {"files", candidate.files}
+                                    });
+                                } catch (const std::runtime_error &) {
+                                    send(500, {{"ok", false}, {"error", "This peer could not persist the prepared Workspace."}});
+                                    return;
+                                }
+                                result["prepared_operation"] = operation;
+                            }
+                            send(200, result);
                         } catch (const std::invalid_argument &error) {
                             send(400, {{"ok", false}, {"error", error.what()}});
                         } catch (const std::exception &) {
@@ -25373,6 +25403,93 @@ window.addEventListener("load", startAutoRefresh);
                         }
                     });
 
+                    svr.Post("/redundancy/workspace-install", [&](const httplib::Request &req, httplib::Response &res) {
+                        auto reply = [&](int status, const std::string &message) {
+                            res.status = status;
+                            res.set_content(json{{"ok", status < 300},
+                                {status < 300 ? "message" : "error", message}}.dump(), "application/json");
+                        };
+                        if (!redundancyIo.enabled() || req.remote_addr != "127.0.0.1") {
+                            reply(404, "Workspace installation is unavailable.");
+                            return;
+                        }
+                        AdminSessionInfo session;
+                        const auto token = get_cookie_value(req, "OPCBRIDGE_ADMIN_TOKEN");
+                        if (!RedundancySessions::isSharedToken(token) || !get_session_from_request(req, session, false) ||
+                            !session_has_permission(session, "opcbridge.edit_config")) {
+                            reply(403, "A shared session with Workspace editing permission is required.");
+                            return;
+                        }
+                        try {
+                            const auto operation = json::parse(req.body).at("operation_id").get<std::string>();
+                            if (!WorkspacePreparedStore::validOperation(operation)) {
+                                reply(400, "Invalid Workspace operation ID.");
+                                return;
+                            }
+                            httplib::Client agent("127.0.0.1", 2382);
+                            agent.set_connection_timeout(0, 500000);
+                            agent.set_read_timeout(6, 0);
+                            const auto response = agent.Get("/workspace-plan", {{"Cookie", "OPCBRIDGE_ADMIN_TOKEN=" + token}});
+                            if (!response || response->status != 200) {
+                                reply(503, "Could not confirm the Workspace commit in quorum.");
+                                return;
+                            }
+                            const auto decision = json::parse(response->body);
+                            const auto plan = decision.at("plan");
+                            if (!plan.is_object() || plan.value("phase", "") != "committed" ||
+                                plan.value("operation_id", "") != operation) {
+                                reply(409, "This Workspace operation has no quorum commit.");
+                                return;
+                            }
+                            const auto revision = plan.at("candidate_revision").get<std::string>();
+                            std::scoped_lock lock(g_reloadMutex, driverMutex);
+                            if (g_reloadState.requested || g_reloadState.in_progress) {
+                                reply(409, "A configuration reload is already in progress. Retry after it finishes.");
+                                return;
+                            }
+                            const WorkspacePreparedStore store(configDir);
+                            const auto candidate = store.load(operation);
+                            const auto base = candidate.at("base_files").get<RuntimeConfigState::Files>();
+                            const auto target = candidate.at("files").get<RuntimeConfigState::Files>();
+                            const auto expected = candidate.at("expected_revision").get<std::string>();
+                            const auto peerRevision = plan.at("expected_revisions").at(decision.at("peer").get<std::string>());
+                            if (candidate.at("candidate_revision") != revision ||
+                                RedundancySessions::digest(json(target).dump()) != revision ||
+                                RedundancySessions::digest(json(base).dump()) != expected ||
+                                peerRevision != expected) {
+                                reply(409, "The prepared files do not match the quorum commit.");
+                                return;
+                            }
+                            const auto saved = RuntimeConfigState::capture(configDir, load_json_with_comments);
+                            if (!saved.error.empty()) throw std::runtime_error(saved.error);
+                            const bool journalPending = !store.installing().is_null();
+                            if (!journalPending && saved.files != base && saved.files != target) {
+                                reply(409, "The saved Workspace changed after preparation.");
+                                return;
+                            }
+                            if (!journalPending && saved.files == target &&
+                                runtimeConfigState.appliedDigest(RedundancySessions::digest) == revision &&
+                                !g_full_rebuild_required.load()) {
+                                reply(200, "The committed Workspace is applied.");
+                                return;
+                            }
+                            store.beginInstall(operation, candidate);
+                            recover_workspace_install(configDir, load_json_with_comments, write_string_to_file_atomic);
+                            g_reloadState.requested = true;
+                            g_reloadState.in_progress = false;
+                            g_reloadState.done = false;
+                            g_reloadState.ok = false;
+                            g_reloadState.gen = g_configGeneration.fetch_add(1, std::memory_order_relaxed) + 1;
+                            g_reloadState.target_connection_id.clear();
+                            g_reloadState.error.clear();
+                            g_reloadState.opcua_sync = OpcUaSyncResult{};
+                            g_reloadCv.notify_all();
+                            reply(202, "The committed Workspace was saved and is reloading.");
+                        } catch (const std::exception &) {
+                            reply(500, "The peer could not install the committed Workspace.");
+                        }
+                    });
+
                     // The local redundancy agent compares applied configuration over peer TLS.
                     svr.Get("/redundancy/workspace-revision", [&](const httplib::Request &req, httplib::Response &res) {
                         if (!redundancyIo.enabled() ||
@@ -25380,8 +25497,13 @@ window.addEventListener("load", startAutoRefresh);
                             res.status = 404;
                             return;
                         }
+                        std::lock_guard<std::mutex> lock(g_reloadMutex);
                         const auto digest = runtimeConfigState.appliedDigest(RedundancySessions::digest);
-                        res.set_content(json{{"digest", digest}}.dump(), "application/json");
+                        std::error_code journalError;
+                        const bool installing = fs::exists(fs::path(configDir) / ".workspace-prepared/installing.json", journalError);
+                        const bool ready = !digest.empty() && !g_reloadState.requested &&
+                            !g_reloadState.in_progress && !g_full_rebuild_required.load() && !installing && !journalError;
+                        res.set_content(json{{"digest", digest}, {"ready_for_takeover", ready}}.dump(), "application/json");
                     });
 
 		            // /runtime/logs - concise in-process diagnostics for SCADA/log UI.

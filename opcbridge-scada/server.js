@@ -3885,9 +3885,11 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  if (['/api/redundancy/workspace-apply', '/api/redundancy/workspace-prepare'].includes(url.pathname) &&
-      req.method === 'POST') {
-    if (String(req.headers['content-type'] || '').split(';')[0].trim() !== 'application/json') {
+  if ((req.method === 'POST' && ['/api/redundancy/workspace-apply',
+    '/api/redundancy/workspace-prepare', '/api/redundancy/workspace-plan',
+    '/api/redundancy/workspace-save-apply'].includes(url.pathname)) ||
+      (req.method === 'GET' && url.pathname === '/api/redundancy/workspace-plan')) {
+    if (req.method === 'POST' && String(req.headers['content-type'] || '').split(';')[0].trim() !== 'application/json') {
       sendJson(res, 415, { ok: false, error: 'Workspace imports require JSON.' });
       return;
     }
@@ -3899,26 +3901,78 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 403, { ok: false, error: 'A shared session with Workspace editing permission is required.' });
         return;
       }
+      const relay = (method, path, body = null, timeout = 15000) => remoteUserDirectoryJson(
+        { origin: 'http://127.0.0.1:2382', prefix: '' }, method, path, body, cookie, {}, timeout);
+      const sendRelayResult = result => sendJson(res, result.status || 502, result.json || {
+        ok: false, error: 'Could not confirm the Workspace request.'
+      });
+      if (req.method === 'GET') {
+        sendRelayResult(await relay('GET', '/workspace-plan'));
+        return;
+      }
       const body = JSON.parse((await readBody(req, 16 * 1024 * 1024)).toString('utf8'));
-      if (url.pathname.endsWith('/workspace-prepare')) {
-        const peers = ['peer1', 'peer2'];
+      const coordinated = url.pathname.endsWith('/workspace-save-apply');
+      const recordPlan = coordinated || url.pathname.endsWith('/workspace-plan');
+      const peers = ['peer1', 'peer2'];
+      const validOperation = typeof body.operation_id === 'string' &&
+        /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(body.operation_id);
+      const install = async () => {
+        const intent = { operation_id: body.operation_id, cluster_identity: body.cluster_identity };
+        const decision = await relay('POST', '/workspace-commit', intent);
+        if (!decision.ok || decision.json?.plan?.phase === 'applied') { sendRelayResult(decision); return; }
+        const installs = await Promise.allSettled(peers.map(target_peer =>
+          relay('POST', '/workspace-install', { ...intent, target_peer }, 15000)));
+        const confirmation = await relay('POST', '/workspace-complete', intent);
+        if (confirmation.ok && confirmation.json?.plan?.phase === 'applied') {
+          sendRelayResult(confirmation);
+          return;
+        }
+        sendJson(res, 202, {
+          ok: true, pending: true, operation_id: body.operation_id,
+          peers: Object.fromEntries(installs.map((result, index) => [
+            peers[index], result.status === 'fulfilled'
+              ? result.value.json?.error || result.value.json?.message || 'Awaiting confirmation'
+              : 'Could not reach this peer'
+          ]))
+        });
+      };
+      if (coordinated && body.resume === true && validOperation) {
+        await install();
+        return;
+      }
+      if (recordPlan || url.pathname.endsWith('/workspace-prepare')) {
         if (!peers.every(peer => /^[a-f0-9]{64}$/.test(body.expected_revisions?.[peer] || ''))) {
           sendJson(res, 400, { ok: false, error: 'The applied revision of each peer is required.' });
           return;
         }
+        let authority;
+        if (recordPlan) {
+          if (!validOperation) {
+            sendJson(res, 400, { ok: false, error: 'A valid Workspace operation ID is required.' });
+            return;
+          }
+          const result = await relay('GET', '/workspace-authority');
+          if (!result.ok) { sendRelayResult(result); return; }
+          authority = result.json;
+          if (!authority || authority.cluster_identity !== body.cluster_identity) {
+            sendJson(res, 409, { ok: false, error: 'The Workspace plan targets a different cluster.' });
+            return;
+          }
+        }
         const results = await Promise.all(peers.map(async peer => {
-          const result = await remoteUserDirectoryJson({ origin: 'http://127.0.0.1:2382', prefix: '' },
-            'POST', '/workspace-prepare', {
+          const result = await relay('POST', '/workspace-prepare', {
               target_peer: peer,
               cluster_identity: body.cluster_identity,
               expected_revision: body.expected_revisions[peer],
               writes: body.writes,
-              deletions: body.deletions
-            }, cookie, {}, 15000);
+              deletions: body.deletions,
+              ...(recordPlan ? { operation_id: body.operation_id } : {})
+            });
           return [peer, result];
         }));
         const failed = results.find(([, result]) =>
-          !result.ok || !/^[a-f0-9]{64}$/.test(result.json?.candidate_revision || ''));
+          !result.ok || !/^[a-f0-9]{64}$/.test(result.json?.candidate_revision || '') ||
+          (recordPlan && result.json.prepared_operation !== body.operation_id));
         if (failed) {
           const [peer, result] = failed;
           sendJson(res, result.status >= 400 ? result.status : 502, {
@@ -3931,7 +3985,19 @@ const server = http.createServer(async (req, res) => {
           sendJson(res, 409, { ok: false, error: 'The proposed change leaves different Workspace configurations on the two peers.' });
           return;
         }
-        sendJson(res, 200, { ok: true, candidate_revision: revision });
+        if (recordPlan) {
+          const result = await relay('POST', '/workspace-plan', {
+            cluster_identity: body.cluster_identity,
+            operation_id: body.operation_id,
+            expected_revisions: body.expected_revisions,
+            candidate_revision: revision,
+            authority_revision: authority.revision
+          });
+          if (coordinated && result.ok) await install();
+          else sendRelayResult(result);
+        } else {
+          sendJson(res, 200, { ok: true, candidate_revision: revision });
+        }
         return;
       }
       const result = await remoteUserDirectoryJson({ origin: 'http://127.0.0.1:2382', prefix: '' },

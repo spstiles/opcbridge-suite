@@ -39,6 +39,8 @@ using Millis = std::int64_t;
 constexpr auto rolePrefix = "/opcbridge/lab/role/";
 constexpr auto activeKey = "/opcbridge/lab/role/active";
 constexpr auto lastActiveKey = "/opcbridge/lab/role/last-active";
+constexpr auto workspacePlanKey = "/opcbridge/lab/role/workspace-plan";
+constexpr auto workspaceRequiredKey = "/opcbridge/lab/role/workspace-required";
 constexpr auto grantPath = "/run/opcbridge-io-grant";
 constexpr int leaseSeconds = 10;
 constexpr Millis grantMillis = 4000;
@@ -186,6 +188,30 @@ std::string revisionMatches(const char *key, const Json &item)
     return std::string("mod(\"") + key + "\") = \"" + std::to_string(number(item, "mod_revision")) + "\"\n";
 }
 
+bool workspaceReadyForTakeover(const Json &planRecord, const Json &requiredRecord)
+{
+    auto required = value(requiredRecord);
+    if (requiredRecord.empty()) {
+        if (planRecord.empty()) return true;
+        const auto plan = Json::parse(decode(value(planRecord)));
+        const auto phase = plan.at("phase").get<std::string>();
+        if (phase == "validated") return true;
+        if (phase != "committed" && phase != "applied") throw std::runtime_error("Unknown Workspace plan phase");
+        required = plan.at("candidate_revision").get<std::string>();
+    }
+    if (required.size() != 64 || required.find_first_not_of("0123456789abcdef") != std::string::npos)
+        throw std::runtime_error("Invalid committed Workspace revision");
+
+    httplib::Client bridge("127.0.0.1", 8080);
+    bridge.set_connection_timeout(0, 250000);
+    bridge.set_read_timeout(0, 500000);
+    bridge.set_write_timeout(0, 250000);
+    const auto response = bridge.Get("/redundancy/workspace-revision");
+    if (!response || response->status != 200) return false;
+    const auto status = Json::parse(response->body);
+    return status.value("ready_for_takeover", false) && status.value("digest", std::string{}) == required;
+}
+
 #include "session_broker.h"
 
 class LocalAuthority {
@@ -278,12 +304,12 @@ private:
 };
 
 void publishRoleStatus(const std::string &member, bool quorum, const std::string &active,
-                       const std::string &detail)
+                       const std::string &detail, const std::string &sharedAddress = "")
 {
     // The service creates this root-owned directory. CLI runs can still log to stdout.
     constexpr auto directory = "/run/opcbridge-redundancy-role";
     const auto data = Json{{"member", member}, {"quorum_ok", quorum}, {"active_node", active},
-                           {"detail", detail}, {"updated_ms", wallMillis()}}.dump();
+                           {"detail", detail}, {"updated_ms", wallMillis()}, {"shared_address", sharedAddress}}.dump();
     char temporary[] = "/run/opcbridge-redundancy-role/.status-XXXXXX";
     const int fd = mkstemp(temporary);
     if (fd < 0) return;
@@ -295,7 +321,7 @@ void publishRoleStatus(const std::string &member, bool quorum, const std::string
 }
 
 template <typename Authority>
-void runRole(const Etcd &etcd, Authority &local)
+void runRole(const Etcd &etcd, Authority &local, const std::string &sharedAddress)
 {
     Millis lease = 0;
     std::optional<Millis> vacantSince;
@@ -303,7 +329,7 @@ void runRole(const Etcd &etcd, Authority &local)
     auto report = [&](const std::string &message, bool quorum = false, const std::string &active = "") {
         if (message != previous) std::cout << etcd.member << ' ' << message << std::endl;
         previous = message;
-        publishRoleStatus(etcd.member, quorum, active, message);
+        publishRoleStatus(etcd.member, quorum, active, message, sharedAddress);
     };
     auto revoke = [&] {
         const auto expiredLease = std::exchange(lease, 0);
@@ -346,12 +372,19 @@ void runRole(const Etcd &etcd, Authority &local)
                 const auto now = bootMillis();
                 if (!vacantSince) vacantSince = now;
                 const auto last = record(roles, lastActiveKey);
+                const auto plan = record(roles, workspacePlanKey);
+                const auto required = record(roles, workspaceRequiredKey);
                 const auto preferred = value(last).empty() ? "peer1" : value(last);
-                if (etcd.member == preferred || now - *vacantSince >= 5000) {
+                if (etcd.member != preferred && now - *vacantSince < 5000) {
+                    report("Waiting for the active role", true);
+                } else if (!workspaceReadyForTakeover(plan, required)) {
+                    report("Waiting for the committed Workspace revision", true);
+                } else {
                     lease = number(etcd.request({"lease", "grant", std::to_string(leaseSeconds)}), "ID");
                     if (!lease) throw std::runtime_error("No role lease granted");
                     const auto transaction = etcd.request({"txn"},
-                        revisionMatches(activeKey, active) + revisionMatches(lastActiveKey, last) + "\n" +
+                        revisionMatches(activeKey, active) + revisionMatches(lastActiveKey, last) +
+                        revisionMatches(workspacePlanKey, plan) + revisionMatches(workspaceRequiredKey, required) + "\n" +
                         "put " + activeKey + " " + etcd.member + " --lease=" + leaseArgument(lease) + "\n" +
                         "put " + lastActiveKey + " " + etcd.member + "\n\n\n");
                     if (transaction.value("succeeded", false)) {
@@ -361,8 +394,6 @@ void runRole(const Etcd &etcd, Authority &local)
                         revoke();
                         vacantSince.reset();
                     }
-                } else {
-                    report("Waiting for the active role", true);
                 }
             }
         } catch (const std::exception &error) {
@@ -391,7 +422,7 @@ int main(int argc, char **argv)
         std::signal(SIGINT, [](int) { stopping = 1; });
         const Etcd etcd(argv[1]);
         LocalAuthority local(argv[2], argv[3]);
-        runRole(etcd, local);
+        runRole(etcd, local, argv[2]);
     } catch (const std::exception &error) {
         if (std::string(argv[1]) != "--session-broker") publishRoleStatus("", false, "", error.what());
         std::cerr << error.what() << '\n';

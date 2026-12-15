@@ -27629,6 +27629,12 @@ async function refreshWorkspaceTab({ force = false } = {}) {
       // Let the browser paint the indicator before processing large tag lists.
       await new Promise((resolve) => window.setTimeout(resolve, 0));
       if (force) state.connObjCache.clear();
+      const redundancy = await apiGet('/api/redundancy/status', { timeoutMs: 3000 }).catch(() => null);
+      state.workspaceSharedAddress = redundancy?.status?.shared_address || state.workspaceSharedAddress;
+      if (state.workspaceSharedAddress && window.location.hostname === state.workspaceSharedAddress) {
+        state.workspacePair = await apiGet('/api/redundancy/workspace-preview', { timeoutMs: 22000 })
+          .catch(() => null);
+      }
       // MQTT configuration is included in loadConnectionsList already.
       const results = await Promise.allSettled([
         loadConnectionsList({ throwOnError: true }),
@@ -27681,6 +27687,11 @@ async function saveWorkspaceAll({ apply = true } = {}) {
   renderWorkspaceSaveBar();
   try {
     await new Promise((resolve) => window.setTimeout(resolve, 0));
+    if (state.workspaceSharedAddress && window.location.hostname === state.workspaceSharedAddress) {
+      if (apply) await savePairedWorkspace();
+      else setWorkspaceSaveStatus('Use Save & Apply on the shared address to update both peers.');
+      return;
+    }
     const saved = await saveWorkspaceAllImpl();
     if (saved && apply && state.runtimeSavedChangesPending) {
       state.workspaceApplyInFlight = true;
@@ -27691,6 +27702,86 @@ async function saveWorkspaceAll({ apply = true } = {}) {
     state.workspaceSaveInFlight = false;
     setWorkspaceLoading();
     renderWorkspaceSaveBar();
+  }
+}
+
+async function savePairedWorkspace() {
+  const storageKey = 'opcbridge_workspace_pending_commit';
+  try {
+    const pair = state.workspacePair;
+    if (!pair?.cluster_identity) throw new Error('Both peers must be reachable. Reload the Workspace before retrying.');
+    if (state.alarmsConfigDirty || state.historianConfigDirty) {
+      throw new Error('Save alarm and historian edits from the address of the peer that owns those settings.');
+    }
+    const pending = JSON.parse(window.sessionStorage.getItem(storageKey) || 'null');
+    const writes = Object.fromEntries(state.workspaceConnDirty || []);
+    const deletions = new Set(state.workspaceDeletePaths || []);
+    if (state.tagConfigDirty) {
+      const base = Array.isArray(state.tagConfigLoadedAll) ? state.tagConfigLoadedAll : state.tagConfigAll;
+      const next = getEffectiveTagsAll();
+      for (const connection of computeChangedTagConnectionIds(base, next)) {
+        if (state.workspaceDeletedTagConnectionIds.has(connection) || deletions.has(`tags/${connection}.json`)) continue;
+        const tags = next.filter(tag => tag.connection_id === connection)
+          .map(tag => {
+            const clean = sanitizeTagForPost(tag);
+            delete clean.connection_id;
+            return clean;
+          });
+        writes[`tags/${connection}.json`] = { connection_id: connection, tags };
+      }
+    }
+    const changes = JSON.stringify({ writes, deletions: [...deletions] });
+    const request = { cluster_identity: pair.cluster_identity };
+    const savedOperation = pending?.cluster === pair.cluster_identity && pending.changes === changes;
+    if (savedOperation) {
+      request.operation_id = pending.operation;
+      const current = await apiGet('/api/redundancy/workspace-plan');
+      request.resume = current.plan?.operation_id === pending.operation &&
+        ['committed', 'applied'].includes(current.plan.phase);
+    } else {
+      const bytes = crypto.getRandomValues(new Uint8Array(16));
+      bytes[6] = (bytes[6] & 15) | 64;
+      bytes[8] = (bytes[8] & 63) | 128;
+      const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+      request.operation_id = hex.replace(/^(........)(....)(....)(....)(............)$/, '$1-$2-$3-$4-$5');
+    }
+    if (!request.resume) Object.assign(request, JSON.parse(changes), { expected_revisions: pair.applied_revisions });
+    window.sessionStorage.setItem(storageKey, JSON.stringify({
+      cluster: pair.cluster_identity, operation: request.operation_id, changes
+    }));
+    setWorkspaceSaveStatus('Saving and applying Workspace changes on both peers…');
+    const endpoint = '/api/redundancy/workspace-save-apply';
+    let result = await apiPostJson(endpoint, request, { timeoutMs: 65000 });
+    for (let attempt = 0; result.pending && attempt < 3; attempt++) {
+      await new Promise(resolve => window.setTimeout(resolve, 1500));
+      result = await apiPostJson(endpoint, {
+        cluster_identity: request.cluster_identity, operation_id: request.operation_id, resume: true
+      }, { timeoutMs: 25000 });
+    }
+    if (result.plan?.phase !== 'applied') {
+      const detail = Object.entries(result.peers || {}).map(([peer, message]) => `${peer} — ${message}`).join('. ');
+      setWorkspaceSaveStatus(`Workspace committed. Click Save & Apply again to finish checking both peers. ${detail}`.trim());
+      return;
+    }
+    window.sessionStorage.removeItem(storageKey);
+    state.workspaceConnDirty.clear();
+    state.workspaceDeletePaths.clear();
+    state.workspaceDeletedTagConnectionIds.clear();
+    state.tagConfigEdited = new Map();
+    markTagsDirty(false);
+    clearWorkspaceDraft();
+    invalidateLoggerTagPickerCache();
+    setWorkspaceSaveStatus('Workspace applied on both peers.');
+    try {
+      await Promise.all([loadConnectionsList(), loadTagsConfig(), refreshWorkspaceApplyStatus()]);
+      await loadWorkspaceConnectionObjects();
+      state.workspacePair = await apiGet('/api/redundancy/workspace-preview', { timeoutMs: 22000 });
+      renderWorkspaceTree();
+    } catch (err) {
+      setWorkspaceSaveStatus(`Workspace applied on both peers. Refresh failed: ${err.message}`);
+    }
+  } catch (err) {
+    setWorkspaceSaveStatus(`Save & Apply could not finish: ${err.message}`);
   }
 }
 
@@ -27800,6 +27891,10 @@ async function applyWorkspaceChanges() {
   if (!canEditConfig()) { openLoginModal(); return; }
   if (state.workspaceSaveInFlight || state.runtimeReloadBusy || state.workspaceLoadPromise) return;
   if (Date.now() < Number(state.workspaceApplyBlockUntil || 0)) return;
+  if (state.workspaceSharedAddress && window.location.hostname === state.workspaceSharedAddress) {
+    setWorkspaceSaveStatus('Use Save & Apply on the shared address to update both peers.');
+    return;
+  }
   if (workspaceIsDirty()) {
     setWorkspaceSaveStatus('Use Save & Apply, or save your changes before clicking Apply.');
     return;

@@ -452,7 +452,7 @@ def main():
             return access_register(args.directory, args.value, revision)
         if args.action == "sync-screens":
             from screen_sync import run_screen_sync
-            _, request = local_client(args.directory, args.etcdctl)
+            member, request = local_client(args.directory, args.etcdctl)
 
             def read_cluster():
                 try:
@@ -467,7 +467,25 @@ def main():
                 row = rows[0]
                 return True, (base64.b64decode(row["value"]).decode(), row["mod_revision"])
 
-            return run_screen_sync(args.directory, args.port, read_cluster, args.status_port)
+            from workspace_plan import (PLAN_KEY, commit_workspace_plan, complete_workspace_plan,
+                                        read_workspace_plan, record_workspace_plan)
+
+            def workspace_plans(intent=None, action="prepare"):
+                records = read_role_records(request)
+                if intent is None:
+                    return read_workspace_plan(records.get(PLAN_KEY))
+                txn = lambda compares, changes: role_transaction(request, compares, changes)
+                if action == "complete":
+                    return complete_workspace_plan(intent["operation_id"], records, txn)
+                if action == "commit":
+                    plan = read_workspace_plan(records.get(PLAN_KEY))
+                    if not plan or plan["operation_id"] != intent["operation_id"]:
+                        raise RuntimeError("The Workspace proposal changed. Prepare the change again.")
+                    return commit_workspace_plan(plan, member, ACTIVE_KEY, records, txn)
+                return record_workspace_plan(intent, member, ACTIVE_KEY, records, txn)
+
+            return run_screen_sync(args.directory, args.port, read_cluster, args.status_port,
+                                   workspace_plans=workspace_plans)
         return status(args.directory, args.etcdctl)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(getattr(error, "stderr", None) or str(error), file=sys.stderr)

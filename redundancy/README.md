@@ -175,12 +175,24 @@ tags to the preview, rejects unrelated pending runtime changes, and
 confirms the import after its runtime reload. This lab operation applies
 to one peer at a time.
 
-Coordinated **Save & Apply** is under development. Its internal
-preflight checks both applied revisions and validates the same proposed
+On the shared IP, **Save & Apply** coordinates connection and tag changes.
+Its preflight checks both applied revisions and validates the same proposed
 connection and tag file changes on each peer. It succeeds only when the
 two candidate Workspaces match. Preflight does not save or reload either
-peer. The commit step must recheck the revisions and keep a peer with a
-stale configuration from taking over.
+peer. To record a plan in quorum, both peers first retain their validated
+configuration files in private local storage. The peer that held the active
+role throughout validation publishes the revision IDs and operation ID.
+Before claiming a vacant role, the role service checks for a committed plan.
+If there is one, the local bridge must report the matching applied revision
+and be ready for takeover. The role claim also checks that the quorum plan
+has not changed. The peer install endpoint checks the quorum decision before
+saving the prepared files and requesting a reload. An interrupted file install
+resumes from its local journal before drivers load on restart. SCADA reports
+success after both peers confirm the applied revision. If confirmation remains
+pending, retry **Save & Apply** in the same browser tab with the staged changes.
+The last committed revision remains required for takeover while a newer plan
+is being prepared. Install the matching bridge, SCADA, role service and sync
+agent on both peers before testing coordinated changes.
 
 ### Start the lab in foreground terminals
 

@@ -97,6 +97,39 @@ function workspace({ pending = false } = {}) {
   return { context, state, els, events, messages, edit, server };
 }
 
+test('shared-address Save & Apply retries the same operation and clears edits after both peers confirm', async () => {
+  const { context, state, events, edit, messages } = workspace();
+  const storage = new Map();
+  state.workspaceSharedAddress = '192.0.2.50';
+  state.workspacePair = { cluster_identity: 'cluster', applied_revisions: { peer1: 'first', peer2: 'second' } };
+  context.window = {
+    location: { hostname: state.workspaceSharedAddress },
+    setTimeout: callback => callback(),
+    sessionStorage: {
+      getItem: key => storage.get(key),
+      setItem: (key, value) => storage.set(key, value),
+      removeItem: key => storage.delete(key)
+    }
+  };
+  context.crypto = require('node:crypto').webcrypto;
+  context.invalidateLoggerTagPickerCache = () => {};
+  context.apiPostJson = async (url, body) => {
+    assert.equal(url, '/api/redundancy/workspace-save-apply');
+    assert.equal(state.workspaceConnDirty.size, 1);
+    events.push(body);
+    return body.resume ? { plan: { phase: 'applied' } } : { pending: true };
+  };
+  edit('new');
+  await context.saveWorkspaceAll();
+  assert.equal(events.length, 2);
+  assert.equal(events[0].writes['connections/new.json'].id, 'new');
+  assert.equal(events[1].operation_id, events[0].operation_id);
+  assert.equal(events[1].resume, true);
+  assert.equal(state.workspaceConnDirty.size, 0);
+  assert.equal(storage.size, 0);
+  assert.ok(messages.includes('Workspace applied on both peers.'));
+});
+
 test('multiple saves leave Apply available and apply saved changes only when requested', async () => {
   const w = workspace();
   for (const id of ['First', 'Second']) {
