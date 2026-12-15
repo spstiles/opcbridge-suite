@@ -17,6 +17,21 @@ int main() {
     assert(!saved.files.at("connections/a.json").contains("gateway"));
     assert(saved.files.count("tags/a.json"));
 
+    saved.files["tags/legacy.jsonc"] = saved.files.at("tags/a.json");
+    saved.files["tags/unrelated.json"] = json{{"connection_id", "b"}, {"tags", json::array()}};
+    saved.files["tags/orphan.json"] = json{{"connection_id", "orphan"}, {"tags", json::array()}};
+    const auto deleted = prepare_workspace_candidate(saved, json::object(), json::array({"connections/a.json"}));
+    assert(!deleted.files.count("tags/a.json"));
+    assert(!deleted.files.count("tags/legacy.jsonc"));
+    assert(deleted.files.at("tags/unrelated.json") == saved.files.at("tags/unrelated.json"));
+    assert(deleted.files.at("tags/orphan.json") == saved.files.at("tags/orphan.json"));
+
+    const auto moved = prepare_workspace_candidate(saved,
+        json{{"connections/renamed.json", saved.files.at("connections/a.json")}},
+        json::array({"connections/a.json"}));
+    assert(moved.files.count("tags/a.json"));
+    assert(moved.files.count("tags/legacy.jsonc"));
+
     auto rejects = [&](const json &writes, const json &deletions) {
         try { prepare_workspace_candidate(saved, writes, deletions); }
         catch (const std::invalid_argument &) { return true; }

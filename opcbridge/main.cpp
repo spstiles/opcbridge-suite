@@ -25147,12 +25147,12 @@ window.addEventListener("load", startAutoRefresh);
                                 send(400, {{"ok", false}, {"error", "Invalid Workspace operation ID."}});
                                 return;
                             }
-                            RuntimeConfigState::Snapshot candidate;
+                            RuntimeConfigState::Snapshot candidate, base;
                             {
                                 std::scoped_lock lock(g_reloadMutex, driverMutex);
-                                const auto saved = RuntimeConfigState::capture(configDir, load_json_with_comments);
+                                base = RuntimeConfigState::capture(configDir, load_json_with_comments);
                                 if (g_reloadState.requested || g_reloadState.in_progress ||
-                                    g_full_rebuild_required.load() || runtimeConfigState.pending(saved)) {
+                                    g_full_rebuild_required.load() || runtimeConfigState.pending(base)) {
                                     send(409, {{"ok", false}, {"error", "This peer has unapplied configuration or a reload in progress."}});
                                     return;
                                 }
@@ -25161,7 +25161,12 @@ window.addEventListener("load", startAutoRefresh);
                                     send(409, {{"ok", false}, {"error", "This peer's applied Workspace changed. Prepare the change again."}});
                                     return;
                                 }
-                                candidate = prepare_workspace_candidate(saved, body.at("writes"), body.at("deletions"));
+                                candidate = prepare_workspace_candidate(base, body.at("writes"), body.at("deletions"));
+                            }
+                            std::unordered_set<std::string> baseConnectionIds;
+                            for (const auto &[path, config] : base.files) {
+                                if (path.rfind("connections/", 0) == 0)
+                                    baseConnectionIds.insert(parse_connection_config(config, joinPath(configDir, path)).id);
                             }
                             std::unordered_map<std::string, std::string> connectionNames;
                             std::unordered_set<std::string> names;
@@ -25180,6 +25185,14 @@ window.addEventListener("load", startAutoRefresh);
                             for (const auto &[path, config] : candidate.files) {
                                 if (path.rfind("tags/", 0) != 0) continue;
                                 const auto id = config.at("connection_id").get<std::string>();
+                                if (!is_memory_connection_id(id) && !connectionNames.count(id)) {
+                                    const auto original = base.files.find(path);
+                                    if (original != base.files.end() && original->second == config &&
+                                        !baseConnectionIds.count(id)) continue;
+                                    send(400, {{"ok", false}, {"error",
+                                        "The Workspace change would leave a new or modified tag file without a connection: " + path + "."}});
+                                    return;
+                                }
                                 auto [selected, inserted] = tagFiles.emplace(id, path);
                                 if (!inserted && prefer_tag_filename(fs::path(path).filename().string(),
                                         fs::path(selected->second).filename().string(), id)) {
@@ -25189,10 +25202,6 @@ window.addEventListener("load", startAutoRefresh);
                             for (const auto &[id, path] : tagFiles) {
                                 const auto &config = candidate.files.at(path);
                                 const auto connection = connectionNames.find(id);
-                                if (connection == connectionNames.end() && !is_memory_connection_id(id)) {
-                                    send(400, {{"ok", false}, {"error", "A tag file has no matching connection: " + path + "."}});
-                                    return;
-                                }
                                 const auto label = connection == connectionNames.end() ? "Memory Tags" : connection->second;
                                 const auto tags = parse_tag_file(config, path);
                                 if (tags.tags.size() != config.at("tags").size()) {

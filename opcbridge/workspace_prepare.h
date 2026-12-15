@@ -40,6 +40,25 @@ inline RuntimeConfigState::Snapshot prepare_workspace_candidate(
             throw std::invalid_argument("Invalid or overlapping Workspace write.");
         candidate.files[path] = value;
     }
+
+    auto connectionIds = [](const auto &files) {
+        std::set<std::string> ids;
+        for (const auto &[path, config] : files) {
+            if (path.rfind("connections/", 0) != 0) continue;
+            const auto id = config.value("id", std::string{});
+            if (!id.empty()) ids.insert(id);
+        }
+        return ids;
+    };
+    const auto previousIds = connectionIds(saved.files);
+    const auto remainingIds = connectionIds(candidate.files);
+    for (const auto &[path, config] : saved.files) {
+        if (path.rfind("tags/", 0) != 0 || changed.count(path) || !config.is_object()) continue;
+        const auto owner = config.find("connection_id");
+        if (owner == config.end() || !owner->is_string()) continue;
+        const auto &id = owner->get_ref<const std::string &>();
+        if (previousIds.count(id) && !remainingIds.count(id)) candidate.files.erase(path);
+    }
     return candidate;
 }
 
