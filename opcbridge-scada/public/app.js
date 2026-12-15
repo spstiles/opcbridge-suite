@@ -20500,33 +20500,40 @@ async function saveEditedTagFromModal() {
   next.enabled = enabled;
 	  next.writable = (modbusUi && (modbusUi.register_type === 'input_register' || modbusUi.register_type === 'discrete_input')) ? false : writable;
   next.log_event_on_change = log_event_on_change;
-  if (historianEnabled) {
-    next.historian = {
-      enabled: true,
-      deadband_override: historianDeadbandOverride,
-      ...(historianDeadbandOverride ? { deadband: historianDeadband } : {})
-    };
-  } else {
-    delete next.historian;
-    delete next.historian_enabled;
-    delete next.historian_mode;
-    delete next.historian_interval_ms;
-    delete next.historian_deadband;
+  const previousHistorian = normalizeTagHistorianSettings(row);
+  const historianChanged = historianEnabled !== previousHistorian.enabled ||
+    (historianEnabled && (newName !== name ||
+      historianDeadbandOverride !== previousHistorian.deadband_override ||
+      (historianDeadbandOverride && historianDeadband !== previousHistorian.deadband)));
+  if (historianChanged) {
+    if (historianEnabled) {
+      next.historian = {
+        enabled: true,
+        deadband_override: historianDeadbandOverride,
+        ...(historianDeadbandOverride ? { deadband: historianDeadband } : {})
+      };
+    } else {
+      delete next.historian;
+      delete next.historian_enabled;
+      delete next.historian_mode;
+      delete next.historian_interval_ms;
+      delete next.historian_deadband;
+    }
+    if (!state.historianConfig) state.historianConfig = normalizeHistorianConfig({});
+    const registryKeyMatches = (rule) => String(rule?.connection_id || '') === conn
+      && [name, newName].includes(String(rule?.tag_name || ''));
+    state.historianConfig.historian_tags = (state.historianConfig.historian_tags || []).filter((rule) => !registryKeyMatches(rule));
+    if (historianEnabled) {
+      state.historianConfig.historian_tags.push({
+        connection_id: conn,
+        tag_name: newName,
+        enabled: true,
+        deadband_override: historianDeadbandOverride,
+        ...(historianDeadbandOverride ? { deadband: historianDeadband } : {})
+      });
+    }
+    state.historianConfigDirty = true;
   }
-  if (!state.historianConfig) state.historianConfig = normalizeHistorianConfig({});
-  const registryKeyMatches = (rule) => String(rule?.connection_id || '') === conn
-    && [name, newName].includes(String(rule?.tag_name || ''));
-  state.historianConfig.historian_tags = (state.historianConfig.historian_tags || []).filter((rule) => !registryKeyMatches(rule));
-  if (historianEnabled) {
-    state.historianConfig.historian_tags.push({
-      connection_id: conn,
-      tag_name: newName,
-      enabled: true,
-      deadband_override: historianDeadbandOverride,
-      ...(historianDeadbandOverride ? { deadband: historianDeadband } : {})
-    });
-  }
-  state.historianConfigDirty = true;
   if (invert) next.invert = true;
   else delete next.invert;
   if (isMemory) delete next.scan_ms;
