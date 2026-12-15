@@ -5275,6 +5275,18 @@ static std::string normalize_word_order(const std::string &raw) {
     return {};
 }
 
+static bool prefer_tag_filename(const std::string &candidate, const std::string &current,
+                                 const std::string &connectionId) {
+    const auto rank = [&](const std::string &filename) {
+        if (filename == connectionId + ".json") return 0;
+        if (filename == connectionId + ".jsonc") return 1;
+        return 2;
+    };
+    const int candidateRank = rank(candidate);
+    const int currentRank = rank(current);
+    return candidateRank == currentRank ? candidate < current : candidateRank < currentRank;
+}
+
 static TagFile parse_tag_file(const json &j, const std::string &path) {
 
     TagFile tf;
@@ -11222,21 +11234,9 @@ bool load_all_drivers(std::vector<DriverContext> &outDrivers,
             const std::string &cid = kv.first;
             auto &arr = kv.second;
 
-            auto is_canonical_json = [&](const TagFileChoice &x) {
-                return x.filename == (cid + ".json");
-            };
-            auto is_canonical_jsonc = [&](const TagFileChoice &x) {
-                return x.filename == (cid + ".jsonc");
-            };
-
-            auto it = std::find_if(arr.begin(), arr.end(), is_canonical_json);
-            if (it == arr.end()) it = std::find_if(arr.begin(), arr.end(), is_canonical_jsonc);
-            if (it == arr.end()) {
-                std::sort(arr.begin(), arr.end(), [](const TagFileChoice &a, const TagFileChoice &b) {
-                    return a.filename < b.filename;
-                });
-                it = arr.begin();
-            }
+            const auto it = std::min_element(arr.begin(), arr.end(), [&](const auto &left, const auto &right) {
+                return prefer_tag_filename(left.filename, right.filename, cid);
+            });
 
             chosen[cid] = *it;
 
@@ -25163,29 +25163,48 @@ window.addEventListener("load", startAutoRefresh);
                                 }
                                 candidate = prepare_workspace_candidate(saved, body.at("writes"), body.at("deletions"));
                             }
-                            std::unordered_set<std::string> connectionIds, names, tagGroups;
+                            std::unordered_map<std::string, std::string> connectionNames;
+                            std::unordered_set<std::string> names;
                             for (const auto &[path, config] : candidate.files) {
                                 if (path.rfind("connections/", 0) != 0) continue;
                                 const auto connection = parse_connection_config(config, joinPath(configDir, path));
                                 if (connection.id.empty() || is_memory_connection_id(connection.id) ||
-                                    !connectionIds.insert(connection.id).second ||
+                                    !connectionNames.emplace(connection.id, connection.name).second ||
                                     !names.insert(to_lower_copy(connection.name)).second) {
                                     send(400, {{"ok", false}, {"error", "The candidate has an invalid or duplicate connection identity or name."}});
                                     return;
                                 }
                             }
+                            // Validate the same file the runtime will use for each connection.
+                            std::map<std::string, std::string> tagFiles;
                             for (const auto &[path, config] : candidate.files) {
                                 if (path.rfind("tags/", 0) != 0) continue;
-                                const auto tags = parse_tag_file(config, path);
-                                std::unordered_set<std::string> tagNames;
-                                if ((!is_memory_connection_id(tags.connection_id) && !connectionIds.count(tags.connection_id)) ||
-                                    !tagGroups.insert(tags.connection_id).second ||
-                                    tags.tags.size() != config.at("tags").size() ||
-                                    std::any_of(tags.tags.begin(), tags.tags.end(), [&](const auto &tag) {
-                                        return !tagNames.insert(tag.logical_name).second;
-                                    })) {
-                                    send(400, {{"ok", false}, {"error", "Invalid, duplicate, or unmatched tag definitions in " + path + "."}});
+                                const auto id = config.at("connection_id").get<std::string>();
+                                auto [selected, inserted] = tagFiles.emplace(id, path);
+                                if (!inserted && prefer_tag_filename(fs::path(path).filename().string(),
+                                        fs::path(selected->second).filename().string(), id)) {
+                                    selected->second = path;
+                                }
+                            }
+                            for (const auto &[id, path] : tagFiles) {
+                                const auto &config = candidate.files.at(path);
+                                const auto connection = connectionNames.find(id);
+                                if (connection == connectionNames.end() && !is_memory_connection_id(id)) {
+                                    send(400, {{"ok", false}, {"error", "A tag file has no matching connection: " + path + "."}});
                                     return;
+                                }
+                                const auto label = connection == connectionNames.end() ? "Memory Tags" : connection->second;
+                                const auto tags = parse_tag_file(config, path);
+                                if (tags.tags.size() != config.at("tags").size()) {
+                                    send(400, {{"ok", false}, {"error", "One or more tag definitions for " + label + " are invalid."}});
+                                    return;
+                                }
+                                std::unordered_set<std::string> tagNames;
+                                for (const auto &tag : tags.tags) {
+                                    if (!tagNames.insert(tag.logical_name).second) {
+                                        send(400, {{"ok", false}, {"error", "Duplicate tag " + tag.logical_name + " on " + label + "."}});
+                                        return;
+                                    }
                                 }
                             }
                             const auto revision = RedundancySessions::digest(json(candidate.files).dump());
