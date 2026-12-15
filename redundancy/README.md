@@ -175,6 +175,13 @@ tags to the preview, rejects unrelated pending runtime changes, and
 confirms the import after its runtime reload. This lab operation applies
 to one peer at a time.
 
+Coordinated **Save & Apply** is under development. Its internal
+preflight checks both applied revisions and validates the same proposed
+connection and tag file changes on each peer. It succeeds only when the
+two candidate Workspaces match. Preflight does not save or reload either
+peer. The commit step must recheck the revisions and keep a peer with a
+stale configuration from taking over.
+
 ### Start the lab in foreground terminals
 
 On each machine, open a terminal in its member directory and start etcd in

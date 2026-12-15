@@ -164,7 +164,10 @@ def run_screen_sync(directory, port, read_cluster, status_port=STATUS_PORT):
         data = request(opener, url, max_bytes=16 * 1024 * 1024)
         if data.get("ok") is not True or data.get("complete") is not True:
             raise ValueError("A saved Workspace catalog could not be read completely.")
-        return {"connections": data["connections"], "tags": data["tags"]}
+        catalog = {"connections": data["connections"], "tags": data["tags"]}
+        if "applied_revision" in data:
+            catalog["applied_revision"] = data["applied_revision"]
+        return catalog
 
     def local_workspace_catalog():
         return workspace_catalog(local, "http://127.0.0.1:8080/workspace/config")
@@ -238,7 +241,7 @@ def run_screen_sync(directory, port, read_cluster, status_port=STATUS_PORT):
 
         def apply_request(self, allow_relay):
             try:
-                if self.path != "/workspace-apply":
+                if self.path not in ("/workspace-apply", "/workspace-prepare"):
                     self.reply({"ok": False, "error": "Unsupported action."}, 404)
                     return
                 token = self.headers.get("Cookie", "")
@@ -260,9 +263,9 @@ def run_screen_sync(directory, port, read_cluster, status_port=STATUS_PORT):
                     if not quorum:
                         self.reply({"ok": False, "error": "The destination cannot confirm quorum."}, 409)
                         return
-                    opener, url = local, "http://127.0.0.1:8080/redundancy/workspace-apply"
+                    opener, url = local, "http://127.0.0.1:8080/redundancy" + self.path
                 elif allow_relay:
-                    opener, url = client, remote_url + "/workspace-apply"
+                    opener, url = client, remote_url + self.path
                 else:
                     self.reply({"ok": False, "error": "The import targets a different peer."}, 409)
                     return
@@ -303,9 +306,11 @@ def run_screen_sync(directory, port, read_cluster, status_port=STATUS_PORT):
             if route.path == "/workspace-preview":
                 try:
                     source = workspace_catalog(client, remote_url + "/workspace-catalog")
+                    target = local_workspace_catalog()
+                    revisions = {other: source.pop("applied_revision", None), member: local_workspace_digest()}
                     self.reply({"source_peer": other, "target_peer": member, "target_host": host,
                                 "cluster_identity": cluster_identity,
-                                "source": source, "target": local_workspace_catalog()})
+                                "source": source, "target": target, "applied_revisions": revisions})
                 except (OSError, ValueError, KeyError, AttributeError, TypeError):
                     self.send_error(503, "The saved Workspace catalog is unavailable on one or both peers")
                 return
@@ -346,7 +351,9 @@ def run_screen_sync(directory, port, read_cluster, status_port=STATUS_PORT):
             route = urlsplit(self.path)
             if route.path == "/workspace-catalog":
                 try:
-                    self.reply({"ok": True, "complete": True, **local_workspace_catalog()})
+                    catalog = local_workspace_catalog()
+                    catalog["applied_revision"] = local_workspace_digest()
+                    self.reply({"ok": True, "complete": True, **catalog})
                 except (OSError, ValueError, KeyError, AttributeError, TypeError):
                     self.send_error(503, "The local Workspace catalog is unavailable")
                 return

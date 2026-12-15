@@ -5,6 +5,7 @@
 #include "idle_connection_probe.h"
 #include "active_sweep.h"
 #include "runtime_config_state.h"
+#include "workspace_prepare.h"
 #include "connection_names.h"
 // main.cpp - AB/libplctag "OPC bridge core" with:
 //   - JSON-with-comments config for connections/tags
@@ -25119,6 +25120,75 @@ window.addEventListener("load", startAutoRefresh);
 	                res.status = 200;
 		                res.set_content(resp.dump(2), "application/json");
 		            });
+
+                    // The pair checks the candidate against both running revisions before committing it.
+                    svr.Post("/redundancy/workspace-prepare", [&](const httplib::Request &req, httplib::Response &res) {
+                        auto send = [&](int code, const json &body) {
+                            res.status = code;
+                            res.set_content(body.dump(), "application/json");
+                        };
+                        if (!redundancyIo.enabled() || req.remote_addr != "127.0.0.1") {
+                            send(404, {{"ok", false}, {"error", "Workspace validation is unavailable."}});
+                            return;
+                        }
+                        AdminSessionInfo session;
+                        if (!RedundancySessions::isSharedToken(get_cookie_value(req, "OPCBRIDGE_ADMIN_TOKEN")) ||
+                            !get_session_from_request(req, session, false) ||
+                            !session_has_permission(session, "opcbridge.edit_config")) {
+                            send(403, {{"ok", false}, {"error", "A shared session with Workspace editing permission is required."}});
+                            return;
+                        }
+                        try {
+                            const auto body = json::parse(req.body);
+                            RuntimeConfigState::Snapshot candidate;
+                            {
+                                std::scoped_lock lock(g_reloadMutex, driverMutex);
+                                const auto saved = RuntimeConfigState::capture(configDir, load_json_with_comments);
+                                if (g_reloadState.requested || g_reloadState.in_progress ||
+                                    g_full_rebuild_required.load() || runtimeConfigState.pending(saved)) {
+                                    send(409, {{"ok", false}, {"error", "This peer has unapplied configuration or a reload in progress."}});
+                                    return;
+                                }
+                                const auto revision = runtimeConfigState.appliedDigest(RedundancySessions::digest);
+                                if (body.at("expected_revision") != revision) {
+                                    send(409, {{"ok", false}, {"error", "This peer's applied Workspace changed. Prepare the change again."}});
+                                    return;
+                                }
+                                candidate = prepare_workspace_candidate(saved, body.at("writes"), body.at("deletions"));
+                            }
+                            std::unordered_set<std::string> connectionIds, names, tagGroups;
+                            for (const auto &[path, config] : candidate.files) {
+                                if (path.rfind("connections/", 0) != 0) continue;
+                                const auto connection = parse_connection_config(config, joinPath(configDir, path));
+                                if (connection.id.empty() || is_memory_connection_id(connection.id) ||
+                                    !connectionIds.insert(connection.id).second ||
+                                    !names.insert(to_lower_copy(connection.name)).second) {
+                                    send(400, {{"ok", false}, {"error", "The candidate has an invalid or duplicate connection identity or name."}});
+                                    return;
+                                }
+                            }
+                            for (const auto &[path, config] : candidate.files) {
+                                if (path.rfind("tags/", 0) != 0) continue;
+                                const auto tags = parse_tag_file(config, path);
+                                std::unordered_set<std::string> tagNames;
+                                if ((!is_memory_connection_id(tags.connection_id) && !connectionIds.count(tags.connection_id)) ||
+                                    !tagGroups.insert(tags.connection_id).second ||
+                                    tags.tags.size() != config.at("tags").size() ||
+                                    std::any_of(tags.tags.begin(), tags.tags.end(), [&](const auto &tag) {
+                                        return !tagNames.insert(tag.logical_name).second;
+                                    })) {
+                                    send(400, {{"ok", false}, {"error", "Invalid, duplicate, or unmatched tag definitions in " + path + "."}});
+                                    return;
+                                }
+                            }
+                            send(200, {{"ok", true}, {"candidate_revision",
+                                RedundancySessions::digest(json(candidate.files).dump())}});
+                        } catch (const std::invalid_argument &error) {
+                            send(400, {{"ok", false}, {"error", error.what()}});
+                        } catch (const std::exception &) {
+                            send(400, {{"ok", false}, {"error", "This peer could not validate the Workspace candidate."}});
+                        }
+                    });
 
                     svr.Post("/redundancy/workspace-apply", [&](const httplib::Request &req, httplib::Response &res) {
                         auto reply = [&](int code, const std::string &message) {

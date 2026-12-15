@@ -3885,7 +3885,8 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  if (url.pathname === '/api/redundancy/workspace-apply' && req.method === 'POST') {
+  if (['/api/redundancy/workspace-apply', '/api/redundancy/workspace-prepare'].includes(url.pathname) &&
+      req.method === 'POST') {
     if (String(req.headers['content-type'] || '').split(';')[0].trim() !== 'application/json') {
       sendJson(res, 415, { ok: false, error: 'Workspace imports require JSON.' });
       return;
@@ -3899,6 +3900,40 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       const body = JSON.parse((await readBody(req, 16 * 1024 * 1024)).toString('utf8'));
+      if (url.pathname.endsWith('/workspace-prepare')) {
+        const peers = ['peer1', 'peer2'];
+        if (!peers.every(peer => /^[a-f0-9]{64}$/.test(body.expected_revisions?.[peer] || ''))) {
+          sendJson(res, 400, { ok: false, error: 'The applied revision of each peer is required.' });
+          return;
+        }
+        const results = await Promise.all(peers.map(async peer => {
+          const result = await remoteUserDirectoryJson({ origin: 'http://127.0.0.1:2382', prefix: '' },
+            'POST', '/workspace-prepare', {
+              target_peer: peer,
+              cluster_identity: body.cluster_identity,
+              expected_revision: body.expected_revisions[peer],
+              writes: body.writes,
+              deletions: body.deletions
+            }, cookie, {}, 15000);
+          return [peer, result];
+        }));
+        const failed = results.find(([, result]) =>
+          !result.ok || !/^[a-f0-9]{64}$/.test(result.json?.candidate_revision || ''));
+        if (failed) {
+          const [peer, result] = failed;
+          sendJson(res, result.status >= 400 ? result.status : 502, {
+            ok: false, peer, error: result.json?.error || 'This peer could not validate the Workspace change.'
+          });
+          return;
+        }
+        const revision = results[0][1].json.candidate_revision;
+        if (revision !== results[1][1].json.candidate_revision) {
+          sendJson(res, 409, { ok: false, error: 'The proposed change leaves different Workspace configurations on the two peers.' });
+          return;
+        }
+        sendJson(res, 200, { ok: true, candidate_revision: revision });
+        return;
+      }
       const result = await remoteUserDirectoryJson({ origin: 'http://127.0.0.1:2382', prefix: '' },
         'POST', '/workspace-apply', body, cookie, {}, 45000);
       sendJson(res, result.status || 502, result.json || {
