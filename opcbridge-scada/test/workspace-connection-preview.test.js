@@ -249,6 +249,10 @@ test('Apply sends the staged destination and its expected saved config even afte
     assert.equal(body.expected_connection.__path, undefined);
     assert.equal(body.expected_tags[0].name, 'Old');
     assert.equal(body.connection.gateway, '192.0.2.22');
+    f.setLatest({
+      ...changedServingPeer,
+      source: { connections: [body.connection], tags: body.tags }
+    });
     return { ok: true };
   };
   assert.equal((await f.context.applyPeerConnectionImport(f.catalog, draft)).ok, true);
@@ -256,6 +260,7 @@ test('Apply sends the staged destination and its expected saved config even afte
     ...changedServingPeer.source,
     tags: [{ ...changedServingPeer.source.tags[0], plc_tag_name: 'ChangedElsewhere' }]
   };
+  f.setLatest(changedServingPeer);
   await assert.rejects(f.context.applyPeerConnectionImport(f.catalog, draft), /source or destination changed/);
   assert.equal(submitted, 1);
 });

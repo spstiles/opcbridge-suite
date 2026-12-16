@@ -30805,13 +30805,34 @@ async function applyPeerConnectionImport(catalog, draft) {
     delete savedConnection.__merge_complete;
   }
   const savedTags = receivingTags.map(({ connection_id, source_file, __merge_complete, ...tag }) => tag);
-  return apiPostJson('/api/redundancy/workspace-apply', {
+  const incoming = connectionImportDraft(draft.selection, draft.connection.id, draft.connection.description);
+  const result = await apiPostJson('/api/redundancy/workspace-apply', {
     cluster_identity: catalog.cluster_identity, target_peer: catalog.target_peer,
     expected_revision: latest.applied_revisions?.[catalog.target_peer],
     expected_connection_path: receiving?.__path,
     expected_connection: savedConnection, expected_tags: savedTags,
-    connection: draft.connection, tags: draft.tags
+    connection: incoming.connection, tags: incoming.tags
   }, { timeoutMs: 50000 });
+  if (result?.ok !== true) return result;
+
+  const verified = orientConnectionImport(await apiGet('/api/redundancy/workspace-preview', { timeoutMs: 22000 }),
+    catalog.target_peer);
+  const destination = verified.target.connections.find(connection => connection.id === incoming.connection.id);
+  const destinationTags = new Map(verified.target.tags
+    .filter(tag => tag.connection_id === incoming.connection.id).map(tag => [tag.name, tag]));
+  const comparableTag = ({ source_file, __merge_complete, ...tag }) =>
+    JSON.stringify(Object.entries(tag).sort(([left], [right]) => left.localeCompare(right)));
+  const changedTag = incoming.tags.find(tag => {
+    const saved = destinationTags.get(tag.name);
+    return !saved || comparableTag(saved) !== comparableTag(tag);
+  });
+  if (verified.cluster_identity !== catalog.cluster_identity || !destination ||
+      destinationTags.size !== incoming.tags.length || changedTag) {
+    throw new Error(changedTag
+      ? `Apply completed, but the destination preview still differs for ${changedTag.name}.`
+      : 'Apply completed, but the destination preview does not show the imported connection and tag set.');
+  }
+  return result;
 }
 
 async function openWorkspaceConnectionPreview() {
