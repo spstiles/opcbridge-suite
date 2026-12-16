@@ -27721,6 +27721,7 @@ async function workspaceSaveScope() {
   if (redundancy?.configured === false) return 'local';
   state.workspaceSharedAddress = redundancy?.shared_address || redundancy?.status?.shared_address || state.workspaceSharedAddress;
   if (!state.workspaceSharedAddress) return 'unknown';
+  if (redundancy?.via_shared_address === true) return 'shared';
   return window.location.hostname === state.workspaceSharedAddress ? 'shared' : 'local';
 }
 

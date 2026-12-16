@@ -103,7 +103,7 @@ test('shared-address Save & Apply retries the same operation and clears edits af
   state.workspaceSharedAddress = '192.0.2.50';
   state.workspacePair = { cluster_identity: 'cluster', applied_revisions: { peer1: 'first', peer2: 'second' } };
   context.window = {
-    location: { hostname: state.workspaceSharedAddress },
+    location: { hostname: 'lab-scada' },
     setTimeout: callback => callback(),
     sessionStorage: {
       getItem: key => storage.get(key),
@@ -113,7 +113,7 @@ test('shared-address Save & Apply retries the same operation and clears edits af
   };
   context.crypto = require('node:crypto').webcrypto;
   context.apiGet = async url => url === '/api/redundancy/status'
-    ? { configured: true, shared_address: state.workspaceSharedAddress } : {};
+    ? { configured: true, shared_address: state.workspaceSharedAddress, via_shared_address: true } : {};
   context.invalidateLoggerTagPickerCache = () => {};
   context.apiPostJson = async (url, body) => {
     assert.equal(url, '/api/redundancy/workspace-save-apply');

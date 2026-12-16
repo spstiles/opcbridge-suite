@@ -4044,18 +4044,26 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (url.pathname === '/api/redundancy/status' && req.method === 'GET') {
-    const configured = fs.existsSync('/etc/opcbridge-quorum/role.env');
+    let configured = fs.existsSync('/etc/opcbridge-quorum/role.env');
     let status = null;
     let shared_address = '';
+    let via_shared_address = null;
     let workspace = 'unknown';
     const services = {};
+    try {
+      const record = JSON.parse(await fs.promises.readFile('/run/opcbridge-redundancy-role/status.json', 'utf8'));
+      const age = Date.now() - Number(record.updated_ms);
+      if (age >= 0 && age < 12000) {
+        status = record;
+        configured = true;
+      }
+      if (configured) shared_address = record.shared_address || '';
+      const localAddress = String(req.socket.localAddress || '').replace(/^::ffff:/, '');
+      if (shared_address && localAddress && localAddress !== '127.0.0.1' && localAddress !== '::1') {
+        via_shared_address = localAddress === shared_address;
+      }
+    } catch {}
     if (configured) {
-      try {
-        const record = JSON.parse(await fs.promises.readFile('/run/opcbridge-redundancy-role/status.json', 'utf8'));
-        shared_address = record.shared_address || '';
-        const age = Date.now() - Number(record.updated_ms);
-        if (age >= 0 && age < 12000) status = record;
-      } catch {}
       if (status?.quorum_ok && status.active_node) {
         try {
           const sync = await fetchUpstreamJson({ headers: {} }, { host: '127.0.0.1', port: 2382 },
@@ -4082,7 +4090,7 @@ const server = http.createServer(async (req, res) => {
         }
       }
     }
-    sendJson(res, 200, { configured, shared_address, status, services, workspace });
+    sendJson(res, 200, { configured, shared_address, via_shared_address, status, services, workspace });
     return;
   }
 
