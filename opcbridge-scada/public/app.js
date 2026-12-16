@@ -30890,8 +30890,8 @@ function redundantWorkspaceDraft(catalog) {
   }));
   const choose = (item, records, normalize) => {
     const candidates = Object.keys(records);
-    item.peer = candidates.length === 1 || stable(normalize(records.peer1)) === stable(normalize(records.peer2))
-      ? candidates[0] : '';
+    item.differs = candidates.length > 1 && stable(normalize(records.peer1)) !== stable(normalize(records.peer2));
+    item.peer = item.differs ? '' : candidates[0];
   };
   const connectionSettings = connection => {
     const { id, name, description, ...settings } = clean(connection);
@@ -30976,7 +30976,8 @@ async function openRedundantWorkspaceSetup() {
     <div class="modal-titlebar"><div class="modal-title">Set up redundant Workspace</div><button class="btn" data-close>Close</button></div>
     <div class="workspace-tag-information-body">
       <p role="status" data-status>Reading both saved Workspaces…</p>
-      <div class="workspace-peer-choices workspace-setup-columns" data-columns></div>
+      <div class="workspace-setup-columns workspace-compare-layout" data-columns></div>
+      <button class="btn" data-show-review hidden>Review result</button>
       <div data-review></div>
       <button class="btn primary" data-apply disabled>Apply to Both Peers</button>
     </div>
@@ -31028,98 +31029,169 @@ async function openRedundantWorkspaceSetup() {
       throw new Error('A peer has connection or tag settings that this setup cannot copy safely.');
     }
     const columns = get('[data-columns]');
-    const left = add(columns, 'section', '');
-    const center = add(columns, 'section', '');
-    const right = add(columns, 'section', '');
+    const navigation = add(columns, 'section', '');
+    const comparison = add(columns, 'section', '');
+    add(navigation, 'h3', 'Connections');
+    const connectionList = add(navigation, 'div', '');
+    const reviewButton = get('[data-show-review]');
+    reviewButton.hidden = false;
+    const review = get('[data-review]');
+    const groups = new Map(draft.groups);
+    if (draft.memoryTags.size) groups.set('', { name: 'Memory Tags', tags: draft.memoryTags });
+    const counts = group => {
+      const result = { changed: 0, peer1: 0, peer2: 0, same: 0, unresolved: 0 };
+      for (const tag of group.tags.values()) {
+        const only = Object.keys(tag.sources);
+        result[only.length === 1 ? only[0] : tag.differs ? 'changed' : 'same']++;
+        if (!tag.peer) result.unresolved++;
+      }
+      if (group.connections && !group.peer) result.unresolved++;
+      return result;
+    };
+    let selected = groups.keys().next().value;
+    let filter = 'differences';
+    let search = '';
+    let page = 0;
+    let reviewing = false;
     let pending;
+    const pageSize = 75;
+    const names = { scan_ms: 'Scan interval', plc_tag_name: 'PLC tag', gateway: 'Address', path: 'Path' };
+    const display = (key, value) => value === undefined ? '—' :
+      key === 'scan_ms' ? `${value} ms` : typeof value === 'object' ? JSON.stringify(value) : String(value);
+    const peerChoice = (parent, item, sources) => {
+      if (!item.differs) return;
+      const choice = add(parent, 'select', '');
+      choice.setAttribute('aria-label', 'Choose settings source');
+      add(choice, 'option', 'Choose a peer').value = '';
+      for (const peer of Object.keys(sources)) add(choice, 'option', peers[peer]).value = peer;
+      choice.value = item.peer;
+      choice.disabled = Boolean(pending);
+      choice.onchange = () => { item.peer = choice.value; render(); };
+    };
+    const compare = (parent, caption, item, sources) => {
+      const details = add(parent, 'details', '');
+      add(details, 'summary', caption);
+      peerChoice(details, item, sources);
+      const fields = [...new Set(Object.values(sources).flatMap(Object.keys))].filter(key =>
+        !['id', 'connection_id', '__path', '__merge_complete', 'source_file'].includes(key));
+      const table = add(details, 'table', '');
+      table.className = 'table';
+      const heading = add(add(table, 'thead', ''), 'tr', '');
+      for (const title of ['Field', peers.peer1, peers.peer2]) add(heading, 'th', title);
+      const body = add(table, 'tbody', '');
+      for (const key of fields) {
+        const left = display(key, sources.peer1?.[key]);
+        const right = display(key, sources.peer2?.[key]);
+        if (left === right) continue;
+        const row = add(body, 'tr', '');
+        add(row, 'th', names[key] || key.replaceAll('_', ' '));
+        add(row, 'td', left).className = 'workspace-difference';
+        add(row, 'td', right).className = 'workspace-difference';
+      }
+    };
     const render = () => {
-      center.replaceChildren();
-      add(center, 'h3', 'Redundant Workspace');
-      let conflicts = 0;
-      const select = (parent, item, records, text, describe) => {
-        if (!item.peer) conflicts++;
-        const label = add(parent, 'label', text);
-        const choice = add(label, 'select', '');
-        add(choice, 'option', 'Choose a peer').value = '';
-        for (const peer of Object.keys(records)) {
-          add(choice, 'option', [peers[peer], describe(records[peer])].filter(Boolean).join(' · ')).value = peer;
-        }
-        choice.value = item.peer;
-        choice.disabled = Boolean(pending);
-        choice.onchange = () => { item.peer = choice.value; render(); };
-      };
-      const renderTags = (parent, tags) => {
-        for (const [name, tag] of tags) select(parent, tag, tag.sources, name, row => [
-          row.plc_tag_name || row.source_tag, row.datatype, row.scan_ms == null ? '' : `${row.scan_ms} ms`
-        ].filter(Boolean).join(' · '));
-      };
-      for (const [key, group] of draft.groups) {
-        const section = add(center, 'section', '');
-        section.dataset.connection = key;
-        add(section, 'h4', group.name);
-        const { peer1, peer2 } = group.connections;
-        if (peer1 && peer2 && (peer1.gateway !== peer2.gateway || peer1.path !== peer2.path ||
-            peer1.slot !== peer2.slot || peer1.driver !== peer2.driver)) {
-          add(section, 'p', 'The peers use different endpoints. Review the merged tag list against the endpoint you choose.');
-        }
-        select(section, group, group.connections, 'Connection settings', row => [row.gateway, row.path].filter(Boolean).join(' · '));
-        renderTags(section, group.tags);
-      }
-      if (draft.memoryTags.size) {
-        add(center, 'h4', 'Memory Tags');
-        renderTags(center, draft.memoryTags);
-      }
-      const review = get('[data-review]');
+      connectionList.replaceChildren();
+      comparison.replaceChildren();
       review.replaceChildren();
-      if (conflicts) {
-        status.textContent = `Choose settings for ${conflicts} unresolved item(s).`;
-        apply.disabled = true;
-        return;
+      let unresolved = 0;
+      for (const [key, group] of groups) {
+        const count = counts(group);
+        unresolved += count.unresolved;
+        const button = add(connectionList, 'button', group.name);
+        button.type = 'button';
+        button.className = 'btn workspace-compare-connection';
+        button.setAttribute('aria-pressed', String(key === selected));
+        add(button, 'small', `${count.same.toLocaleString()} match · ${count.changed} differ · ${count.peer1} only on Peer 1 · ${count.peer2} only on Peer 2`);
+        button.onclick = () => { selected = key; page = 0; search = ''; render(); };
       }
+      const group = groups.get(selected);
+      if (group) {
+        add(comparison, 'h3', group.name);
+        if (group.connections?.peer1 && group.connections?.peer2 && group.differs) {
+          compare(comparison, 'Connection settings differ', group, group.connections);
+          const { peer1, peer2 } = group.connections;
+          if (['gateway', 'path', 'slot', 'driver'].some(key => peer1[key] !== peer2[key])) {
+            add(comparison, 'p', 'These connections point to different endpoints. Choose the endpoint before resolving tag differences.');
+          }
+        }
+        const bulk = add(comparison, 'div', '');
+        bulk.className = 'workspace-compare-controls';
+        for (const peer of Object.keys(peers)) {
+          const button = add(bulk, 'button', `Use ${peers[peer]} for conflicts`);
+          button.className = 'btn';
+          button.disabled = Boolean(pending) || (group.connections?.differs && !group.peer);
+          button.onclick = () => {
+            for (const tag of group.tags.values()) if (tag.differs) tag.peer = peer;
+            render();
+          };
+        }
+        const controls = add(comparison, 'div', '');
+        controls.className = 'workspace-compare-controls';
+        const searchInput = add(controls, 'input', '');
+        searchInput.type = 'search';
+        searchInput.placeholder = 'Search tags';
+        searchInput.setAttribute('aria-label', 'Search tags');
+        searchInput.value = search;
+        const selectFilter = add(controls, 'select', '');
+        selectFilter.setAttribute('aria-label', 'Filter tags');
+        for (const [value, label] of [['differences', 'Differences'], ['unresolved', 'Unresolved'],
+          ['peer1', 'Only on Peer 1'], ['peer2', 'Only on Peer 2'], ['all', 'All tags']]) {
+          add(selectFilter, 'option', label).value = value;
+        }
+        selectFilter.value = filter;
+        const tagList = add(comparison, 'div', '');
+        const drawTags = () => {
+          tagList.replaceChildren();
+          const query = search.trim().toLowerCase();
+          const tags = [...group.tags].filter(([name, tag]) => name.toLowerCase().includes(query) &&
+            (filter === 'all' || (filter === 'unresolved' && !tag.peer) ||
+              (filter === 'differences' && (tag.differs || Object.keys(tag.sources).length === 1)) ||
+              ((filter === 'peer1' || filter === 'peer2') && tag.sources[filter] && Object.keys(tag.sources).length === 1)));
+          if (!tags.length) { add(tagList, 'p', 'No tags match this view.'); return; }
+          page = Math.min(page, Math.floor((tags.length - 1) / pageSize));
+          const first = page * pageSize;
+          const end = Math.min(first + pageSize, tags.length);
+          const paging = add(tagList, 'div', '');
+          paging.className = 'workspace-compare-controls';
+          const previous = add(paging, 'button', 'Previous');
+          previous.disabled = page === 0;
+          previous.onclick = () => { page--; drawTags(); };
+          add(paging, 'span', `${first + 1}–${end} of ${tags.length.toLocaleString()}`);
+          const next = add(paging, 'button', 'Next');
+          next.disabled = end === tags.length;
+          next.onclick = () => { page++; drawTags(); };
+          for (const [name, tag] of tags.slice(first, end)) {
+            const only = Object.keys(tag.sources);
+            const stateLabel = only.length === 1 ? `Only on ${peers[only[0]]} · Included`
+              : !tag.differs ? 'Match' : tag.peer ? `Using ${peers[tag.peer]}` : 'Choose a definition';
+            compare(tagList, `${name} · ${stateLabel}`, tag, tag.sources);
+          }
+        };
+        searchInput.oninput = () => { search = searchInput.value; page = 0; drawTags(); };
+        selectFilter.onchange = () => { filter = selectFilter.value; page = 0; drawTags(); };
+        drawTags();
+      }
+      columns.hidden = reviewing;
+      review.hidden = !reviewing;
+      apply.hidden = !reviewing;
+      reviewButton.disabled = unresolved > 0;
+      reviewButton.textContent = reviewing ? 'Back to comparison' : 'Review result';
+      status.textContent = unresolved ? `${unresolved.toLocaleString()} unresolved differences across both peers.`
+        : reviewing ? 'Review what will change on each peer.' : 'The proposed Workspace is ready to review.';
+      apply.disabled = true;
+      if (!reviewing || unresolved) return;
       const proposed = draft.proposal();
       for (const peer of Object.keys(peers)) {
         const changes = add(review, 'details', '');
+        changes.open = true;
         add(changes, 'summary', `${peers[peer]} · ${proposed.review[peer].length} file changes`);
         const list = add(changes, 'ul', '');
         for (const change of proposed.review[peer]) add(list, 'li', change);
       }
       apply.disabled = !pending && !Object.values(proposed.review).some(items => items.length);
-      status.textContent = apply.disabled ? 'Both Workspaces match the proposed configuration.'
-        : 'Review the changes for each peer before applying.';
+      if (apply.disabled) status.textContent = 'Both Workspaces match the proposed configuration.';
     };
-    const usePeer = (key, peer) => {
-      if (pending) return;
-      const group = draft.groups.get(key);
-      group.peer = peer;
-      for (const tag of group.tags.values()) if (tag.sources[peer]) tag.peer = peer;
-      render();
-    };
-    for (const [peer, column] of [['peer1', left], ['peer2', right]]) {
-      add(column, 'h3', peers[peer]);
-      for (const [key, group] of draft.groups) {
-        const source = group.connections[peer];
-        if (!source) continue;
-        const entry = add(column, 'section', '');
-        add(entry, 'h4', group.name);
-        const endpoint = [source.gateway, source.path].filter(Boolean).join(' · ');
-        if (endpoint) add(entry, 'div', endpoint);
-        add(entry, 'div', [...group.tags].filter(([, tag]) => tag.sources[peer]).map(([name]) => name).join(', '));
-        const use = add(entry, 'button', 'Use these settings');
-        use.type = 'button';
-        use.className = 'btn';
-        use.onclick = () => usePeer(key, peer);
-        entry.draggable = true;
-        entry.ondragstart = event => event.dataTransfer.setData('text/plain', JSON.stringify({ key, peer }));
-      }
-    }
-    center.ondragover = event => { if (!pending) event.preventDefault(); };
-    center.ondrop = event => {
-      event.preventDefault();
-      try {
-        const { key, peer } = JSON.parse(event.dataTransfer.getData('text/plain'));
-        if (Object.hasOwn(peers, peer) && draft.groups.get(key)?.connections[peer]) usePeer(key, peer);
-      } catch {}
-    };
+    reviewButton.onclick = () => { reviewing = !reviewing; render(); };
     apply.onclick = async () => {
       apply.disabled = true;
       close.disabled = true;

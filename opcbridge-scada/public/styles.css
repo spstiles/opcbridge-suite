@@ -1270,6 +1270,29 @@ pre.mono { margin: 0; padding: 12px; overflow: auto; }
   border-top: 1px solid var(--border);
 }
 .workspace-setup-columns label { margin-bottom: 8px; }
+.workspace-compare-layout {
+  display: grid;
+  grid-template-columns: minmax(180px, 1fr) minmax(0, 3fr);
+  gap: 12px;
+  margin: 10px 0;
+}
+.workspace-compare-layout[hidden] { display: none; }
+.workspace-compare-connection { display: block; width: 100%; }
+.workspace-compare-connection small { display: block; margin-top: 4px; }
+.workspace-compare-connection[aria-pressed="true"] { border-color: var(--accent); }
+.workspace-compare-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin: 8px 0;
+}
+.workspace-compare-layout details { padding: 7px 0; border-bottom: 1px solid var(--border); }
+.workspace-compare-layout summary { cursor: pointer; }
+.workspace-compare-layout td.workspace-difference { background: rgba(216, 159, 68, .17); }
+@media (max-width: 720px) {
+  .workspace-compare-layout { grid-template-columns: minmax(0, 1fr); }
+}
 .tag-audit-overlay { display: flex; }
 .tag-audit-overlay .tag-audit-modal { width: min(1200px, 96vw); max-width: 96vw; height: 85vh; display: flex; flex-direction: column; }
 .tag-audit-controls { padding: 12px; flex: 0 0 auto; }
