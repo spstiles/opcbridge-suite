@@ -231,14 +231,42 @@ test('redundancy alignment stages the source identity for a same-name destinatio
     getItem: key => drafts.get(key) || null, setItem: (key, value) => drafts.set(key, value)
   };
   f.setLatest(f.catalog);
-  await assert.rejects(f.context.stagePeerConnectionImport(f.catalog, 'remote', 'local', '', true), /same name/);
   f.catalog.target.connections[0].description = f.catalog.source.connections[0].description;
-  await f.context.stagePeerConnectionImport(f.catalog, 'remote', 'local', '', true);
+  await f.context.stagePeerConnectionImport(f.catalog, 'remote', 'local', '');
   const draft = JSON.parse([...drafts.values()][0]);
   assert.equal(draft.connection.id, 'remote');
   assert.equal(draft.targetId, 'local');
   assert.equal(draft.alignIdentity, true);
   assert.ok(draft.tags.every(tag => tag.connection_id === 'remote'));
+});
+
+test('redundant setup combines unique tags and asks which overlapping tag settings to keep', () => {
+  const context = vm.createContext({ MEMORY_CONNECTION_ID: '_memory' });
+  vm.runInContext(app.slice(app.indexOf('function connectionPreviewName('),
+    app.indexOf('function connectionPreviewDiff(')), context);
+  vm.runInContext(app.slice(app.indexOf('function redundantWorkspaceDraft('),
+    app.indexOf('async function openRedundantWorkspaceSetup(')), context);
+  const workspace = (id, scan, name) => ({
+    connections: [{ id, description: 'TestPLC', gateway: '192.0.2.10', __path: `connections/${id}.json` }],
+    tags: [
+      { name: 'TestInt', connection_id: id, source_file: `${id}.json`, scan_ms: scan },
+      { name, connection_id: id, source_file: `${id}.json` }
+    ]
+  });
+  const draft = context.redundantWorkspaceDraft({
+    source_peer: 'peer2', target_peer: 'peer1', source: workspace('second', 4000, 'TestReal'),
+    target: workspace('first', 1000, 'TestDint')
+  });
+  const group = draft.groups.get('testplc');
+  assert.equal(group.peer, 'peer1');
+  assert.equal(group.tags.get('TestInt').peer, '');
+  group.tags.get('TestInt').peer = 'peer2';
+  const { peerChanges } = draft.proposal();
+  const tags = peerChanges.peer1.writes['tags/first.json'];
+  assert.equal(tags.tags.length, 3);
+  assert.equal(tags.tags.find(tag => tag.name === 'TestInt').scan_ms, 4000);
+  assert.deepEqual(peerChanges.peer2.writes['tags/first.json'], tags);
+  assert.ok(peerChanges.peer2.deletions.includes('connections/second.json'));
 });
 
 test('Apply sends the staged destination and its expected saved config even after a peer change', async () => {

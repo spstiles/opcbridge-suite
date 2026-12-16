@@ -4618,6 +4618,19 @@ static void recover_workspace_import(const fs::path &root) {
     fs::remove(journal);
 }
 
+static std::string workspace_saved_reference(const fs::path &root, const std::string &id,
+                                             const std::set<std::string> &excluded) {
+    for (const auto &entry : fs::recursive_directory_iterator(root)) {
+        if (entry.is_symlink() || !entry.is_regular_file()) continue;
+        const auto extension = entry.path().extension();
+        if (extension != ".json" && extension != ".jsonc" && extension != ".screen") continue;
+        const auto relative = entry.path().lexically_relative(root).generic_string();
+        if (excluded.count(relative) || relative.rfind(".workspace-prepared/", 0) == 0) continue;
+        if (read_file_to_string(entry.path().string()).find(id) != std::string::npos) return relative;
+    }
+    return {};
+}
+
 // Strip // and /* */ comments while preserving string literals
 std::string strip_json_comments(const std::string &input) {
     enum class State {
@@ -25181,6 +25194,25 @@ window.addEventListener("load", startAutoRefresh);
                                     return;
                                 }
                             }
+                            if (body.value("reconcile", false)) {
+                                std::set<std::string> workspacePaths;
+                                for (const auto &[path, config] : base.files) workspacePaths.insert(path);
+                                for (const auto &id : baseConnectionIds) {
+                                    if (connectionNames.count(id)) continue;
+                                    const auto reference = workspace_saved_reference(configDir, id, workspacePaths);
+                                    if (!reference.empty()) {
+                                        send(409, {{"ok", false}, {"error",
+                                            "A saved reference still uses a connection being replaced. Review " + reference + "."}});
+                                        return;
+                                    }
+                                    for (const auto &[path, config] : candidate.files) {
+                                        if (config.dump().find(id) == std::string::npos) continue;
+                                        send(409, {{"ok", false}, {"error",
+                                            "The proposed Workspace still references a connection being replaced in " + path + "."}});
+                                        return;
+                                    }
+                                }
+                            }
                             // Validate the same file the runtime will use for each connection.
                             std::map<std::string, std::string> tagFiles;
                             for (const auto &[path, config] : candidate.files) {
@@ -25380,17 +25412,11 @@ window.addEventListener("load", startAutoRefresh);
                                     reply(409, "Identity alignment requires a current destination revision and matching connection names.");
                                     return;
                                 }
-                                for (const auto &entry : fs::recursive_directory_iterator(configDir)) {
-                                    if (!entry.is_regular_file() || entry.is_symlink()) continue;
-                                    const auto extension = entry.path().extension().string();
-                                    if (extension != ".json" && extension != ".jsonc" && extension != ".screen") continue;
-                                    const auto relative = entry.path().lexically_relative(configDir).generic_string();
-                                    if (relative == previousConnectionPath || relative == previousTagPath ||
-                                        relative.rfind(".workspace-prepared/", 0) == 0) continue;
-                                    if (read_file_to_string(entry.path().string()).find(previousId) != std::string::npos) {
-                                        reply(409, "A saved reference still uses the destination connection. Review " + relative + " before aligning it.");
-                                        return;
-                                    }
+                                const auto reference = workspace_saved_reference(configDir, previousId,
+                                    {previousConnectionPath, previousTagPath});
+                                if (!reference.empty()) {
+                                    reply(409, "A saved reference still uses the destination connection. Review " + reference + " before aligning it.");
+                                    return;
                                 }
                                 connectionPath.clear();
                                 tagPath.clear();

@@ -29074,6 +29074,8 @@ async function refreshRedundancyStatus() {
     const { configured, status, services, workspace } = await apiGet('/api/redundancy/status', { timeoutMs: 3000 });
     element.hidden = !configured;
     if (els.overviewWorkspacePreview) els.overviewWorkspacePreview.hidden = !configured || !canEditConfig();
+    const importButton = document.getElementById('overviewWorkspaceImport');
+    if (importButton) importButton.hidden = !configured || !canEditConfig();
     if (!configured) return;
     const summary = status
       ? `Redundancy • Quorum ${status.quorum_ok ? 'confirmed' : 'unconfirmed'} • Active peer ${status.active_node || 'none'} • ${status.detail}`
@@ -30770,7 +30772,11 @@ function connectionImportDraftKey(catalog) {
   return `opcbridge_workspace_import:${catalog.cluster_identity}:${catalog.target_peer}`;
 }
 
-async function stagePeerConnectionImport(catalog, sourceId, targetId, name, alignIdentity = false) {
+function connectionImportMatchesName(incoming, receivingName) {
+  return connectionPreviewName(incoming).toLowerCase() === String(receivingName || '').trim().toLowerCase();
+}
+
+async function stagePeerConnectionImport(catalog, sourceId, targetId, name) {
   const latest = orientConnectionImport(await apiGet('/api/redundancy/workspace-preview', { timeoutMs: 22000 }),
     catalog.target_peer);
   const selection = connectionImportSelection(catalog, sourceId, targetId);
@@ -30779,10 +30785,8 @@ async function stagePeerConnectionImport(catalog, sourceId, targetId, name, alig
     throw new Error('The selected configuration changed. Reopen the preview and review it again.');
   }
   const ids = new Set(latest.target.connections.map(connection => connection.id));
-  if (alignIdentity && targetId && connectionPreviewName(selection.receiving).toLowerCase() !==
-      connectionPreviewName(selection.incoming).toLowerCase()) {
-    throw new Error('Choose the destination connection with the same name to align it.');
-  }
+  const alignIdentity = connectionImportMatchesName(selection.incoming,
+    selection.receiving ? connectionPreviewName(selection.receiving) : name);
   if (alignIdentity && ids.has(sourceId) && targetId !== sourceId) {
     throw new Error('The destination already uses the source connection identity.');
   }
@@ -30852,6 +30856,315 @@ async function applyPeerConnectionImport(catalog, draft) {
   return result;
 }
 
+function redundantWorkspaceDraft(catalog) {
+  const peers = {
+    [catalog.source_peer]: catalog.source,
+    [catalog.target_peer]: catalog.target
+  };
+  const groups = new Map();
+  const owners = new Map();
+  for (const peer of ['peer1', 'peer2']) {
+    for (const connection of peers[peer].connections) {
+      const name = connectionPreviewName(connection);
+      const key = name.toLowerCase();
+      if (!groups.has(key)) groups.set(key, { name, connections: {}, tags: new Map() });
+      const group = groups.get(key);
+      if (group.connections[peer] || (owners.has(connection.id) && owners.get(connection.id) !== key)) {
+        throw new Error(`Resolve the ambiguous connection named ${name} before combining the Workspaces.`);
+      }
+      group.connections[peer] = connection;
+      owners.set(connection.id, key);
+      for (const tag of peers[peer].tags.filter(tag => tag.connection_id === connection.id)) {
+        if (!group.tags.has(tag.name)) group.tags.set(tag.name, { sources: {} });
+        group.tags.get(tag.name).sources[peer] = tag;
+      }
+    }
+  }
+  const clean = ({ __path, __merge_complete, source_file, ...record }) => record;
+  const stable = value => JSON.stringify(value, (_key, entry) =>
+    entry && typeof entry === 'object' && !Array.isArray(entry)
+      ? Object.fromEntries(Object.entries(entry).sort(([a], [b]) => a.localeCompare(b))) : entry);
+  const ids = new Map([...owners].map(([id, key]) => {
+    const connections = groups.get(key).connections;
+    return [id, (connections.peer1 || connections.peer2).id];
+  }));
+  const choose = (item, records, normalize) => {
+    const candidates = Object.keys(records);
+    item.peer = candidates.length === 1 || stable(normalize(records.peer1)) === stable(normalize(records.peer2))
+      ? candidates[0] : '';
+  };
+  const connectionSettings = connection => {
+    const { id, name, description, ...settings } = clean(connection);
+    return settings;
+  };
+  const tagSettings = tag => {
+    const { connection_id, ...settings } = clean(tag);
+    if (ids.has(settings.source_connection_id)) settings.source_connection_id = ids.get(settings.source_connection_id);
+    return settings;
+  };
+  // Memory tags have no connection record, but still belong in both Workspaces.
+  const memoryTags = new Map();
+  for (const peer of ['peer1', 'peer2']) {
+    for (const tag of peers[peer].tags) {
+      if (owners.has(tag.connection_id)) continue;
+      if (tag.connection_id !== MEMORY_CONNECTION_ID) {
+        throw new Error('A peer has tags without a connection. Review Orphaned Tags before combining the Workspaces.');
+      }
+      if (!memoryTags.has(tag.name)) memoryTags.set(tag.name, { sources: {} });
+      memoryTags.get(tag.name).sources[peer] = tag;
+    }
+  }
+  for (const group of groups.values()) {
+    choose(group, group.connections, connectionSettings);
+    for (const tag of group.tags.values()) choose(tag, tag.sources, tagSettings);
+  }
+  for (const tag of memoryTags.values()) choose(tag, tag.sources, tagSettings);
+
+  function proposal() {
+    const writes = {};
+    const labels = new Map();
+    const writeTags = (id, tags, name) => {
+      const path = `tags/${id}.json`;
+      writes[path] = { connection_id: id, tags: [...tags.values()].map(tag => tagSettings(tag.sources[tag.peer])) };
+      labels.set(path, `${name} tags`);
+    };
+    for (const group of groups.values()) {
+      const source = group.connections[group.peer];
+      const id = ids.get(source.id);
+      const path = `connections/${id}.json`;
+      writes[path] = { ...clean(source), id };
+      labels.set(path, group.name);
+      writeTags(id, group.tags, group.name);
+    }
+    if (memoryTags.size) writeTags(MEMORY_CONNECTION_ID, memoryTags, 'Memory');
+    const peerChanges = {};
+    const review = {};
+    for (const [peer, workspace] of Object.entries(peers)) {
+      const saved = new Map();
+      for (const connection of workspace.connections) {
+        saved.set(connection.__path, { value: clean(connection), name: connectionPreviewName(connection) });
+      }
+      for (const tag of workspace.tags) {
+        const path = `tags/${tag.source_file}`;
+        if (!saved.has(path)) saved.set(path, {
+          value: { connection_id: tag.connection_id, tags: [] },
+          name: `${connectionPreviewName(workspace.connections.find(item => item.id === tag.connection_id) || { name: 'Memory' })} tags`
+        });
+        const { connection_id, ...row } = clean(tag);
+        saved.get(path).value.tags.push(row);
+      }
+      const deletions = [...saved.keys()].filter(path => !Object.hasOwn(writes, path));
+      const changed = Object.fromEntries(Object.entries(writes).filter(([path, value]) =>
+        stable(saved.get(path)?.value) !== stable(value)));
+      peerChanges[peer] = { writes: changed, deletions };
+      review[peer] = [
+        ...Object.keys(changed).map(path => `${saved.has(path) ? 'Update' : 'Add'} ${labels.get(path)}`),
+        ...deletions.map(path => `Remove previous ${saved.get(path).name}`)
+      ];
+    }
+    return { peerChanges, review };
+  }
+  return { peers, groups, memoryTags, proposal };
+}
+
+async function openRedundantWorkspaceSetup() {
+  if (!canEditConfig() || document.getElementById('redundantWorkspaceSetup')) return;
+  const overlay = document.createElement('div');
+  overlay.id = 'redundantWorkspaceSetup';
+  overlay.className = 'modal-overlay workspace-connection-preview';
+  overlay.innerHTML = `<section class="modal workspace-tag-information" role="dialog" aria-modal="true" aria-label="Set up redundant Workspace">
+    <div class="modal-titlebar"><div class="modal-title">Set up redundant Workspace</div><button class="btn" data-close>Close</button></div>
+    <div class="workspace-tag-information-body">
+      <p role="status" data-status>Reading both saved Workspaces…</p>
+      <div class="workspace-peer-choices workspace-setup-columns" data-columns></div>
+      <div data-review></div>
+      <button class="btn primary" data-apply disabled>Apply to Both Peers</button>
+    </div>
+  </section>`;
+  document.body.appendChild(overlay);
+  const get = selector => overlay.querySelector(selector);
+  const status = get('[data-status]');
+  const apply = get('[data-apply]');
+  const close = get('[data-close]');
+  close.onclick = () => { overlay.remove(); els.overviewWorkspacePreview?.focus(); };
+  close.focus();
+  const add = (parent, tag, text) => {
+    const node = document.createElement(tag);
+    node.textContent = text;
+    parent.appendChild(node);
+    return node;
+  };
+  try {
+    const catalog = await apiGet('/api/redundancy/workspace-preview', { timeoutMs: 22000 });
+    const { plan: savedPlan } = await apiGet('/api/redundancy/workspace-plan');
+    if (savedPlan?.phase === 'committed') {
+      status.textContent = 'A Workspace change is committed and still needs confirmation from both peers.';
+      apply.textContent = 'Finish Applying';
+      apply.disabled = false;
+      apply.onclick = async () => {
+        apply.disabled = close.disabled = true;
+        try {
+          const result = await apiPostJson('/api/redundancy/workspace-save-apply', {
+            cluster_identity: catalog.cluster_identity, operation_id: savedPlan.operation_id, resume: true
+          }, { timeoutMs: 65000 });
+          if (result.plan?.phase === 'applied') {
+            status.textContent = 'Workspace applied on both peers. Reopen setup to see the result.';
+            return;
+          }
+          status.textContent = 'Still waiting for both peers to confirm.';
+        } catch (error) {
+          status.textContent = error.message;
+        } finally {
+          close.disabled = false;
+          apply.disabled = status.textContent.startsWith('Workspace applied');
+        }
+      };
+      return;
+    }
+    const draft = redundantWorkspaceDraft(catalog);
+    const peers = { peer1: 'Peer 1', peer2: 'Peer 2' };
+    if (Object.values(draft.peers).some(workspace => [...workspace.connections, ...workspace.tags]
+      .some(record => record.__merge_complete !== true))) {
+      throw new Error('A peer has connection or tag settings that this setup cannot copy safely.');
+    }
+    const columns = get('[data-columns]');
+    const left = add(columns, 'section', '');
+    const center = add(columns, 'section', '');
+    const right = add(columns, 'section', '');
+    let pending;
+    const render = () => {
+      center.replaceChildren();
+      add(center, 'h3', 'Redundant Workspace');
+      let conflicts = 0;
+      const select = (parent, item, records, text, describe) => {
+        if (!item.peer) conflicts++;
+        const label = add(parent, 'label', text);
+        const choice = add(label, 'select', '');
+        add(choice, 'option', 'Choose a peer').value = '';
+        for (const peer of Object.keys(records)) {
+          add(choice, 'option', [peers[peer], describe(records[peer])].filter(Boolean).join(' · ')).value = peer;
+        }
+        choice.value = item.peer;
+        choice.disabled = Boolean(pending);
+        choice.onchange = () => { item.peer = choice.value; render(); };
+      };
+      const renderTags = (parent, tags) => {
+        for (const [name, tag] of tags) select(parent, tag, tag.sources, name, row => [
+          row.plc_tag_name || row.source_tag, row.datatype, row.scan_ms == null ? '' : `${row.scan_ms} ms`
+        ].filter(Boolean).join(' · '));
+      };
+      for (const [key, group] of draft.groups) {
+        const section = add(center, 'section', '');
+        section.dataset.connection = key;
+        add(section, 'h4', group.name);
+        const { peer1, peer2 } = group.connections;
+        if (peer1 && peer2 && (peer1.gateway !== peer2.gateway || peer1.path !== peer2.path ||
+            peer1.slot !== peer2.slot || peer1.driver !== peer2.driver)) {
+          add(section, 'p', 'The peers use different endpoints. Review the merged tag list against the endpoint you choose.');
+        }
+        select(section, group, group.connections, 'Connection settings', row => [row.gateway, row.path].filter(Boolean).join(' · '));
+        renderTags(section, group.tags);
+      }
+      if (draft.memoryTags.size) {
+        add(center, 'h4', 'Memory Tags');
+        renderTags(center, draft.memoryTags);
+      }
+      const review = get('[data-review]');
+      review.replaceChildren();
+      if (conflicts) {
+        status.textContent = `Choose settings for ${conflicts} unresolved item(s).`;
+        apply.disabled = true;
+        return;
+      }
+      const proposed = draft.proposal();
+      for (const peer of Object.keys(peers)) {
+        const changes = add(review, 'details', '');
+        add(changes, 'summary', `${peers[peer]} · ${proposed.review[peer].length} file changes`);
+        const list = add(changes, 'ul', '');
+        for (const change of proposed.review[peer]) add(list, 'li', change);
+      }
+      apply.disabled = !pending && !Object.values(proposed.review).some(items => items.length);
+      status.textContent = apply.disabled ? 'Both Workspaces match the proposed configuration.'
+        : 'Review the changes for each peer before applying.';
+    };
+    const usePeer = (key, peer) => {
+      if (pending) return;
+      const group = draft.groups.get(key);
+      group.peer = peer;
+      for (const tag of group.tags.values()) if (tag.sources[peer]) tag.peer = peer;
+      render();
+    };
+    for (const [peer, column] of [['peer1', left], ['peer2', right]]) {
+      add(column, 'h3', peers[peer]);
+      for (const [key, group] of draft.groups) {
+        const source = group.connections[peer];
+        if (!source) continue;
+        const entry = add(column, 'section', '');
+        add(entry, 'h4', group.name);
+        const endpoint = [source.gateway, source.path].filter(Boolean).join(' · ');
+        if (endpoint) add(entry, 'div', endpoint);
+        add(entry, 'div', [...group.tags].filter(([, tag]) => tag.sources[peer]).map(([name]) => name).join(', '));
+        const use = add(entry, 'button', 'Use these settings');
+        use.type = 'button';
+        use.className = 'btn';
+        use.onclick = () => usePeer(key, peer);
+        entry.draggable = true;
+        entry.ondragstart = event => event.dataTransfer.setData('text/plain', JSON.stringify({ key, peer }));
+      }
+    }
+    center.ondragover = event => { if (!pending) event.preventDefault(); };
+    center.ondrop = event => {
+      event.preventDefault();
+      try {
+        const { key, peer } = JSON.parse(event.dataTransfer.getData('text/plain'));
+        if (Object.hasOwn(peers, peer) && draft.groups.get(key)?.connections[peer]) usePeer(key, peer);
+      } catch {}
+    };
+    apply.onclick = async () => {
+      apply.disabled = true;
+      close.disabled = true;
+      try {
+        const resume = Boolean(pending);
+        if (!pending) {
+          const bytes = crypto.getRandomValues(new Uint8Array(16));
+          bytes[6] = (bytes[6] & 15) | 64;
+          bytes[8] = (bytes[8] & 63) | 128;
+          const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+          pending = hex.replace(/^(........)(....)(....)(....)(............)$/, '$1-$2-$3-$4-$5');
+        }
+        render();
+        apply.disabled = true;
+        status.textContent = 'Applying the proposed Workspace on both peers…';
+        const result = await apiPostJson('/api/redundancy/workspace-save-apply', {
+          cluster_identity: catalog.cluster_identity, operation_id: pending, resume,
+          expected_revisions: catalog.applied_revisions, peer_changes: draft.proposal().peerChanges
+        }, { timeoutMs: 65000 });
+        if (result.plan?.phase === 'applied') {
+          status.textContent = 'Workspace applied on both peers.';
+          apply.textContent = 'Applied';
+          return;
+        }
+        apply.textContent = 'Check both peers';
+        status.textContent = Object.entries(result.peers || {}).map(([peer, message]) =>
+          `${peers[peer]} · ${message}`).join('. ') || 'Waiting for both peers to confirm.';
+        apply.disabled = false;
+      } catch (error) {
+        try {
+          const { plan } = await apiGet('/api/redundancy/workspace-plan');
+          if (plan?.operation_id !== pending || plan.phase === 'validated') pending = null;
+        } catch {}
+        render();
+        status.textContent = error.message;
+      } finally {
+        close.disabled = false;
+      }
+    };
+    render();
+  } catch (error) {
+    status.textContent = error.message;
+  }
+}
+
 async function openWorkspaceConnectionPreview() {
   if (!canEditConfig()) return;
   document.getElementById('workspaceConnectionPreviewOverlay')?.remove();
@@ -30873,7 +31186,6 @@ async function openWorkspaceConnectionPreview() {
       <div data-results></div>
       <div data-stage-controls hidden>
         <label data-name-label>New connection name <input type="text" data-name></label>
-        <label><input type="checkbox" data-align> Use the source connection identity for redundancy</label>
         <button type="button" class="btn" data-stage>Stage import</button>
         <p role="status" data-stage-status></p>
       </div>
@@ -30936,7 +31248,7 @@ async function openWorkspaceConnectionPreview() {
       summary.textContent = `Staged for ${label(peer)}: ${draft.connection.description} (${draft.tags.length} tags)`;
       const note = document.createElement('p');
       note.textContent = draft.selection
-        ? `This import will change only ${label(peer)}.${draft.alignIdentity ? ' OPCBridge will check for saved references to the old connection before aligning it.' : ''}`
+        ? `This import will change only ${label(peer)}.${draft.alignIdentity ? ' OPCBridge checks saved references before replacing a connection used on this peer.' : ''}`
         : 'This draft predates Apply. Discard it and stage a new preview.';
       const discard = document.createElement('button');
       discard.type = 'button';
@@ -30977,6 +31289,18 @@ async function openWorkspaceConnectionPreview() {
       if (peer === openPeer) apply.focus();
     }
   };
+  const suggestDestination = () => {
+    const source = catalog.source.connections.find(connection => connection.id === sourceSelect.value);
+    const match = source && catalog.target.connections.find(connection => ethernetIp(connection) &&
+      connectionImportMatchesName(source, connectionPreviewName(connection)));
+    targetSelect.value = match?.id || '';
+  };
+  const resetPreview = () => {
+    stageControls.hidden = true;
+    results.replaceChildren();
+    status.textContent = run.disabled ? 'The selected source has no saved Allen-Bradley EtherNet/IP connections.'
+      : 'Choose a source and destination, then preview the changes.';
+  };
   const renderDirection = () => {
     catalog = orientConnectionImport(originalCatalog, direction.value);
     get('[data-source-label]').textContent = `Source · ${label(catalog.source_peer)}`;
@@ -30985,25 +31309,24 @@ async function openWorkspaceConnectionPreview() {
     targetSelect.replaceChildren();
     catalog.source.connections.filter(ethernetIp).forEach(connection =>
       addOption(sourceSelect, connection.id, connectionLabel(catalog.source, connection)));
-    addOption(targetSelect, '', 'Add a separate connection');
+    addOption(targetSelect, '', 'Create a connection');
     catalog.target.connections.filter(ethernetIp).forEach(connection =>
       addOption(targetSelect, connection.id, `Replace ${connectionLabel(catalog.target, connection)}`));
     sourceSelect.selectedIndex = sourceSelect.options.length ? 0 : -1;
-    const selectedSource = catalog.source.connections.find(connection => connection.id === sourceSelect.value);
-    const match = selectedSource && catalog.target.connections.find(connection => ethernetIp(connection) &&
-      connectionPreviewName(connection).toLowerCase() === connectionPreviewName(selectedSource).toLowerCase());
-    targetSelect.value = match?.id || '';
+    suggestDestination();
     run.disabled = !sourceSelect.options.length;
-    stageControls.hidden = true;
-    results.replaceChildren();
-    status.textContent = run.disabled ? 'The selected source has no saved Allen-Bradley EtherNet/IP connections.'
-      : 'Choose a source and destination, then preview the changes.';
+    resetPreview();
   };
   try {
     originalCatalog = await apiGet('/api/redundancy/workspace-preview', { timeoutMs: 22000 });
     addOption(direction, originalCatalog.target_peer, `${label(originalCatalog.source_peer)} → ${label(originalCatalog.target_peer)}`);
     addOption(direction, originalCatalog.source_peer, `${label(originalCatalog.target_peer)} → ${label(originalCatalog.source_peer)}`);
     direction.addEventListener('change', renderDirection);
+    sourceSelect.addEventListener('change', () => {
+      suggestDestination();
+      resetPreview();
+    });
+    targetSelect.addEventListener('change', resetPreview);
     get('[data-controls]').hidden = false;
     renderDirection();
     renderPeerDrafts();
@@ -31064,7 +31387,15 @@ async function openWorkspaceConnectionPreview() {
       const before = preview.receiving;
       const after = preview.incoming;
       append(results, 'p', `Copy ${connectionPreviewName(after)} from ${label(catalog.source_peer)} to ${label(catalog.target_peer)} · ${endpoint(after)}`);
-      if (before) append(results, 'p', `Replacing ${connectionPreviewName(before)} · ${endpoint(before)}. The destination identity would be kept.`);
+      if (before) {
+        const name = connectionPreviewName(before);
+        append(results, 'p', `Replacing ${name} · ${endpoint(before)}.`);
+        if (connectionImportMatchesName(after, name)) {
+          append(results, 'p', `Both peers will use the same ${name} connection for redundancy.`);
+        }
+      } else {
+        append(results, 'p', 'Keep the source name to share this connection across both peers. Enter a different name to create a separate connection.');
+      }
       if (preview.settingsChanged) append(results, 'p', 'Connection settings differ. Review retained tags as well as changed tags.');
       const table = append(results, 'table', '');
       table.className = 'table';
@@ -31104,14 +31435,16 @@ async function openWorkspaceConnectionPreview() {
     stageStatus.textContent = 'Checking the saved configuration before staging…';
     let staged = false;
     try {
-      const alignIdentity = get('[data-align]').checked;
+      const selection = connectionImportSelection(catalog, sourceSelect.value, targetSelect.value);
+      const alignIdentity = connectionImportMatchesName(selection.incoming,
+        selection.receiving ? connectionPreviewName(selection.receiving) : importName.value);
       if (!alignIdentity && catalog.target_peer === originalCatalog.target_peer && window.location.hostname === catalog.target_host) {
         await stageWorkspaceConnectionImport(catalog, sourceSelect.value, targetSelect.value, importName.value);
         staging = false;
         close();
         setTab('workspace');
       } else {
-        await stagePeerConnectionImport(catalog, sourceSelect.value, targetSelect.value, importName.value, alignIdentity);
+        await stagePeerConnectionImport(catalog, sourceSelect.value, targetSelect.value, importName.value);
         staged = true;
         stageStatus.textContent = `Import staged for ${label(catalog.target_peer)} in this browser.`;
         renderPeerDrafts(catalog.target_peer);
@@ -31134,7 +31467,8 @@ async function openWorkspaceConnectionPreview() {
   }
 }
 
-els.overviewWorkspacePreview?.addEventListener('click', openWorkspaceConnectionPreview);
+document.getElementById('overviewWorkspaceImport')?.addEventListener('click', openWorkspaceConnectionPreview);
+els.overviewWorkspacePreview?.addEventListener('click', openRedundantWorkspaceSetup);
 
 async function main() {
   wireThemeUi();

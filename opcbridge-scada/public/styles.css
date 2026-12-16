@@ -1258,6 +1258,18 @@ pre.mono { margin: 0; padding: 12px; overflow: auto; }
   min-width: 0;
 }
 .workspace-peer-choices select { width: 100%; }
+.workspace-setup-columns > section {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 10px;
+}
+.workspace-setup-columns > section > section + section {
+  margin-top: 12px;
+  border-top: 1px solid var(--border);
+}
+.workspace-setup-columns label { margin-bottom: 8px; }
 .tag-audit-overlay { display: flex; }
 .tag-audit-overlay .tag-audit-modal { width: min(1200px, 96vw); max-width: 96vw; height: 85vh; display: flex; flex-direction: column; }
 .tag-audit-controls { padding: 12px; flex: 0 0 auto; }

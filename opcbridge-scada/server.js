@@ -3973,12 +3973,14 @@ const server = http.createServer(async (req, res) => {
           }
         }
         const results = await Promise.all(peers.map(async peer => {
+          const proposal = coordinated && body.peer_changes ? body.peer_changes[peer] : body;
           const result = await relay('POST', '/workspace-prepare', {
               target_peer: peer,
               cluster_identity: body.cluster_identity,
               expected_revision: body.expected_revisions[peer],
-              writes: body.writes,
-              deletions: body.deletions,
+              writes: proposal?.writes,
+              deletions: proposal?.deletions,
+              ...(coordinated && body.peer_changes ? { reconcile: true } : {}),
               ...(recordPlan ? { operation_id: body.operation_id } : {})
             });
           return [peer, result];
