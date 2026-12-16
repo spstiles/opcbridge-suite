@@ -234,6 +234,7 @@ test('Apply sends the staged destination and its expected saved config even afte
   const draft = JSON.parse([...drafts.values()][0]);
   const changedServingPeer = {
     ...f.catalog, source_peer: 'peer2', target_peer: 'peer1',
+    applied_revisions: { peer1: '1'.repeat(64), peer2: '2'.repeat(64) },
     source: f.catalog.target, target: f.catalog.source, instance: 'after-failover'
   };
   f.setLatest(changedServingPeer);
@@ -242,6 +243,8 @@ test('Apply sends the staged destination and its expected saved config even afte
     submitted++;
     assert.equal(url, '/api/redundancy/workspace-apply');
     assert.equal(body.target_peer, 'peer2');
+    assert.equal(body.expected_revision, '2'.repeat(64));
+    assert.equal(body.expected_connection_path, f.catalog.target.connections[0].__path);
     assert.equal(body.expected_connection.id, 'local');
     assert.equal(body.expected_connection.__path, undefined);
     assert.equal(body.expected_tags[0].name, 'Old');

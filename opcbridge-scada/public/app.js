@@ -30807,6 +30807,8 @@ async function applyPeerConnectionImport(catalog, draft) {
   const savedTags = receivingTags.map(({ connection_id, source_file, __merge_complete, ...tag }) => tag);
   return apiPostJson('/api/redundancy/workspace-apply', {
     cluster_identity: catalog.cluster_identity, target_peer: catalog.target_peer,
+    expected_revision: latest.applied_revisions?.[catalog.target_peer],
+    expected_connection_path: receiving?.__path,
     expected_connection: savedConnection, expected_tags: savedTags,
     connection: draft.connection, tags: draft.tags
   }, { timeoutMs: 50000 });

@@ -25278,6 +25278,8 @@ window.addEventListener("load", startAutoRefresh);
                             }
                             const auto expectedConnection = body.at("expected_connection");
                             const auto expectedTags = body.at("expected_tags");
+                            const auto expectedRevision = body.value("expected_revision", std::string{});
+                            const auto expectedConnectionPath = body.value("expected_connection_path", std::string{});
                             const auto tags = body.at("tags");
                             auto indexTags = [](const json &rows) {
                                 if (!rows.is_array()) throw std::invalid_argument("Invalid tag list.");
@@ -25341,7 +25343,19 @@ window.addEventListener("load", startAutoRefresh);
                                     currentTags = record.at("tags");
                                 }
                             }
-                            if (currentConnection != expectedConnection || indexTags(currentTags) != expectedIndex ||
+                            if (!expectedRevision.empty() &&
+                                expectedRevision != runtimeConfigState.appliedDigest(RedundancySessions::digest)) {
+                                reply(409, "The destination Workspace revision changed during Apply. Preview and stage the import again.");
+                                return;
+                            }
+                            if (!expectedConnectionPath.empty() && connectionPath != expectedConnectionPath) {
+                                reply(409, "The previewed connection file is outside the destination's applied Workspace or has moved.");
+                                return;
+                            }
+                            const bool destinationMatches = expectedRevision.empty()
+                                ? currentConnection == expectedConnection && indexTags(currentTags) == expectedIndex
+                                : currentConnection.is_null() == expectedConnection.is_null();
+                            if (!destinationMatches ||
                                 (!currentConnection.is_null() && currentConnection.value("driver", "ab_eip") != "ab_eip")) {
                                 reply(409, "The saved destination changed. Preview and stage the import again.");
                                 return;
