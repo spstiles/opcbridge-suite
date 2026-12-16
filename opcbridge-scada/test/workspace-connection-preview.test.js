@@ -222,6 +222,25 @@ test('a shared-IP import keeps its selected destination after the serving peer c
   await assert.rejects(f.context.stagePeerConnectionImport(f.catalog, 'remote', 'local', ''), /existing staged import/);
 });
 
+test('redundancy alignment stages the source identity for a same-name destination', async () => {
+  const f = draftFixture();
+  f.catalog.cluster_identity = 'a'.repeat(64);
+  f.catalog.source_peer = 'peer1';
+  const drafts = new Map();
+  f.window.localStorage = {
+    getItem: key => drafts.get(key) || null, setItem: (key, value) => drafts.set(key, value)
+  };
+  f.setLatest(f.catalog);
+  await assert.rejects(f.context.stagePeerConnectionImport(f.catalog, 'remote', 'local', '', true), /same name/);
+  f.catalog.target.connections[0].description = f.catalog.source.connections[0].description;
+  await f.context.stagePeerConnectionImport(f.catalog, 'remote', 'local', '', true);
+  const draft = JSON.parse([...drafts.values()][0]);
+  assert.equal(draft.connection.id, 'remote');
+  assert.equal(draft.targetId, 'local');
+  assert.equal(draft.alignIdentity, true);
+  assert.ok(draft.tags.every(tag => tag.connection_id === 'remote'));
+});
+
 test('Apply sends the staged destination and its expected saved config even after a peer change', async () => {
   const f = draftFixture();
   f.catalog.cluster_identity = 'a'.repeat(64);

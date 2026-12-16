@@ -30770,7 +30770,7 @@ function connectionImportDraftKey(catalog) {
   return `opcbridge_workspace_import:${catalog.cluster_identity}:${catalog.target_peer}`;
 }
 
-async function stagePeerConnectionImport(catalog, sourceId, targetId, name) {
+async function stagePeerConnectionImport(catalog, sourceId, targetId, name, alignIdentity = false) {
   const latest = orientConnectionImport(await apiGet('/api/redundancy/workspace-preview', { timeoutMs: 22000 }),
     catalog.target_peer);
   const selection = connectionImportSelection(catalog, sourceId, targetId);
@@ -30779,7 +30779,15 @@ async function stagePeerConnectionImport(catalog, sourceId, targetId, name) {
     throw new Error('The selected configuration changed. Reopen the preview and review it again.');
   }
   const ids = new Set(latest.target.connections.map(connection => connection.id));
-  const draft = connectionImportDraft(selection, targetId || opaqueObjectId('connection', ids), name);
+  if (alignIdentity && targetId && connectionPreviewName(selection.receiving).toLowerCase() !==
+      connectionPreviewName(selection.incoming).toLowerCase()) {
+    throw new Error('Choose the destination connection with the same name to align it.');
+  }
+  if (alignIdentity && ids.has(sourceId) && targetId !== sourceId) {
+    throw new Error('The destination already uses the source connection identity.');
+  }
+  const draft = connectionImportDraft(selection,
+    alignIdentity ? sourceId : targetId || opaqueObjectId('connection', ids), name);
   if (!targetId && latest.target.connections.some(connection =>
     connectionPreviewName(connection).toLowerCase() === draft.connection.description.toLowerCase())) {
     throw new Error('Choose a unique connection name on the destination.');
@@ -30787,7 +30795,7 @@ async function stagePeerConnectionImport(catalog, sourceId, targetId, name) {
   const key = connectionImportDraftKey(catalog);
   if (window.localStorage.getItem(key)) throw new Error('Discard the existing staged import on that peer before staging another.');
   window.localStorage.setItem(key, JSON.stringify({
-    ...draft, sourcePeer: catalog.source_peer, sourceId, targetId, selection
+    ...draft, sourcePeer: catalog.source_peer, sourceId, targetId, selection, alignIdentity
   }));
 }
 
@@ -30807,10 +30815,18 @@ async function applyPeerConnectionImport(catalog, draft) {
   }
   const savedTags = receivingTags.map(({ connection_id, source_file, __merge_complete, ...tag }) => tag);
   const incoming = connectionImportDraft(draft.selection, draft.connection.id, draft.connection.description);
+  if (draft.alignIdentity) {
+    const { __path, __merge_complete, ...sourceConnection } = draft.selection.incoming;
+    incoming.connection = sourceConnection;
+    const sourceOrder = new Map(latest.source.tags.filter(tag => tag.connection_id === draft.sourceId)
+      .map((tag, index) => [tag.name, index]));
+    incoming.tags.sort((left, right) => sourceOrder.get(left.name) - sourceOrder.get(right.name));
+  }
   const result = await apiPostJson('/api/redundancy/workspace-apply', {
     cluster_identity: catalog.cluster_identity, target_peer: catalog.target_peer,
     expected_revision: latest.applied_revisions?.[catalog.target_peer],
     expected_connection_path: receiving?.__path,
+    ...(draft.alignIdentity ? { align_identity: true } : {}),
     expected_connection: savedConnection, expected_tags: savedTags,
     connection: incoming.connection, tags: incoming.tags
   }, { timeoutMs: 50000 });
@@ -30857,6 +30873,7 @@ async function openWorkspaceConnectionPreview() {
       <div data-results></div>
       <div data-stage-controls hidden>
         <label data-name-label>New connection name <input type="text" data-name></label>
+        <label><input type="checkbox" data-align> Use the source connection identity for redundancy</label>
         <button type="button" class="btn" data-stage>Stage import</button>
         <p role="status" data-stage-status></p>
       </div>
@@ -30919,7 +30936,7 @@ async function openWorkspaceConnectionPreview() {
       summary.textContent = `Staged for ${label(peer)}: ${draft.connection.description} (${draft.tags.length} tags)`;
       const note = document.createElement('p');
       note.textContent = draft.selection
-        ? `This import will change only ${label(peer)}.`
+        ? `This import will change only ${label(peer)}.${draft.alignIdentity ? ' OPCBridge will check for saved references to the old connection before aligning it.' : ''}`
         : 'This draft predates Apply. Discard it and stage a new preview.';
       const discard = document.createElement('button');
       discard.type = 'button';
@@ -30972,7 +30989,10 @@ async function openWorkspaceConnectionPreview() {
     catalog.target.connections.filter(ethernetIp).forEach(connection =>
       addOption(targetSelect, connection.id, `Replace ${connectionLabel(catalog.target, connection)}`));
     sourceSelect.selectedIndex = sourceSelect.options.length ? 0 : -1;
-    targetSelect.selectedIndex = 0;
+    const selectedSource = catalog.source.connections.find(connection => connection.id === sourceSelect.value);
+    const match = selectedSource && catalog.target.connections.find(connection => ethernetIp(connection) &&
+      connectionPreviewName(connection).toLowerCase() === connectionPreviewName(selectedSource).toLowerCase());
+    targetSelect.value = match?.id || '';
     run.disabled = !sourceSelect.options.length;
     stageControls.hidden = true;
     results.replaceChildren();
@@ -31084,13 +31104,14 @@ async function openWorkspaceConnectionPreview() {
     stageStatus.textContent = 'Checking the saved configuration before staging…';
     let staged = false;
     try {
-      if (catalog.target_peer === originalCatalog.target_peer && window.location.hostname === catalog.target_host) {
+      const alignIdentity = get('[data-align]').checked;
+      if (!alignIdentity && catalog.target_peer === originalCatalog.target_peer && window.location.hostname === catalog.target_host) {
         await stageWorkspaceConnectionImport(catalog, sourceSelect.value, targetSelect.value, importName.value);
         staging = false;
         close();
         setTab('workspace');
       } else {
-        await stagePeerConnectionImport(catalog, sourceSelect.value, targetSelect.value, importName.value);
+        await stagePeerConnectionImport(catalog, sourceSelect.value, targetSelect.value, importName.value, alignIdentity);
         staged = true;
         stageStatus.textContent = `Import staged for ${label(catalog.target_peer)} in this browser.`;
         renderPeerDrafts(catalog.target_peer);

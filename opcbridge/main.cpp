@@ -4604,7 +4604,8 @@ static void recover_workspace_import(const fs::path &root) {
     const auto journal = root / ".workspace-import-rollback.json";
     if (!fs::exists(journal)) return;
     const auto files = json::parse(read_file_to_string(journal.string()));
-    if (!files.is_object() || files.size() != 2) throw std::runtime_error("Invalid Workspace import rollback record.");
+    if (!files.is_object() || files.empty() || files.size() > 4)
+        throw std::runtime_error("Invalid Workspace import rollback record.");
     for (const auto &[relative, original] : files.items()) {
         const auto kind = classify_config_path(relative);
         const auto file = root / relative;
@@ -25271,12 +25272,16 @@ window.addEventListener("load", startAutoRefresh);
                             const auto id = connection.at("id").get<std::string>();
                             if (!std::regex_match(id, std::regex("[a-zA-Z0-9_-]{1,128}")) ||
                                 connection.value("driver", "ab_eip") != "ab_eip" ||
-                                connection.value("description", std::string{}).empty() ||
+                                connection.value("description", connection.value("name", std::string{})).empty() ||
                                 connection.value("gateway", std::string{}).empty()) {
                                 reply(400, "Expected a named Allen-Bradley EtherNet/IP connection with a gateway.");
                                 return;
                             }
                             const auto expectedConnection = body.at("expected_connection");
+                            const bool alignIdentity = body.value("align_identity", false);
+                            const auto previousId = alignIdentity && expectedConnection.is_object()
+                                ? expectedConnection.at("id").get<std::string>() : id;
+                            const bool replacingIdentity = previousId != id;
                             const auto expectedTags = body.at("expected_tags");
                             const auto expectedRevision = body.value("expected_revision", std::string{});
                             const auto expectedConnectionPath = body.value("expected_connection_path", std::string{});
@@ -25297,7 +25302,8 @@ window.addEventListener("load", startAutoRefresh);
                             const auto incomingIndex = indexTags(tags);
                             const json tagFile{{"connection_id", id}, {"tags", json::array()}};
                             auto nextTags = tagFile;
-                            for (const auto &tag : incomingIndex) {
+                            for (const auto &row : tags) {
+                                const auto &tag = incomingIndex.at(row.at("name").get<std::string>());
                                 if (!is_supported_datatype(normalize_config_datatype(tag.value("datatype", std::string{}))) ||
                                     (tag.value("plc_tag_name", std::string{}).empty() &&
                                      tag.value("source_tag", std::string{}).empty() &&
@@ -25331,12 +25337,17 @@ window.addEventListener("load", startAutoRefresh);
                             json currentConnection = nullptr;
                             json currentTags = json::array();
                             for (const auto &[path, record] : saved.files) {
-                                if (path.rfind("connections/", 0) == 0 && record.value("id", std::string{}) == id) {
+                                if (replacingIdentity &&
+                                    ((path.rfind("connections/", 0) == 0 && record.value("id", std::string{}) == id) ||
+                                     (path.rfind("tags/", 0) == 0 && record.value("connection_id", std::string{}) == id))) {
+                                    throw std::invalid_argument("The source connection identity is already used on the destination.");
+                                }
+                                if (path.rfind("connections/", 0) == 0 && record.value("id", std::string{}) == previousId) {
                                     if (!connectionPath.empty()) throw std::invalid_argument("The destination connection ID is ambiguous.");
                                     connectionPath = path;
                                     currentConnection = record;
                                 }
-                                if (path.rfind("tags/", 0) == 0 && record.value("connection_id", std::string{}) == id) {
+                                if (path.rfind("tags/", 0) == 0 && record.value("connection_id", std::string{}) == previousId) {
                                     if (!tagPath.empty() || record.size() != 2)
                                         throw std::invalid_argument("The destination tag file needs manual review.");
                                     tagPath = path;
@@ -25360,9 +25371,42 @@ window.addEventListener("load", startAutoRefresh);
                                 reply(409, "The saved destination changed. Preview and stage the import again.");
                                 return;
                             }
+                            const auto previousConnectionPath = connectionPath;
+                            const auto previousTagPath = tagPath;
+                            if (replacingIdentity) {
+                                if (currentConnection.is_null() || expectedRevision.empty() ||
+                                    to_lower_copy(parse_connection_config(currentConnection, connectionPath).name) !=
+                                    to_lower_copy(parse_connection_config(connection, connectionPath).name)) {
+                                    reply(409, "Identity alignment requires a current destination revision and matching connection names.");
+                                    return;
+                                }
+                                for (const auto &entry : fs::recursive_directory_iterator(configDir)) {
+                                    if (!entry.is_regular_file() || entry.is_symlink()) continue;
+                                    const auto extension = entry.path().extension().string();
+                                    if (extension != ".json" && extension != ".jsonc" && extension != ".screen") continue;
+                                    const auto relative = entry.path().lexically_relative(configDir).generic_string();
+                                    if (relative == previousConnectionPath || relative == previousTagPath ||
+                                        relative.rfind(".workspace-prepared/", 0) == 0) continue;
+                                    if (read_file_to_string(entry.path().string()).find(previousId) != std::string::npos) {
+                                        reply(409, "A saved reference still uses the destination connection. Review " + relative + " before aligning it.");
+                                        return;
+                                    }
+                                }
+                                connectionPath.clear();
+                                tagPath.clear();
+                            }
                             if (connectionPath.empty()) connectionPath = "connections/" + id + ".json";
                             if (tagPath.empty()) tagPath = "tags/" + id + ".json";
-                            for (const auto &relative : {connectionPath, tagPath}) {
+                            std::set<std::string> touchedPaths{connectionPath, tagPath};
+                            if (replacingIdentity) {
+                                if (saved.files.count(connectionPath) || saved.files.count(tagPath)) {
+                                    reply(409, "The destination filenames are already in use.");
+                                    return;
+                                }
+                                touchedPaths.insert(previousConnectionPath);
+                                if (!previousTagPath.empty()) touchedPaths.insert(previousTagPath);
+                            }
+                            for (const auto &relative : touchedPaths) {
                                 const auto full = fs::path(configDir) / relative;
                                 if (fs::is_symlink(full) || (fs::exists(full) && !saved.files.count(relative))) {
                                     reply(409, "A destination file cannot be replaced safely.");
@@ -25376,13 +25420,17 @@ window.addEventListener("load", startAutoRefresh);
                                 return;
                             }
                             const auto nameConflict = connection_name_conflict(
-                                connection, fs::path(configDir), fs::path(connectionPath),
+                                connection, fs::path(configDir), fs::path(replacingIdentity ? previousConnectionPath : connectionPath),
                                 [](const std::string &path) { return load_json_with_comments(path); });
                             if (!nameConflict.empty()) { reply(409, nameConflict); return; }
 
                             const auto connectionFile = (fs::path(configDir) / connectionPath).string();
                             const auto tagsFile = (fs::path(configDir) / tagPath).string();
                             auto expectedApplied = saved;
+                            if (replacingIdentity) {
+                                expectedApplied.files.erase(previousConnectionPath);
+                                expectedApplied.files.erase(previousTagPath);
+                            }
                             expectedApplied.files[connectionPath] = connection;
                             expectedApplied.files[tagPath] = nextTags;
                             const auto journal = fs::path(configDir) / ".workspace-import-rollback.json";
@@ -25393,12 +25441,18 @@ window.addEventListener("load", startAutoRefresh);
                             const auto original = [&](const std::string &relative, const std::string &file) -> json {
                                 return saved.files.count(relative) ? json(read_file_to_string(file)) : json(nullptr);
                             };
-                            const json originals{{connectionPath, original(connectionPath, connectionFile)},
-                                                 {tagPath, original(tagPath, tagsFile)}};
+                            json originals = json::object();
+                            for (const auto &relative : touchedPaths) {
+                                originals[relative] = original(relative, (fs::path(configDir) / relative).string());
+                            }
                             write_string_to_file_atomic(journal.string(), originals.dump());
                             try {
                                 write_string_to_file_atomic(connectionFile, connection.dump(2) + "\n");
                                 write_string_to_file_atomic(tagsFile, nextTags.dump(2) + "\n");
+                                if (replacingIdentity) {
+                                    fs::remove(fs::path(configDir) / previousConnectionPath);
+                                    if (!previousTagPath.empty()) fs::remove(fs::path(configDir) / previousTagPath);
+                                }
                                 fs::remove(journal);
                             } catch (...) {
                                 try {
