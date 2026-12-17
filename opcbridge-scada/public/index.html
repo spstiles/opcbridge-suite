@@ -243,6 +243,11 @@
         <div class="card-title">Redundancy</div>
         <div class="card-body">
           <p class="small" id="configureRedundancyStatus" role="status">Loading redundancy status…</p>
+          <p class="hint" id="configureRedundancyWitnessNote" hidden>
+            A third machine is needed for quorum. On a dedicated Linux witness, run
+            <code>sudo ./install_witness.sh</code> from the OPCBridge checkout. The normal
+            OPCBridge core install already includes the quorum services.
+          </p>
           <div class="row-actions">
             <button type="button" class="btn primary" id="configureRedundancyStart" hidden>Set up redundancy</button>
             <button type="button" class="btn primary" id="configureWorkspaceSetup" hidden>Set up redundant Workspace</button>

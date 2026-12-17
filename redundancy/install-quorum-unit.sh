@@ -1,4 +1,58 @@
 # Shared by the suite installer and the witness-only installer.
+install_quorum_dependencies() {
+  local instance="$1" install_packages="$2" pair command package state
+  local -a packages=()
+  local masked_here=0 result=0
+
+  if ! PATH=/usr/local/bin:/usr/sbin:/usr/bin:/bin command -v etcd >/dev/null; then
+    packages+=(etcd-server)
+  fi
+  if [[ "$instance" == peer ]]; then
+    for pair in etcdctl:etcd-client ip:iproute2 arping:iputils-arping python3:python3; do
+      command="${pair%%:*}"
+      package="${pair#*:}"
+      if ! PATH=/usr/local/bin:/usr/sbin:/usr/bin:/bin command -v "$command" >/dev/null; then
+        packages+=("$package")
+      fi
+    done
+  fi
+  if [[ "${#packages[@]}" -eq 0 ]]; then return 0; fi
+
+  if ! command -v apt-get >/dev/null; then
+    printf 'Could not install the quorum dependencies automatically: %s\n' "${packages[*]}" >&2
+    return 1
+  fi
+
+  if [[ "${packages[0]}" == etcd-server ]]; then
+    # The distribution service has standalone defaults. Keep it from starting
+    # during package installation. OPCBridge starts its own enrolled unit.
+    if systemctl is-active --quiet etcd.service; then
+      echo 'An existing etcd service is active. Resolve its executable path before installing quorum dependencies.' >&2
+      return 1
+    fi
+    state="$(systemctl is-enabled etcd.service 2>/dev/null || true)"
+    case "$state" in
+      masked|masked-runtime) ;;
+      *)
+        systemctl mask --runtime etcd.service || return 1
+        masked_here=1
+        ;;
+    esac
+  fi
+
+  "$install_packages" "${packages[@]}" || result=$?
+  if [[ "$masked_here" -eq 1 ]]; then
+    # Leave existing administrator-managed enablement alone.
+    if [[ -z "$state" || "$state" == not-found || "$state" == disabled ]]; then
+      if PATH=/usr/local/bin:/usr/sbin:/usr/bin:/bin command -v etcd >/dev/null; then
+        systemctl disable etcd.service || return 1
+      fi
+    fi
+    systemctl unmask --runtime etcd.service || return 1
+  fi
+  return "$result"
+}
+
 install_quorum_unit() {
   local instance="$1"
   local source_dir="$2"

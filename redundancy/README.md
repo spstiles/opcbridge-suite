@@ -5,10 +5,10 @@
 The suite installer registers `opcbridge-quorum@peer.service` whenever
 it installs the OPCBridge component on a systemd host. On a separate
 Linux witness, run `sudo ./install_witness.sh` from the checkout to register
-`opcbridge-quorum@witness.service`. The witness installer installs only the
-quorum unit and its service account. Both units run etcd directly and use
-the same etcd release. Put its executable in `/usr/local/bin` or `/usr/bin`
-before enrolling any of the three machines.
+`opcbridge-quorum@witness.service`. The witness installer sets up the quorum
+unit, service account, and dependencies. The installers reuse existing quorum
+executables or install missing dependencies from apt when available.
+Use matching etcd releases on the two peers and witness.
 
 The installers leave both instances inactive on a fresh install. The
 instances expect an enrolled, TLS-configured `etcd.json` in

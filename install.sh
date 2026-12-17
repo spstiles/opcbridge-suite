@@ -439,7 +439,7 @@ APT_UPDATED=0
 apt_update_once() {
   [[ "$APT_UPDATED" == "1" ]] && return 0
   export DEBIAN_FRONTEND=noninteractive
-  apt-get update
+  apt-get update || return
   APT_UPDATED=1
 }
 
@@ -448,7 +448,7 @@ apt_install() {
     return 0
   fi
   export DEBIAN_FRONTEND=noninteractive
-  apt_update_once
+  apt_update_once || return
   apt-get install -y --no-install-recommends "$@"
 }
 
@@ -985,8 +985,14 @@ fix_config_permissions() {
   # The services run as $SERVICE_USER. They must be able to write config files
   # (connections, tags, alarms, admin_auth.json, etc). Keep secrets file locked down.
   chgrp -R "$SERVICE_GROUP" "$CONFIG_ROOT" 2>/dev/null || true
-  find "$CONFIG_ROOT" -type d -exec chmod 770 {} + 2>/dev/null || true
-  find "$CONFIG_ROOT" -type f -exec chmod 660 {} + 2>/dev/null || true
+  local prepared_root="$CONFIG_ROOT/.workspace-prepared"
+  find "$CONFIG_ROOT" -path "$prepared_root" -prune -o -type d -exec chmod 770 {} + 2>/dev/null || true
+  find "$CONFIG_ROOT" -path "$prepared_root" -prune -o -type f -exec chmod 660 {} + 2>/dev/null || true
+  # Repair private state whose modes were changed by an earlier install.
+  if [[ -d "$prepared_root" && ! -L "$prepared_root" ]]; then
+    find "$prepared_root" -maxdepth 1 -type d -exec chmod 0700 {} +
+    find "$prepared_root" -maxdepth 1 -type f -exec chmod 0600 {} +
+  fi
 
   # OPC UA application private keys are service credentials. Keep them
   # owner-only even though the broader config tree is group-writable.
@@ -2343,6 +2349,13 @@ main() {
   if ! prompt_yn "Proceed?" y; then
     echo "Canceled."
     exit 0
+  fi
+
+  if printf '%s\n' "${COMPONENTS[@]}" | grep -qx 'opcbridge' && have_cmd systemctl; then
+    source "$ROOT_DIR/redundancy/install-quorum-unit.sh"
+    if ! install_quorum_dependencies peer apt_install; then
+      echo 'Redundancy dependencies are unavailable. Continuing with the standalone OPCBridge installation.' >&2
+    fi
   fi
 
   ensure_user

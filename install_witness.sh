@@ -3,7 +3,7 @@ set -euo pipefail
 
 usage() {
   echo 'Usage: sudo ./install_witness.sh'
-  echo 'Installs the Linux OPCBridge witness unit. Requires systemd and etcd.'
+  echo 'Installs the Linux OPCBridge witness unit and its quorum dependency. Requires systemd.'
 }
 
 case "${1:-}" in
@@ -21,13 +21,13 @@ if ! command -v systemctl >/dev/null; then
   echo 'The witness installer requires systemd.' >&2
   exit 1
 fi
-if ! PATH=/usr/local/bin:/usr/bin:/bin command -v etcd >/dev/null; then
-  echo 'Install the matching etcd release in /usr/local/bin or /usr/bin first.' >&2
-  exit 1
-fi
-
 root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$root_dir/redundancy/install-quorum-unit.sh"
+install_witness_packages() {
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update && apt-get install -y --no-install-recommends "$@"
+}
+install_quorum_dependencies witness install_witness_packages
 install_quorum_unit witness "$root_dir/redundancy"
 systemctl daemon-reload
 echo 'Installed opcbridge-quorum@witness.service.'

@@ -25267,7 +25267,8 @@ window.addEventListener("load", startAutoRefresh);
                                         {"base_files", saved.files},
                                         {"files", candidate.files}
                                     });
-                                } catch (const std::runtime_error &) {
+                                } catch (const std::runtime_error &error) {
+                                    std::cerr << "[redundancy] Could not persist prepared Workspace: " << error.what() << '\n';
                                     send(500, {{"ok", false}, {"error", "This peer could not persist the prepared Workspace."}});
                                     return;
                                 }

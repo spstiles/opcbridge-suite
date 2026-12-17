@@ -13,6 +13,7 @@
   overviewRedundancyStatus: document.getElementById('overviewRedundancyStatus'),
   overviewRedundancyDifferences: document.getElementById('overviewRedundancyDifferences'),
   configureRedundancyStatus: document.getElementById('configureRedundancyStatus'),
+  configureRedundancyWitnessNote: document.getElementById('configureRedundancyWitnessNote'),
   configureRedundancyStart: document.getElementById('configureRedundancyStart'),
   configureRedundancyAddresses: document.getElementById('configureRedundancyAddresses'),
   configureWorkspaceSetup: document.getElementById('configureWorkspaceSetup'),
@@ -29087,6 +29088,7 @@ async function refreshRedundancyStatus() {
     els.configureWorkspaceImport.hidden = !configured || !canEditConfig();
     els.configureRedundancyStart.hidden = configured || !canAccessConfigureTab() ||
       !els.configureRedundancyAddresses.hidden;
+    els.configureRedundancyWitnessNote.hidden = configured || !canAccessConfigureTab();
     if (configured) els.configureRedundancyAddresses.hidden = true;
     if (!configured) {
       cardStatus.textContent = 'Redundancy is not configured on this server.';
