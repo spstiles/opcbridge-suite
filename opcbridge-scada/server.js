@@ -1606,6 +1606,28 @@ function remoteUserDirectoryCandidates(rawAddress) {
   return roots;
 }
 
+function redundancyNetworkAddresses() {
+  return Object.entries(os.networkInterfaces()).flatMap(([name, addresses]) =>
+    addresses.filter(item => !item.internal && item.family === 'IPv4' &&
+      redundancyUsableAddress(item.cidr, item.address))
+      .map(({ address, cidr }) => ({ name, address, cidr })));
+}
+
+function redundancyUsableAddress(cidr, address) {
+  if (typeof cidr !== 'string' || typeof address !== 'string' || !net.isIPv4(address)) return false;
+  const [base, length] = cidr.split('/');
+  const prefix = Number(length);
+  if (!net.isIPv4(base) || !Number.isInteger(prefix) || prefix < 1 || prefix > 30) return false;
+  const parts = address.split('.').map(Number);
+  if (!parts[0] || parts[0] === 127 || parts[0] >= 224 || (parts[0] === 169 && parts[1] === 254)) return false;
+  const number = ip => ip.split('.').reduce((result, octet) => result * 256 + Number(octet), 0);
+  const mask = (0xffffffff << (32 - prefix)) >>> 0;
+  const network = (number(base) & mask) >>> 0;
+  const candidate = number(address);
+  return ((candidate & mask) >>> 0) === network &&
+    candidate !== network && candidate !== ((network | ~mask) >>> 0);
+}
+
 function remoteUserDirectoryJson(candidate, method, apiPath, bodyObj = null, cookie = '', extraHeaders = {}, timeoutMs = 10000) {
   return new Promise((resolve) => {
     const url = new URL(`${candidate.origin}${candidate.prefix}${apiPath}`);
@@ -4041,6 +4063,68 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, 200, { ...result.json, instance: LIVE_TAGS_INSTANCE });
     } catch {
       sendJson(res, 502, { ok: false, error: 'Could not read both saved Workspaces. Check that both lab sync agents are running.' });
+    }
+    return;
+  }
+
+  if (url.pathname === '/api/redundancy/identity' && req.method === 'GET') {
+    const address = String(req.socket.localAddress || '').replace(/^::ffff:/, '');
+    const network = redundancyNetworkAddresses().find(item => item.address === address);
+    if (!network) {
+      sendJson(res, 404, { ok: false, error: 'SCADA was not reached on an eligible IPv4 interface.' });
+      return;
+    }
+    sendJson(res, 200, {
+      ok: true, service: 'opcbridge-scada', hostname: os.hostname(),
+      address, cidr: network.cidr
+    });
+    return;
+  }
+
+  if (url.pathname === '/api/redundancy/setup-addresses') {
+    if (req.method !== 'GET' && req.method !== 'POST') {
+      sendJson(res, 405, { ok: false, error: 'Unsupported method.' });
+      return;
+    }
+    if (!await requireManageServerPerm()) return;
+    const addresses = redundancyNetworkAddresses();
+    if (req.method === 'GET') {
+      sendJson(res, 200, { ok: true, hostname: os.hostname(), addresses });
+      return;
+    }
+    if (String(req.headers['content-type'] || '').split(';')[0].trim() !== 'application/json') {
+      sendJson(res, 415, { ok: false, error: 'Address checks require JSON.' });
+      return;
+    }
+    try {
+      const { local_address, other_address, shared_address } =
+        JSON.parse((await readBody(req, 4096)).toString('utf8'));
+      const local = addresses.find(item => item.address === local_address);
+      if (!local) throw new Error('Choose an IPv4 address assigned to this server.');
+      if (!redundancyUsableAddress(local.cidr, other_address) || !redundancyUsableAddress(local.cidr, shared_address)) {
+        throw new Error('The other server and shared IP must be usable addresses on the selected interface’s subnet.');
+      }
+      if (other_address === shared_address || addresses.some(item => [other_address, shared_address].includes(item.address))) {
+        throw new Error('Choose distinct addresses for the two servers and the shared IP.');
+      }
+      const port = Number(cfg.listen.port);
+      const response = await remoteUserDirectoryJson({ origin: `http://${other_address}:${port}`, prefix: '' },
+        'GET', '/api/redundancy/identity', null, '', {}, 3500);
+      const other = response.json;
+      if (!response.ok || other?.service !== 'opcbridge-scada' || other.address !== other_address ||
+          typeof other.hostname !== 'string' || !other.hostname.trim()) {
+        sendJson(res, 502, { ok: false, error: `Could not confirm OPCBridge SCADA at ${other_address} on port ${port}.` });
+        return;
+      }
+      if (![other_address, shared_address, local_address].every(address => redundancyUsableAddress(other.cidr, address))) {
+        throw new Error('The other server’s interface does not share a subnet with both selected addresses.');
+      }
+      sendJson(res, 200, {
+        ok: true, local: { hostname: os.hostname(), address: local_address },
+        other: { hostname: other.hostname, address: other_address }, shared_address
+      });
+    } catch (error) {
+      sendJson(res, 400, { ok: false, error: error.message });
     }
     return;
   }

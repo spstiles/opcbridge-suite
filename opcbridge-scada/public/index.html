@@ -244,9 +244,30 @@
         <div class="card-body">
           <p class="small" id="configureRedundancyStatus" role="status">Loading redundancy status…</p>
           <div class="row-actions">
+            <button type="button" class="btn primary" id="configureRedundancyStart" hidden>Set up redundancy</button>
             <button type="button" class="btn primary" id="configureWorkspaceSetup" hidden>Set up redundant Workspace</button>
             <button type="button" class="btn" id="configureWorkspaceImport" hidden>Preview connection import</button>
           </div>
+          <form class="form" id="configureRedundancyAddresses" hidden>
+            <div class="form-row">
+              <label for="redundancyLocalAddress">This server’s IP</label>
+              <select id="redundancyLocalAddress" required></select>
+            </div>
+            <div class="form-row">
+              <label for="redundancyOtherAddress">Other server’s IP</label>
+              <input id="redundancyOtherAddress" type="text" inputmode="decimal" required>
+            </div>
+            <div class="form-row">
+              <label for="redundancySharedAddress">Shared IP</label>
+              <input id="redundancySharedAddress" type="text" inputmode="decimal" required>
+            </div>
+            <div class="hint">Choose an unused address for the shared IP.</div>
+            <div class="row-actions">
+              <button type="submit" class="btn primary">Check addresses</button>
+              <button type="button" class="btn" id="configureRedundancyCancel">Cancel</button>
+            </div>
+            <p class="small" id="configureRedundancyAddressResult" role="status"></p>
+          </form>
         </div>
       </div>
 

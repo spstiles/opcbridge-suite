@@ -13,6 +13,8 @@
   overviewRedundancyStatus: document.getElementById('overviewRedundancyStatus'),
   overviewRedundancyDifferences: document.getElementById('overviewRedundancyDifferences'),
   configureRedundancyStatus: document.getElementById('configureRedundancyStatus'),
+  configureRedundancyStart: document.getElementById('configureRedundancyStart'),
+  configureRedundancyAddresses: document.getElementById('configureRedundancyAddresses'),
   configureWorkspaceSetup: document.getElementById('configureWorkspaceSetup'),
   configureWorkspaceImport: document.getElementById('configureWorkspaceImport'),
   overviewHealthWatchdog: document.getElementById('overviewHealthWatchdog'),
@@ -29083,6 +29085,9 @@ async function refreshRedundancyStatus() {
       (workspace !== 'differs' && screen_sync !== 'conflict');
     els.configureWorkspaceSetup.hidden = !configured || !canEditConfig();
     els.configureWorkspaceImport.hidden = !configured || !canEditConfig();
+    els.configureRedundancyStart.hidden = configured || !canAccessConfigureTab() ||
+      !els.configureRedundancyAddresses.hidden;
+    if (configured) els.configureRedundancyAddresses.hidden = true;
     if (!configured) {
       cardStatus.textContent = 'Redundancy is not configured on this server.';
       return;
@@ -29116,6 +29121,60 @@ async function refreshRedundancyStatus() {
     cardStatus.textContent = 'Redundancy status unavailable.';
     if (!element.hidden) element.textContent = 'Redundancy status unavailable.';
   }
+}
+
+function wireRedundancyAddressSetup() {
+  const start = els.configureRedundancyStart;
+  const form = els.configureRedundancyAddresses;
+  const local = document.getElementById('redundancyLocalAddress');
+  const other = document.getElementById('redundancyOtherAddress');
+  const shared = document.getElementById('redundancySharedAddress');
+  const result = document.getElementById('configureRedundancyAddressResult');
+  const cancel = document.getElementById('configureRedundancyCancel');
+  const check = form.querySelector('[type="submit"]');
+  start.addEventListener('click', async () => {
+    start.disabled = true;
+    try {
+      const { hostname, addresses } = await apiGet('/api/redundancy/setup-addresses');
+      local.replaceChildren(new Option('Select an address', ''));
+      for (const { name, address } of addresses) {
+        local.add(new Option(`${hostname} · ${address} (${name})`, address));
+      }
+      const direct = addresses.find(item => item.address === window.location.hostname);
+      local.value = direct?.address || (addresses.length === 1 ? addresses[0].address : '');
+      result.textContent = addresses.length ? '' : 'This server has no eligible IPv4 address.';
+      check.disabled = !addresses.length;
+      form.hidden = false;
+      start.hidden = true;
+      (local.value ? other : local).focus();
+    } catch (error) {
+      els.configureRedundancyStatus.textContent = error.message;
+    } finally {
+      start.disabled = false;
+    }
+  });
+  cancel.addEventListener('click', () => {
+    form.hidden = true;
+    start.hidden = false;
+    start.focus();
+  });
+  form.addEventListener('input', () => { result.textContent = ''; });
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    const controls = [local, other, shared, check, cancel];
+    controls.forEach(control => { control.disabled = true; });
+    result.textContent = 'Checking addresses…';
+    try {
+      const checked = await apiPostJson('/api/redundancy/setup-addresses', {
+        local_address: local.value, other_address: other.value.trim(), shared_address: shared.value.trim()
+      }, { timeoutMs: 6000 });
+      result.textContent = `${checked.local.hostname} (${checked.local.address}) reached ${checked.other.hostname} (${checked.other.address}). Shared IP ${checked.shared_address} is on both subnets. Confirm it is unused before enrollment.`;
+    } catch (error) {
+      result.textContent = error.message;
+    } finally {
+      controls.forEach(control => { control.disabled = false; });
+    }
+  });
 }
 
 async function refreshComponentVersions({ force = false } = {}) {
@@ -31612,6 +31671,7 @@ async function main() {
 
   wireScadaSettingsUi();
   wireConfigureNavigationUi();
+  wireRedundancyAddressSetup();
   wireAlarmNotificationUi();
   wireSvcUi();
   wireMqttTabUi();
