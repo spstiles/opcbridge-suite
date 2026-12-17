@@ -240,7 +240,7 @@ test('redundancy alignment stages the source identity for a same-name destinatio
   assert.ok(draft.tags.every(tag => tag.connection_id === 'remote'));
 });
 
-test('redundant setup combines unique tags and asks which overlapping tag settings to keep', () => {
+test('redundant setup applies only the tags selected in the target draft', () => {
   const context = vm.createContext({ MEMORY_CONNECTION_ID: '_memory' });
   vm.runInContext(app.slice(app.indexOf('function connectionPreviewName('),
     app.indexOf('function connectionPreviewDiff(')), context);
@@ -258,15 +258,18 @@ test('redundant setup combines unique tags and asks which overlapping tag settin
     target: workspace('first', 1000, 'TestDint')
   });
   const group = draft.groups.get('testplc');
-  assert.equal(group.peer, 'peer1');
-  assert.equal(group.tags.get('TestInt').peer, '');
-  group.tags.get('TestInt').peer = 'peer2';
-  const { peerChanges } = draft.proposal();
+  const target = new Map([['testplc', { name: group.name, connection: group.connections.peer1, tags: new Map([
+    ['TestInt', { tag: group.tags.get('TestInt').sources.peer2 }],
+    ['TestDint', { tag: group.tags.get('TestDint').sources.peer1 }]
+  ]) }]]);
+  const { peerChanges, review } = draft.proposal(target);
   const tags = peerChanges.peer1.writes['tags/first.json'];
-  assert.equal(tags.tags.length, 3);
+  assert.equal(tags.tags.length, 2);
   assert.equal(tags.tags.find(tag => tag.name === 'TestInt').scan_ms, 4000);
   assert.deepEqual(peerChanges.peer2.writes['tags/first.json'], tags);
   assert.ok(peerChanges.peer2.deletions.includes('connections/second.json'));
+  assert.ok(review.peer2.some(line => /Remove 1 from TestPLC tags/.test(line)));
+  assert.equal(group.tags.get('TestInt').sources.peer1.scan_ms, 1000);
 });
 
 test('Apply sends the staged destination and its expected saved config even after a peer change', async () => {

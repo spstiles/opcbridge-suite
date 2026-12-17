@@ -1265,33 +1265,28 @@ pre.mono { margin: 0; padding: 12px; overflow: auto; }
   border-radius: 6px;
   padding: 10px;
 }
-.workspace-setup-columns > section > section + section {
-  margin-top: 12px;
-  border-top: 1px solid var(--border);
-}
-.workspace-setup-columns label { margin-bottom: 8px; }
-.workspace-compare-layout {
+.workspace-target-layout {
   display: grid;
-  grid-template-columns: minmax(180px, 1fr) minmax(0, 3fr);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
   margin: 10px 0;
 }
-.workspace-compare-layout[hidden] { display: none; }
-.workspace-compare-connection { display: block; width: 100%; }
-.workspace-compare-connection small { display: block; margin-top: 4px; }
-.workspace-compare-connection[aria-pressed="true"] { border-color: var(--accent); }
-.workspace-compare-controls {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  align-items: center;
-  margin: 8px 0;
+.workspace-target-layout[hidden] { display: none; }
+.workspace-target-layout > section {
+  min-height: 240px;
+  max-height: min(60vh, 850px);
+  overflow: auto;
 }
-.workspace-compare-layout details { padding: 7px 0; border-bottom: 1px solid var(--border); }
-.workspace-compare-layout summary { cursor: pointer; }
-.workspace-compare-layout td.workspace-difference { background: rgba(216, 159, 68, .17); }
-@media (max-width: 720px) {
-  .workspace-compare-layout { grid-template-columns: minmax(0, 1fr); }
+.workspace-target-layout details {
+  padding: 7px 0;
+  border-bottom: 1px solid var(--border);
+}
+.workspace-target-layout summary { cursor: pointer; }
+.workspace-target-layout [draggable="true"] { cursor: grab; }
+.workspace-target-layout details input { display: block; width: 100%; margin-top: 6px; }
+.workspace-target-layout li > .btn, .workspace-target-layout li > select { margin-left: 8px; }
+@media (max-width: 600px) {
+  .workspace-target-layout { grid-template-columns: minmax(0, 1fr); }
 }
 .tag-audit-overlay { display: flex; }
 .tag-audit-overlay .tag-audit-modal { width: min(1200px, 96vw); max-width: 96vw; height: 85vh; display: flex; flex-direction: column; }
