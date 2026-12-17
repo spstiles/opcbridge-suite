@@ -11,7 +11,10 @@
   // Overview
   overviewHealthOverall: document.getElementById('overviewHealthOverall'),
   overviewRedundancyStatus: document.getElementById('overviewRedundancyStatus'),
-  overviewWorkspacePreview: document.getElementById('overviewWorkspacePreview'),
+  overviewRedundancyDifferences: document.getElementById('overviewRedundancyDifferences'),
+  configureRedundancyStatus: document.getElementById('configureRedundancyStatus'),
+  configureWorkspaceSetup: document.getElementById('configureWorkspaceSetup'),
+  configureWorkspaceImport: document.getElementById('configureWorkspaceImport'),
   overviewHealthWatchdog: document.getElementById('overviewHealthWatchdog'),
   overviewHealthMeta: document.getElementById('overviewHealthMeta'),
   overviewHealthConnections: document.getElementById('overviewHealthConnections'),
@@ -11992,6 +11995,7 @@ function setTab(id) {
     state.flowRefreshTimer = 0;
   }
   if (id === 'configure') {
+    void refreshRedundancyStatus();
     ensureAuthAdminPanelLoaded();
     loadSoundSettings().catch(() => {});
     loadSmtpSettings().catch(() => {});
@@ -29070,13 +29074,19 @@ function renderComponentVersions(payload) {
 
 async function refreshRedundancyStatus() {
   const element = els.overviewRedundancyStatus;
+  const cardStatus = els.configureRedundancyStatus;
+  const differences = els.overviewRedundancyDifferences;
   try {
-    const { configured, status, services, workspace } = await apiGet('/api/redundancy/status', { timeoutMs: 3000 });
+    const { configured, status, services, workspace, screen_sync } = await apiGet('/api/redundancy/status', { timeoutMs: 3000 });
     element.hidden = !configured;
-    if (els.overviewWorkspacePreview) els.overviewWorkspacePreview.hidden = !configured || !canEditConfig();
-    const importButton = document.getElementById('overviewWorkspaceImport');
-    if (importButton) importButton.hidden = !configured || !canEditConfig();
-    if (!configured) return;
+    differences.hidden = !configured || !canAccessConfigureTab() ||
+      (workspace !== 'differs' && screen_sync !== 'conflict');
+    els.configureWorkspaceSetup.hidden = !configured || !canEditConfig();
+    els.configureWorkspaceImport.hidden = !configured || !canEditConfig();
+    if (!configured) {
+      cardStatus.textContent = 'Redundancy is not configured on this server.';
+      return;
+    }
     const summary = status
       ? `Redundancy • Quorum ${status.quorum_ok ? 'confirmed' : 'unconfirmed'} • Active peer ${status.active_node || 'none'} • ${status.detail}`
       : 'Redundancy • Waiting for a status update from the local role service.';
@@ -29094,8 +29104,16 @@ async function refreshRedundancyStatus() {
       differs: 'Applied Workspace differs between peers',
       unknown: 'Applied Workspace comparison unavailable'
     }[workspace];
-    element.textContent = [summary, workspaceStatus, ...failedServices].filter(Boolean).join(' • ');
+    const screenStatus = {
+      synced: 'HMI screens are in sync',
+      conflict: 'HMI screens differ between peers',
+      pending: 'HMI screen sync is in progress'
+    }[screen_sync];
+    element.textContent = [summary, workspaceStatus, screenStatus, ...failedServices].filter(Boolean).join(' • ');
+    cardStatus.textContent = element.textContent;
   } catch {
+    differences.hidden = true;
+    cardStatus.textContent = 'Redundancy status unavailable.';
     if (!element.hidden) element.textContent = 'Redundancy status unavailable.';
   }
 }
@@ -29133,7 +29151,7 @@ async function refreshVisible() {
   const started = Date.now();
   try {
     void refreshAlarmStatus();
-    if (els.overviewRedundancyStatus && isPanelActive('tab-overview')) void refreshRedundancyStatus();
+    if (isPanelActive('tab-overview') || isPanelActive('tab-configure')) void refreshRedundancyStatus();
     const [health, metrics, reloadStatus] = await Promise.all([
       loadOpcbridgeHealth(),
       loadOpcbridgeMetrics().catch(() => null),
@@ -30979,7 +30997,7 @@ async function openRedundantWorkspaceSetup() {
   const status = get('[data-status]');
   const apply = get('[data-apply]');
   const close = get('[data-close]');
-  close.onclick = () => { overlay.remove(); els.overviewWorkspacePreview?.focus(); };
+  close.onclick = () => { overlay.remove(); els.configureWorkspaceSetup?.focus(); };
   close.focus();
   const add = (parent, tag, text) => {
     const node = document.createElement(tag);
@@ -31291,7 +31309,7 @@ async function openWorkspaceConnectionPreview() {
   const close = () => {
     if (staging || applying) return;
     overlay.remove();
-    els.overviewWorkspacePreview?.focus();
+    els.configureWorkspaceImport?.focus();
   };
   get('[data-close]').addEventListener('click', close);
   overlay.addEventListener('keydown', event => { if (event.key === 'Escape') close(); });
@@ -31559,8 +31577,13 @@ async function openWorkspaceConnectionPreview() {
   }
 }
 
-document.getElementById('overviewWorkspaceImport')?.addEventListener('click', openWorkspaceConnectionPreview);
-els.overviewWorkspacePreview?.addEventListener('click', openRedundantWorkspaceSetup);
+els.configureWorkspaceImport?.addEventListener('click', openWorkspaceConnectionPreview);
+els.configureWorkspaceSetup?.addEventListener('click', openRedundantWorkspaceSetup);
+els.overviewRedundancyDifferences?.addEventListener('click', () => {
+  if (!canAccessConfigureTab()) return;
+  setTab('configure');
+  document.querySelector('[data-configure-target="configure-redundancy"]')?.click();
+});
 
 async function main() {
   wireThemeUi();

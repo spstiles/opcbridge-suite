@@ -74,8 +74,7 @@
           <div class="small" id="overviewHealthMeta"></div>
           <div class="small" id="overviewHealthConnections"></div>
           <div id="overviewRedundancyStatus" class="small" hidden></div>
-          <button type="button" class="btn" id="overviewWorkspacePreview" hidden>Set up redundant Workspace</button>
-          <button type="button" class="btn" id="overviewWorkspaceImport" hidden>Preview connection import</button>
+          <button type="button" class="btn" id="overviewRedundancyDifferences" hidden>Review redundancy differences</button>
           <details class="details" style="margin-top: 10px;">
             <summary class="small">Raw JSON</summary>
             <pre class="mono" id="healthJson">Loading…</pre>
@@ -117,6 +116,7 @@
       <div class="configure-layout">
         <nav class="configure-nav" aria-label="Server settings sections">
           <button type="button" class="configure-shortcut" data-configure-target="configure-settings" aria-controls="configure-settings">Server settings</button>
+          <button type="button" class="configure-shortcut" data-configure-target="configure-redundancy" aria-controls="configure-redundancy">Redundancy</button>
           <button type="button" class="configure-shortcut" data-configure-target="configure-api" aria-controls="configure-api">API reference</button>
           <button type="button" class="configure-shortcut" data-configure-target="authAdminCard" aria-controls="authAdminCard">Backup & restore</button>
           <button type="button" class="configure-shortcut" data-configure-target="configure-auth" aria-controls="configure-auth">Admin tokens</button>
@@ -235,6 +235,17 @@
             </div>
 
             <div class="hint mono" id="scadaSettingsStatus"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card configure-section" id="configure-redundancy" tabindex="-1">
+        <div class="card-title">Redundancy</div>
+        <div class="card-body">
+          <p class="small" id="configureRedundancyStatus" role="status">Loading redundancy status…</p>
+          <div class="row-actions">
+            <button type="button" class="btn primary" id="configureWorkspaceSetup" hidden>Set up redundant Workspace</button>
+            <button type="button" class="btn" id="configureWorkspaceImport" hidden>Preview connection import</button>
           </div>
         </div>
       </div>
