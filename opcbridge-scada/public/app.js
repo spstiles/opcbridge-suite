@@ -29136,6 +29136,12 @@ function wireRedundancyAddressSetup() {
   const check = form.querySelector('[type="submit"]');
   const enrollment = document.getElementById('redundancyEnrollmentFields');
   const enroll = document.getElementById('redundancyEnroll');
+  const enrollmentResult = document.getElementById('redundancyEnrollmentResult');
+  const showEnrollmentResult = message => {
+    enrollmentResult.hidden = false;
+    enrollmentResult.textContent = message;
+    enrollmentResult.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  };
   const quorumCheck = document.getElementById('redundancyQuorumCheck');
   const otherCode = document.getElementById('redundancyOtherCode');
   const witnessAddress = document.getElementById('redundancyWitnessAddress');
@@ -29161,28 +29167,28 @@ function wireRedundancyAddressSetup() {
   });
   const describeQuorum = status => {
     const names = Object.values(status.hostnames || {}).join(', ');
-    result.textContent = status.quorum
+    showEnrollmentResult(status.quorum
       ? `Quorum confirmed${names ? ` for ${names}` : ''}. Enrollment is complete. Redundancy activation is the next step.`
-      : 'The members are enrolled. Waiting for quorum. Click Check quorum to check again.';
+      : 'The members are enrolled. Waiting for quorum. Click Check quorum to check again.');
   };
   quorumCheck.addEventListener('click', async () => {
     quorumCheck.disabled = true;
     try { describeQuorum(await apiGet('/api/redundancy/enrollment')); }
-    catch (error) { result.textContent = error.message; }
+    catch (error) { showEnrollmentResult(error.message); }
     finally { quorumCheck.disabled = false; }
   });
   enroll.addEventListener('click', async () => {
     if (!checkedAddresses || checkedAddresses !== addressSelection()) {
-      result.textContent = 'Check the selected server addresses before enrollment.';
+      showEnrollmentResult('Check the selected server addresses before enrollment.');
       return;
     }
     if (!otherCode.value.trim() || !witnessCode.value.trim() || !witnessAddress.value.trim()) {
-      result.textContent = 'Enter both pairing codes and the witness IP.';
+      showEnrollmentResult('Enter both pairing codes and the witness IP.');
       return;
     }
     const controls = [local, other, shared, check, cancel, enroll, witnessAddress, witnessCode, otherCode];
     controls.forEach(control => { control.disabled = true; });
-    result.textContent = 'Verifying the machines and enrolling quorum members…';
+    showEnrollmentResult('Verifying the machines and enrolling quorum members…');
     try {
       const status = await apiPostJson('/api/redundancy/enrollment', {
         local_address: local.value, other_address: other.value.trim(), shared_address: shared.value.trim(),
@@ -29193,7 +29199,7 @@ function wireRedundancyAddressSetup() {
       quorumCheck.hidden = false;
       otherCode.value = witnessCode.value = '';
     } catch (error) {
-      result.textContent = error.message;
+      showEnrollmentResult(error.message);
     } finally {
       controls.forEach(control => { control.disabled = false; });
     }
@@ -29237,6 +29243,8 @@ function wireRedundancyAddressSetup() {
   for (const input of [local, other, shared]) input.addEventListener('change', () => {
     result.textContent = '';
     checkedAddresses = '';
+    enrollmentResult.hidden = true;
+    enrollmentResult.textContent = '';
     enrollment.hidden = true;
   });
   form.addEventListener('submit', async event => {
