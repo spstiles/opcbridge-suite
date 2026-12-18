@@ -29,6 +29,13 @@ install_witness_packages() {
 }
 install_quorum_dependencies witness install_witness_packages
 install_quorum_unit witness "$root_dir/redundancy"
+install_enrollment_service witness "$root_dir/redundancy" /opt/opcbridge-suite opcbridge-quorum
 systemctl daemon-reload
 echo 'Installed opcbridge-quorum@witness.service.'
-echo 'Enrollment is required before first startup.'
+echo 'Witness enrollment listens on TCP 2383.'
+for attempt in {1..20}; do
+  if [[ -f /etc/opcbridge-quorum/enrollment/token ]]; then break; fi
+  sleep 1
+done
+echo 'Copy this witness pairing code into SCADA:'
+python3 /opt/opcbridge-suite/lib/redundancy/enrollment.py --instance witness --show-code

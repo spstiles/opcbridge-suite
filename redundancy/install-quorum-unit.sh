@@ -7,15 +7,15 @@ install_quorum_dependencies() {
   if ! PATH=/usr/local/bin:/usr/sbin:/usr/bin:/bin command -v etcd >/dev/null; then
     packages+=(etcd-server)
   fi
-  if [[ "$instance" == peer ]]; then
-    for pair in etcdctl:etcd-client ip:iproute2 arping:iputils-arping python3:python3; do
-      command="${pair%%:*}"
-      package="${pair#*:}"
-      if ! PATH=/usr/local/bin:/usr/sbin:/usr/bin:/bin command -v "$command" >/dev/null; then
-        packages+=("$package")
-      fi
-    done
-  fi
+  local tools="etcdctl:etcd-client python3:python3 openssl:openssl"
+  if [[ "$instance" == peer ]]; then tools+=" ip:iproute2 arping:iputils-arping"; fi
+  for pair in $tools; do
+    command="${pair%%:*}"
+    package="${pair#*:}"
+    if ! PATH=/usr/local/bin:/usr/sbin:/usr/bin:/bin command -v "$command" >/dev/null; then
+      packages+=("$package")
+    fi
+  done
   if [[ "${#packages[@]}" -eq 0 ]]; then return 0; fi
 
   if ! command -v apt-get >/dev/null; then
@@ -51,6 +51,39 @@ install_quorum_dependencies() {
     systemctl unmask --runtime etcd.service || return 1
   fi
   return "$result"
+}
+
+install_enrollment_service() {
+  local instance="$1" source_dir="$2" prefix="$3" group="$4"
+  local start_service="${5:-1}" enable_service="${6:-1}"
+  install -d -m 0755 "$prefix/lib/redundancy"
+  install -m 0644 "$source_dir/enrollment.py" "$source_dir/lab.py" "$prefix/lib/redundancy/"
+  cat > /etc/systemd/system/opcbridge-enrollment.service <<EOF
+[Unit]
+Description=OPCBridge redundancy enrollment
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+Environment=PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+RuntimeDirectory=opcbridge-enrollment
+RuntimeDirectoryMode=0755
+ExecStart=/usr/bin/python3 "$prefix/lib/redundancy/enrollment.py" --instance $instance --group $group
+Restart=on-failure
+RestartSec=2
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ReadWritePaths=/etc/opcbridge-quorum /etc/systemd/system /run
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload
+  if [[ "$enable_service" -eq 1 ]]; then systemctl enable opcbridge-enrollment.service; fi
+  if [[ "$start_service" -eq 1 ]]; then systemctl restart opcbridge-enrollment.service; fi
 }
 
 install_quorum_unit() {

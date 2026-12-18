@@ -1606,6 +1606,32 @@ function remoteUserDirectoryCandidates(rawAddress) {
   return roots;
 }
 
+function redundancyEnrollmentRequest(method, requestPath, body = null) {
+  return new Promise((resolve, reject) => {
+    const raw = body === null ? null : Buffer.from(JSON.stringify(body));
+    const request = http.request({
+      socketPath: '/run/opcbridge-enrollment/control.sock', path: requestPath, method, timeout: 90000,
+      headers: raw ? { 'Content-Type': 'application/json', 'Content-Length': raw.length } : {}
+    }, response => {
+      const chunks = [];
+      let size = 0;
+      response.on('data', chunk => {
+        size += chunk.length;
+        if (size > 256 * 1024) response.destroy(new Error('Enrollment response is too large.'));
+        else chunks.push(chunk);
+      });
+      response.on('error', reject);
+      response.on('end', () => {
+        try { resolve({ status: response.statusCode, json: JSON.parse(Buffer.concat(chunks).toString()) }); }
+        catch { reject(new Error('Invalid enrollment service response.')); }
+      });
+    });
+    request.on('error', reject);
+    request.on('timeout', () => request.destroy(new Error('Enrollment timed out. Retry the same settings to finish.')));
+    request.end(raw);
+  });
+}
+
 function redundancyNetworkAddresses() {
   return Object.entries(os.networkInterfaces()).flatMap(([name, addresses]) =>
     addresses.filter(item => !item.internal && item.family === 'IPv4' &&
@@ -4063,6 +4089,35 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, 200, { ...result.json, instance: LIVE_TAGS_INSTANCE });
     } catch {
       sendJson(res, 502, { ok: false, error: 'Could not read both saved Workspaces. Check that both lab sync agents are running.' });
+    }
+    return;
+  }
+
+  if (url.pathname === '/api/redundancy/enrollment') {
+    if (!await requireManageServerPerm()) return;
+    if (!['GET', 'POST'].includes(req.method)) {
+      sendJson(res, 405, { ok: false, error: 'Unsupported method.' });
+      return;
+    }
+    try {
+      let body = null;
+      if (req.method === 'POST') {
+        if (String(req.headers['content-type'] || '').split(';')[0].trim() !== 'application/json') {
+          sendJson(res, 415, { ok: false, error: 'Enrollment requires JSON.' });
+          return;
+        }
+        body = JSON.parse((await readBody(req, 8192)).toString('utf8'));
+        const local = redundancyNetworkAddresses().find(item => item.address === body.local_address);
+        if (!local || ![body.other_address, body.shared_address].every(address =>
+          redundancyUsableAddress(local.cidr, address))) {
+          sendJson(res, 400, { ok: false, error: 'Check the server addresses before enrollment.' });
+          return;
+        }
+      }
+      const result = await redundancyEnrollmentRequest(req.method, body ? '/cluster' : '/status', body);
+      sendJson(res, result.status, result.json);
+    } catch {
+      sendJson(res, 503, { ok: false, error: 'The enrollment service is unavailable. Install the updated OPCBridge core on this server.' });
     }
     return;
   }

@@ -29134,6 +29134,70 @@ function wireRedundancyAddressSetup() {
   const result = document.getElementById('configureRedundancyAddressResult');
   const cancel = document.getElementById('configureRedundancyCancel');
   const check = form.querySelector('[type="submit"]');
+  const enrollment = document.getElementById('redundancyEnrollmentFields');
+  const enroll = document.getElementById('redundancyEnroll');
+  const quorumCheck = document.getElementById('redundancyQuorumCheck');
+  const otherCode = document.getElementById('redundancyOtherCode');
+  const witnessAddress = document.getElementById('redundancyWitnessAddress');
+  const witnessCode = document.getElementById('redundancyWitnessCode');
+  let checkedAddresses = '';
+  const addressSelection = () => JSON.stringify([local.value, other.value.trim(), shared.value.trim()]);
+  const pairingDetails = document.getElementById('redundancyPairingDetails');
+  const pairingCode = document.getElementById('redundancyPairingCode');
+  document.getElementById('configureRedundancyPairing').addEventListener('click', async () => {
+    try {
+      const status = await apiGet('/api/redundancy/enrollment');
+      pairingCode.value = status.pairing_code;
+      pairingDetails.hidden = false;
+      pairingCode.focus();
+      pairingCode.select();
+    } catch (error) {
+      els.configureRedundancyStatus.textContent = error.message;
+    }
+  });
+  document.getElementById('redundancyPairingHide').addEventListener('click', () => {
+    pairingCode.value = '';
+    pairingDetails.hidden = true;
+  });
+  const describeQuorum = status => {
+    const names = Object.values(status.hostnames || {}).join(', ');
+    result.textContent = status.quorum
+      ? `Quorum confirmed${names ? ` for ${names}` : ''}. Enrollment is complete. Redundancy activation is the next step.`
+      : 'The members are enrolled. Waiting for quorum. Click Check quorum to check again.';
+  };
+  quorumCheck.addEventListener('click', async () => {
+    quorumCheck.disabled = true;
+    try { describeQuorum(await apiGet('/api/redundancy/enrollment')); }
+    catch (error) { result.textContent = error.message; }
+    finally { quorumCheck.disabled = false; }
+  });
+  enroll.addEventListener('click', async () => {
+    if (!checkedAddresses || checkedAddresses !== addressSelection()) {
+      result.textContent = 'Check the selected server addresses before enrollment.';
+      return;
+    }
+    if (!otherCode.value.trim() || !witnessCode.value.trim() || !witnessAddress.value.trim()) {
+      result.textContent = 'Enter both pairing codes and the witness IP.';
+      return;
+    }
+    const controls = [local, other, shared, check, cancel, enroll, witnessAddress, witnessCode, otherCode];
+    controls.forEach(control => { control.disabled = true; });
+    result.textContent = 'Verifying the machines and enrolling quorum members…';
+    try {
+      const status = await apiPostJson('/api/redundancy/enrollment', {
+        local_address: local.value, other_address: other.value.trim(), shared_address: shared.value.trim(),
+        witness_address: witnessAddress.value.trim(),
+        other_code: otherCode.value.trim(), witness_code: witnessCode.value.trim()
+      }, { timeoutMs: 95000 });
+      describeQuorum(status);
+      quorumCheck.hidden = false;
+      otherCode.value = witnessCode.value = '';
+    } catch (error) {
+      result.textContent = error.message;
+    } finally {
+      controls.forEach(control => { control.disabled = false; });
+    }
+  });
   start.addEventListener('click', async () => {
     start.disabled = true;
     try {
@@ -29148,6 +29212,16 @@ function wireRedundancyAddressSetup() {
       check.disabled = !addresses.length;
       form.hidden = false;
       start.hidden = true;
+      const existing = await apiGet('/api/redundancy/enrollment').catch(() => null);
+      if (existing?.addresses) {
+        [local.value, other.value, witnessAddress.value, shared.value] = existing.addresses;
+        checkedAddresses = addressSelection();
+        enrollment.hidden = false;
+        quorumCheck.hidden = !existing.enrolled;
+        document.getElementById('redundancyOtherCodeLabel').textContent =
+          `${existing.hostnames?.peer2 || 'Other server'}’s pairing code`;
+        if (existing.enrolled) describeQuorum(existing);
+      }
       (local.value ? other : local).focus();
     } catch (error) {
       els.configureRedundancyStatus.textContent = error.message;
@@ -29160,7 +29234,11 @@ function wireRedundancyAddressSetup() {
     start.hidden = false;
     start.focus();
   });
-  form.addEventListener('input', () => { result.textContent = ''; });
+  for (const input of [local, other, shared]) input.addEventListener('change', () => {
+    result.textContent = '';
+    checkedAddresses = '';
+    enrollment.hidden = true;
+  });
   form.addEventListener('submit', async event => {
     event.preventDefault();
     const controls = [local, other, shared, check, cancel];
@@ -29171,6 +29249,9 @@ function wireRedundancyAddressSetup() {
         local_address: local.value, other_address: other.value.trim(), shared_address: shared.value.trim()
       }, { timeoutMs: 6000 });
       result.textContent = `${checked.local.hostname} (${checked.local.address}) reached ${checked.other.hostname} (${checked.other.address}). Shared IP ${checked.shared_address} is on both subnets. Confirm it is unused before enrollment.`;
+      document.getElementById('redundancyOtherCodeLabel').textContent = `${checked.other.hostname}’s pairing code`;
+      checkedAddresses = addressSelection();
+      enrollment.hidden = false;
     } catch (error) {
       result.textContent = error.message;
     } finally {

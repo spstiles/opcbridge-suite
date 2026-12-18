@@ -15,9 +15,41 @@ instances expect an enrolled, TLS-configured `etcd.json` in
 `/etc/opcbridge-quorum/peer` or `/etc/opcbridge-quorum/witness`. Use the
 matching `/var/lib/opcbridge-quorum/peer` or
 `/var/lib/opcbridge-quorum/witness` as its absolute data directory.
-SCADA enrollment and Windows witness packaging are still pending.
+SCADA enrollment is available for new Linux clusters. Windows witness packaging
+and activation from SCADA are still pending.
 Use the procedure below to test the native role service with an existing
 lab cluster.
+
+### Enroll a new Linux cluster from SCADA
+
+Install the updated OPCBridge core and SCADA on both servers and run the updated
+witness installer on the third machine. These installers start the enrollment
+service on TCP 2383. Allow that port between the machines during setup.
+The two peers and witness also need TCP 2380 between them for quorum.
+
+From the first server's direct SCADA address, open **Configure Server → Redundancy
+→ Set up redundancy**. Check the server and shared addresses. Open the other
+server's Redundancy card and select **Show this server's pairing code**. Copy
+that code and the witness installer's pairing code into the first server's
+enrollment form, enter the witness address, and select **Enroll servers and
+witness**.
+
+Pairing codes pin the enrollment service's TLS certificate and authorize
+installation of the member bundle. Only the member's own certificate and key
+are sent to each remote machine. The coordinator keeps the prepared cluster
+privately so retrying after a partial installation uses the same certificates.
+An already-enrolled machine rejects a different bundle.
+
+Select **Check quorum** until the card confirms quorum. At this stage the
+quorum services are enrolled and start at boot. Role activation, shared-IP
+ownership, authentication setup, and screen synchronization still require the
+existing lab workflow. The enrollment form leaves those steps pending.
+
+To retrieve the witness code again on the witness machine, run:
+
+```sh
+sudo python3 /opt/opcbridge-suite/lib/redundancy/enrollment.py --instance witness --show-code
+```
 
 ### Test the native role service on enrolled Linux peers
 

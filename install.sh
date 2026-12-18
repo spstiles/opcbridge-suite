@@ -1938,6 +1938,7 @@ install_systemd_units() {
 	if printf '%s\n' "${COMPONENTS[@]}" | grep -qx 'opcbridge'; then
 	    source "$ROOT_DIR/redundancy/install-quorum-unit.sh"
 	    install_quorum_unit peer "$ROOT_DIR/redundancy"
+	    install_enrollment_service peer "$ROOT_DIR/redundancy" "$PREFIX" "$SERVICE_GROUP" "$START_SERVICES" "$ENABLE_SERVICES"
 	    write_unit "opcbridge-redundancy-role.service" "[Unit]
 Description=OPCBridge lab redundancy role controller
 Wants=network-online.target

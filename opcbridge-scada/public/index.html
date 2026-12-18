@@ -250,6 +250,7 @@
           </p>
           <div class="row-actions">
             <button type="button" class="btn primary" id="configureRedundancyStart" hidden>Set up redundancy</button>
+            <button type="button" class="btn" id="configureRedundancyPairing">Show this server’s pairing code</button>
             <button type="button" class="btn primary" id="configureWorkspaceSetup" hidden>Set up redundant Workspace</button>
             <button type="button" class="btn" id="configureWorkspaceImport" hidden>Preview connection import</button>
           </div>
@@ -272,7 +273,31 @@
               <button type="button" class="btn" id="configureRedundancyCancel">Cancel</button>
             </div>
             <p class="small" id="configureRedundancyAddressResult" role="status"></p>
+            <fieldset id="redundancyEnrollmentFields" hidden>
+              <legend>Enroll the servers and witness</legend>
+              <div class="form-row">
+                <label for="redundancyOtherCode" id="redundancyOtherCodeLabel">Other server’s pairing code</label>
+                <input id="redundancyOtherCode" type="password" autocomplete="off">
+              </div>
+              <div class="form-row">
+                <label for="redundancyWitnessAddress">Witness IP</label>
+                <input id="redundancyWitnessAddress" type="text" inputmode="decimal">
+              </div>
+              <div class="form-row">
+                <label for="redundancyWitnessCode">Witness pairing code</label>
+                <input id="redundancyWitnessCode" type="password" autocomplete="off">
+              </div>
+              <p class="hint">Get the server’s code from its Redundancy card. The witness installer displays its code. Enrollment starts quorum on all three machines.</p>
+              <button type="button" class="btn primary" id="redundancyEnroll">Enroll servers and witness</button>
+              <button type="button" class="btn" id="redundancyQuorumCheck" hidden>Check quorum</button>
+            </fieldset>
           </form>
+          <div id="redundancyPairingDetails" hidden>
+            <label for="redundancyPairingCode">This server’s pairing code</label>
+            <p class="hint">Share this code only with the administrator setting up the redundant pair.</p>
+            <input id="redundancyPairingCode" type="text" readonly autocomplete="off">
+            <button type="button" class="btn" id="redundancyPairingHide">Hide code</button>
+          </div>
         </div>
       </div>
 
