@@ -371,9 +371,12 @@ def run_screen_sync(directory, port, read_cluster, status_port=STATUS_PORT, *, w
                     source = workspace_catalog(client, remote_url + "/workspace-catalog")
                     target = local_workspace_catalog()
                     revisions = {other: source.pop("applied_revision", None), member: local_workspace_digest()}
+                    names_file = directory.parent / "member-names.json"
+                    names = json.loads(names_file.read_text()) if names_file.exists() else {}
                     self.reply({"source_peer": other, "target_peer": member, "target_host": host,
                                 "cluster_identity": cluster_identity,
-                                "source": source, "target": target, "applied_revisions": revisions})
+                                "source": source, "target": target, "applied_revisions": revisions,
+                                "node_names": names})
                 except (OSError, ValueError, KeyError, AttributeError, TypeError):
                     self.send_error(503, "The saved Workspace catalog is unavailable on one or both peers")
                 return

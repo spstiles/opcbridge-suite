@@ -291,6 +291,21 @@
               <button type="button" class="btn primary" id="redundancyEnroll">Enroll servers and witness</button>
               <button type="button" class="btn" id="redundancyQuorumCheck" hidden>Check quorum</button>
               <p id="redundancyEnrollmentResult" role="status" aria-live="polite" hidden></p>
+              <fieldset id="redundancyActivationFields" hidden>
+                <legend>Enable redundancy</legend>
+                <div class="form-row">
+                  <label for="redundancyActivationAddress">Shared IP</label>
+                  <input id="redundancyActivationAddress" type="text" inputmode="decimal">
+                </div>
+                <div class="form-row">
+                  <label for="redundancyActivationCode" id="redundancyActivationCodeLabel">Other server’s pairing code</label>
+                  <input id="redundancyActivationCode" type="password" autocomplete="off">
+                </div>
+                <p class="hint">Enabling redundancy restarts OPCBridge on both servers. Polling and writes will run on the confirmed active server. Choose an unused shared IP.</p>
+                <button type="button" class="btn primary" id="redundancyActivate">Enable redundancy</button>
+                <button type="button" class="btn" id="redundancyActivationCheck" hidden>Check activation</button>
+                <p id="redundancyActivationResult" role="status" aria-live="polite" hidden></p>
+              </fieldset>
             </fieldset>
           </form>
           <div id="redundancyPairingDetails" hidden>

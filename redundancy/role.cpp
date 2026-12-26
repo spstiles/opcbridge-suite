@@ -308,7 +308,13 @@ void publishRoleStatus(const std::string &member, bool quorum, const std::string
 {
     // The service creates this root-owned directory. CLI runs can still log to stdout.
     constexpr auto directory = "/run/opcbridge-redundancy-role";
+    Json names = Json::object();
+    try {
+        std::ifstream file("/etc/opcbridge-quorum/member-names.json");
+        if (file) file >> names;
+    } catch (const std::exception &) {}
     const auto data = Json{{"member", member}, {"quorum_ok", quorum}, {"active_node", active},
+                           {"active_hostname", names.value(active, active)},
                            {"detail", detail}, {"updated_ms", wallMillis()}, {"shared_address", sharedAddress}}.dump();
     char temporary[] = "/run/opcbridge-redundancy-role/.status-XXXXXX";
     const int fd = mkstemp(temporary);

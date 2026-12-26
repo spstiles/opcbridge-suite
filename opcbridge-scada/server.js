@@ -1610,7 +1610,8 @@ function redundancyEnrollmentRequest(method, requestPath, body = null) {
   return new Promise((resolve, reject) => {
     const raw = body === null ? null : Buffer.from(JSON.stringify(body));
     const request = http.request({
-      socketPath: '/run/opcbridge-enrollment/control.sock', path: requestPath, method, timeout: 90000,
+      socketPath: '/run/opcbridge-enrollment/control.sock', path: requestPath, method,
+      timeout: requestPath === '/activation' ? 300000 : 90000,
       headers: raw ? { 'Content-Type': 'application/json', 'Content-Length': raw.length } : {}
     }, response => {
       const chunks = [];
@@ -4093,7 +4094,8 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  if (url.pathname === '/api/redundancy/enrollment') {
+  if (url.pathname === '/api/redundancy/enrollment' || url.pathname === '/api/redundancy/activate') {
+    const activating = url.pathname.endsWith('/activate');
     if (!await requireManageServerPerm()) return;
     if (!['GET', 'POST'].includes(req.method)) {
       sendJson(res, 405, { ok: false, error: 'Unsupported method.' });
@@ -4108,13 +4110,14 @@ const server = http.createServer(async (req, res) => {
         }
         body = JSON.parse((await readBody(req, 8192)).toString('utf8'));
         const local = redundancyNetworkAddresses().find(item => item.address === body.local_address);
-        if (!local || ![body.other_address, body.shared_address].every(address =>
-          redundancyUsableAddress(local.cidr, address))) {
+        if (!activating && (!local || ![body.other_address, body.shared_address].every(address =>
+          redundancyUsableAddress(local.cidr, address)))) {
           sendJson(res, 400, { ok: false, error: 'Check the server addresses before enrollment.' });
           return;
         }
       }
-      const result = await redundancyEnrollmentRequest(req.method, body ? '/cluster' : '/status', body);
+      const result = await redundancyEnrollmentRequest(req.method,
+        body ? (activating ? '/activation' : '/cluster') : '/status', body);
       sendJson(res, result.status, result.json);
     } catch {
       sendJson(res, 503, { ok: false, error: 'The enrollment service is unavailable. Install the updated OPCBridge core on this server.' });

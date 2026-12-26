@@ -26,8 +26,8 @@ FILES = ("ca.crt", "member.crt", "member.key", "etcd.json")
 LOCK = threading.Lock()
 
 
-def command(*args, cwd=None):
-    return subprocess.run(args, cwd=cwd, check=True, capture_output=True, text=True, timeout=20).stdout
+def command(*args, cwd=None, timeout=20):
+    return subprocess.run(args, cwd=cwd, check=True, capture_output=True, text=True, timeout=timeout).stdout
 
 
 def atomic_json(path, data):
@@ -49,7 +49,7 @@ def pairing_code():
     return hashlib.sha256(certificate).hexdigest() + "." + (ROOT / "enrollment/token").read_text().strip()
 
 
-def paired_request(address, code, path, body=None):
+def paired_request(address, code, path, body=None, timeout=8):
     fingerprint, token = code.strip().split(".")
     if len(fingerprint) != 64 or len(token) != 32:
         raise ValueError("Copy the complete pairing code from the other machine.")
@@ -58,7 +58,7 @@ def paired_request(address, code, path, body=None):
     context.check_hostname = False
     context.verify_mode = ssl.CERT_NONE
     context.minimum_version = ssl.TLSVersion.TLSv1_2
-    connection = http.client.HTTPSConnection(str(ipaddress.IPv4Address(address)), PORT, context=context, timeout=8)
+    connection = http.client.HTTPSConnection(str(ipaddress.IPv4Address(address)), PORT, context=context, timeout=timeout)
     try:
         connection.connect()
         actual = hashlib.sha256(connection.sock.getpeercert(binary_form=True)).hexdigest()
@@ -245,6 +245,9 @@ def enrollment_status(instance):
         plan = json.loads(plan_path.read_text())
         result["hostnames"] = plan["hostnames"]
         result["addresses"] = plan["addresses"]
+    activation_path = ROOT / "enrollment/activation.json"
+    if activation_path.exists():
+        result["activation"] = json.loads(activation_path.read_text())
     return result
 
 
@@ -289,6 +292,19 @@ def serve(instance, group):
                         result = install_bundle(instance, body)
                     elif local and self.path == "/cluster":
                         result = enroll_cluster(instance, body)
+                    elif instance == "peer" and self.path.startswith("/activation"):
+                        import activation
+                        if local and self.path == "/activation":
+                            result = activation.activate_cluster(body)
+                        elif self.path == "/activation-check":
+                            plan, _previous = activation.activation_plan(body)
+                            result = {"ok": True, **plan}
+                        elif self.path == "/activation-guard":
+                            result = activation.prepare_activation(body)
+                        elif self.path == "/activation-start":
+                            result = activation.start_activation(body)
+                        else:
+                            raise ValueError("Unsupported activation action.")
                     else:
                         raise ValueError("Unsupported enrollment action.")
                 self.reply(200, result)
@@ -297,7 +313,10 @@ def serve(instance, group):
             except (KeyError, TypeError):
                 self.reply(400, {"ok": False, "error": "The enrollment request has missing or invalid fields."})
             except (OSError, subprocess.SubprocessError):
-                self.reply(503, {"ok": False, "error": "Enrollment could not finish. Verify both machines are reachable on TCP 2383, then retry the same setup."})
+                message = ("Activation could not finish. Verify both servers are reachable and retry with the same shared IP."
+                           if self.path.startswith("/activation") else
+                           "Enrollment could not finish. Verify both machines are reachable on TCP 2383, then retry the same setup.")
+                self.reply(503, {"ok": False, "error": message})
 
         def do_GET(self):
             self.handle_request()

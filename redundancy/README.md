@@ -40,10 +40,22 @@ are sent to each remote machine. The coordinator keeps the prepared cluster
 privately so retrying after a partial installation uses the same certificates.
 An already-enrolled machine rejects a different bundle.
 
-Select **Check quorum** until the card confirms quorum. At this stage the
-quorum services are enrolled and start at boot. Role activation, shared-IP
-ownership, authentication setup, and screen synchronization still require the
-existing lab workflow. The enrollment form leaves those steps pending.
+Select **Check quorum** until the card confirms quorum. Below that result,
+enter the desired shared IP and the other server's pairing code, then select
+**Enable redundancy**. The shared IP can be changed here before activation
+without enrolling the cluster again.
+
+Activation verifies cluster membership and quorum on both peers and probes
+the shared address before configuring either bridge. It confirms the PLC I/O
+guard on both bridges before starting roles, shared sessions and HMI screen
+synchronization. OPCBridge restarts on both peers during this step. If a step
+fails, retry the same shared IP. Once activation has started, changing that
+IP requires a separate reconfiguration workflow.
+
+**Check activation** confirms which server holds the role. Open SCADA or HMI
+at the shared IP after a role is confirmed. Continue with Workspace setup to
+reconcile existing configurations, and configure the shared identity source
+if the peers use separate user directories.
 
 To retrieve the witness code again on the witness machine, run:
 

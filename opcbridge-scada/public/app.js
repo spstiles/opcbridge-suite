@@ -29086,16 +29086,16 @@ async function refreshRedundancyStatus() {
       (workspace !== 'differs' && screen_sync !== 'conflict');
     els.configureWorkspaceSetup.hidden = !configured || !canEditConfig();
     els.configureWorkspaceImport.hidden = !configured || !canEditConfig();
-    els.configureRedundancyStart.hidden = configured || !canAccessConfigureTab() ||
+    els.configureRedundancyStart.textContent = configured ? 'Review redundancy setup' : 'Set up redundancy';
+    els.configureRedundancyStart.hidden = !canAccessConfigureTab() ||
       !els.configureRedundancyAddresses.hidden;
     els.configureRedundancyWitnessNote.hidden = configured || !canAccessConfigureTab();
-    if (configured) els.configureRedundancyAddresses.hidden = true;
     if (!configured) {
       cardStatus.textContent = 'Redundancy is not configured on this server.';
       return;
     }
     const summary = status
-      ? `Redundancy • Quorum ${status.quorum_ok ? 'confirmed' : 'unconfirmed'} • Active peer ${status.active_node || 'none'} • ${status.detail}`
+      ? `Redundancy • Quorum ${status.quorum_ok ? 'confirmed' : 'unconfirmed'} • Active server ${status.active_hostname || status.active_node || 'none'} • ${status.detail}`
       : 'Redundancy • Waiting for a status update from the local role service.';
     const failedServices = Object.entries({
       'opcbridge-lab-etcd.service': 'Local quorum member',
@@ -29146,6 +29146,17 @@ function wireRedundancyAddressSetup() {
   const otherCode = document.getElementById('redundancyOtherCode');
   const witnessAddress = document.getElementById('redundancyWitnessAddress');
   const witnessCode = document.getElementById('redundancyWitnessCode');
+  const activation = document.getElementById('redundancyActivationFields');
+  const activate = document.getElementById('redundancyActivate');
+  const activationCheck = document.getElementById('redundancyActivationCheck');
+  const activationAddress = document.getElementById('redundancyActivationAddress');
+  const activationCode = document.getElementById('redundancyActivationCode');
+  const activationResult = document.getElementById('redundancyActivationResult');
+  const showActivationResult = message => {
+    activationResult.hidden = false;
+    activationResult.textContent = message;
+    activationResult.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  };
   let checkedAddresses = '';
   const addressSelection = () => JSON.stringify([local.value, other.value.trim(), shared.value.trim()]);
   const pairingDetails = document.getElementById('redundancyPairingDetails');
@@ -29168,9 +29179,67 @@ function wireRedundancyAddressSetup() {
   const describeQuorum = status => {
     const names = Object.values(status.hostnames || {}).join(', ');
     showEnrollmentResult(status.quorum
-      ? `Quorum confirmed${names ? ` for ${names}` : ''}. Enrollment is complete. Redundancy activation is the next step.`
+      ? `Quorum confirmed${names ? ` for ${names}` : ''}. Enrollment is complete.`
       : 'The members are enrolled. Waiting for quorum. Click Check quorum to check again.');
+    activation.hidden = !status.quorum || status.member !== 'peer1';
+    enroll.disabled = Boolean(status.enrolled);
+    if (activationAddress.value === '') activationAddress.value = status.activation?.shared_address || status.addresses?.[3] || shared.value;
+    document.getElementById('redundancyActivationCodeLabel').textContent =
+      `${status.hostnames?.peer2 || 'Other server'}’s pairing code`;
+    activationCheck.hidden = !status.activation;
+    if (status.activation?.phase === 'enabled') {
+      activationAddress.value = status.activation.shared_address;
+      activationAddress.disabled = true;
+      activate.disabled = true;
+      showActivationResult(`Roles enabled on this server. Shared IP ${status.activation.shared_address}. Click Check activation to confirm the active server.`);
+    }
   };
+  const checkActivation = async () => {
+    const response = await apiGet('/api/redundancy/status');
+    const role = response.status;
+    if (role?.quorum_ok && role.active_node) {
+      const membership = await apiGet('/api/redundancy/enrollment');
+      const hostname = membership.hostnames?.[role.active_node] || role.active_node;
+      showActivationResult(`Redundancy is active. ${hostname} is the active server. Shared IP ${response.shared_address || activationAddress.value}.`);
+      await refreshRedundancyStatus();
+    } else {
+      showActivationResult('Waiting for a confirmed active server. Click Check activation again.');
+    }
+  };
+  activationCheck.addEventListener('click', async () => {
+    activationCheck.disabled = true;
+    try { await checkActivation(); } catch (error) { showActivationResult(error.message); }
+    finally { activationCheck.disabled = false; }
+  });
+  activate.addEventListener('click', async () => {
+    if (!activationAddress.value.trim() || !activationCode.value.trim()) {
+      showActivationResult('Enter the shared IP and the other server’s pairing code.');
+      return;
+    }
+    const controls = [local, other, shared, check, cancel, enroll, quorumCheck, activationAddress, activationCode, activate];
+    controls.forEach(control => { control.disabled = true; });
+    showActivationResult('Preparing both servers and enabling redundancy…');
+    try {
+      const response = await apiPostJson('/api/redundancy/activate', {
+        shared_address: activationAddress.value.trim(), other_code: activationCode.value.trim()
+      }, { timeoutMs: 305000 });
+      shared.value = response.shared_address;
+      activationCode.value = '';
+      activationCheck.hidden = false;
+      await checkActivation();
+    } catch (error) {
+      showActivationResult(error.message);
+      activationCheck.hidden = false;
+    } finally {
+      controls.forEach(control => { control.disabled = false; });
+      try {
+        const status = await apiGet('/api/redundancy/enrollment');
+        if (status.activation?.phase === 'enabled') {
+          activate.disabled = activationAddress.disabled = true;
+        }
+      } catch {}
+    }
+  });
   quorumCheck.addEventListener('click', async () => {
     quorumCheck.disabled = true;
     try { describeQuorum(await apiGet('/api/redundancy/enrollment')); }
@@ -29246,6 +29315,7 @@ function wireRedundancyAddressSetup() {
     enrollmentResult.hidden = true;
     enrollmentResult.textContent = '';
     enrollment.hidden = true;
+    activation.hidden = true;
   });
   form.addEventListener('submit', async event => {
     event.preventDefault();
@@ -31183,7 +31253,7 @@ async function openRedundantWorkspaceSetup() {
       return;
     }
     const draft = redundantWorkspaceDraft(catalog);
-    const peers = { peer1: 'Peer 1', peer2: 'Peer 2' };
+    const peers = { peer1: catalog.node_names?.peer1 || 'Peer 1', peer2: catalog.node_names?.peer2 || 'Peer 2' };
     if (Object.values(draft.peers).some(workspace => [...workspace.connections, ...workspace.tags]
       .some(record => record.__merge_complete !== true))) {
       throw new Error('A peer has connection or tag settings that this setup cannot copy safely.');
@@ -31479,7 +31549,7 @@ async function openWorkspaceConnectionPreview() {
   const direction = get('[data-direction]');
   let originalCatalog;
   let catalog;
-  const label = peer => peer === 'peer1' ? 'Peer 1' : 'Peer 2';
+  const label = peer => originalCatalog?.node_names?.[peer] || (peer === 'peer1' ? 'Peer 1' : 'Peer 2');
   const ethernetIp = connection => (connection.driver || 'ab_eip') === 'ab_eip';
   const addOption = (select, value, text) => {
     const option = document.createElement('option');

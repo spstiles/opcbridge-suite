@@ -49,9 +49,10 @@ write_sessions_dropin() {
   local shared_ip="$1"
   install -d /etc/systemd/system/opcbridge.service.d
   cat > "$sessions_dropin" <<UNIT
-[Service]
+[Unit]
 Wants=opcbridge-redundancy-sessions.service
 After=opcbridge-redundancy-sessions.service
+[Service]
 Environment=OPCBRIDGE_SHARED_SESSION_HOST=$shared_ip
 Environment=OPCBRIDGE_SHARED_SESSION_SOCKET=/run/opcbridge-redundancy-sessions/session.sock
 UNIT
