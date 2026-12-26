@@ -29145,7 +29145,6 @@ function wireRedundancyAddressSetup() {
   const quorumCheck = document.getElementById('redundancyQuorumCheck');
   const otherCode = document.getElementById('redundancyOtherCode');
   const witnessAddress = document.getElementById('redundancyWitnessAddress');
-  const witnessCode = document.getElementById('redundancyWitnessCode');
   const activation = document.getElementById('redundancyActivationFields');
   const activate = document.getElementById('redundancyActivate');
   const activationCheck = document.getElementById('redundancyActivationCheck');
@@ -29251,22 +29250,22 @@ function wireRedundancyAddressSetup() {
       showEnrollmentResult('Check the selected server addresses before enrollment.');
       return;
     }
-    if (!otherCode.value.trim() || !witnessCode.value.trim() || !witnessAddress.value.trim()) {
-      showEnrollmentResult('Enter both pairing codes and the witness IP.');
+    if (!otherCode.value.trim() || !witnessAddress.value.trim()) {
+      showEnrollmentResult('Enter the other server’s pairing code and the witness IP.');
       return;
     }
-    const controls = [local, other, shared, check, cancel, enroll, witnessAddress, witnessCode, otherCode];
+    const controls = [local, other, shared, check, cancel, enroll, witnessAddress, otherCode];
     controls.forEach(control => { control.disabled = true; });
     showEnrollmentResult('Verifying the machines and enrolling quorum members…');
     try {
       const status = await apiPostJson('/api/redundancy/enrollment', {
         local_address: local.value, other_address: other.value.trim(), shared_address: shared.value.trim(),
         witness_address: witnessAddress.value.trim(),
-        other_code: otherCode.value.trim(), witness_code: witnessCode.value.trim()
+        other_code: otherCode.value.trim()
       }, { timeoutMs: 95000 });
       describeQuorum(status);
       quorumCheck.hidden = false;
-      otherCode.value = witnessCode.value = '';
+      otherCode.value = '';
     } catch (error) {
       showEnrollmentResult(error.message);
     } finally {

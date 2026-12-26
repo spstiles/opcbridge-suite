@@ -50,8 +50,8 @@ def pairing_code():
 
 
 def paired_request(address, code, path, body=None, timeout=8):
-    fingerprint, token = code.strip().split(".")
-    if len(fingerprint) != 64 or len(token) != 32:
+    fingerprint, token = code.strip().split(".") if code is not None else (None, None)
+    if code is not None and (len(fingerprint) != 64 or len(token) != 32):
         raise ValueError("Copy the complete pairing code from the other machine.")
     # The pairing code pins the certificate before any credentials are sent.
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -62,11 +62,11 @@ def paired_request(address, code, path, body=None, timeout=8):
     try:
         connection.connect()
         actual = hashlib.sha256(connection.sock.getpeercert(binary_form=True)).hexdigest()
-        if not hmac.compare_digest(actual, fingerprint):
+        if fingerprint is not None and not hmac.compare_digest(actual, fingerprint):
             raise ValueError("The pairing code does not match this machine's certificate.")
         payload = json.dumps(body).encode() if body is not None else None
         connection.request("POST" if body is not None else "GET", path, body=payload,
-                           headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+                           headers={**({"Authorization": "Bearer " + token} if token else {}), "Content-Type": "application/json"})
         response = connection.getresponse()
         result = json.loads(response.read(256 * 1024))
         if response.status != 200:
@@ -181,7 +181,7 @@ def enroll_cluster(instance, body):
     if addresses[0] not in local_addresses or addresses[1] in local_addresses or addresses[2] in local_addresses or addresses[3] in local_addresses:
         raise ValueError("Verify this server's address and use an unassigned shared IP.")
     other = paired_request(addresses[1], body["other_code"], "/identity")
-    witness = paired_request(addresses[2], body["witness_code"], "/identity")
+    witness = paired_request(addresses[2], None, "/identity")
     if other["instance"] != "peer" or witness["instance"] != "witness":
         raise ValueError("Choose an OPCBridge server and a dedicated witness.")
     plan_path = ROOT / "enrollment/plan.json"
@@ -220,7 +220,7 @@ def enroll_cluster(instance, body):
     def bundle(member):
         return {"member": member, "files": {name: (directory / member / name).read_text() for name in FILES}}
     # Installs are idempotent. Each retry finishes the same prepared cluster.
-    paired_request(addresses[2], body["witness_code"], "/enroll", bundle("witness"))
+    paired_request(addresses[2], None, "/enroll", bundle("witness"))
     paired_request(addresses[1], body["other_code"], "/enroll", bundle("peer2"))
     install_bundle(instance, bundle("peer1"))
     return enrollment_status(instance)
@@ -273,7 +273,10 @@ def serve(instance, group):
         def handle_request(self):
             try:
                 local = isinstance(self.server, socketserver.UnixStreamServer)
-                if not local and not hmac.compare_digest(self.headers.get("Authorization", ""), "Bearer " + token):
+                open_witness_enrollment = instance == "witness" and (
+                    (self.command == "GET" and self.path == "/identity") or
+                    (self.command == "POST" and self.path == "/enroll"))
+                if not local and not open_witness_enrollment and not hmac.compare_digest(self.headers.get("Authorization", ""), "Bearer " + token):
                     self.reply(403, {"ok": False, "error": "The pairing code is incorrect."})
                     return
                 if self.command == "GET" and self.path == "/identity":

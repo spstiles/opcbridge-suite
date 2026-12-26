@@ -283,11 +283,7 @@
                 <label for="redundancyWitnessAddress">Witness IP</label>
                 <input id="redundancyWitnessAddress" type="text" inputmode="decimal">
               </div>
-              <div class="form-row">
-                <label for="redundancyWitnessCode">Witness pairing code</label>
-                <input id="redundancyWitnessCode" type="password" autocomplete="off">
-              </div>
-              <p class="hint">Get the server’s code from its Redundancy card. The witness installer displays its code. Enrollment starts quorum on all three machines.</p>
+              <p class="hint">Get the server’s code from its Redundancy card. An unpaired witness accepts enrollment automatically. An enrolled witness keeps its existing cluster. Enrollment starts quorum on all three machines.</p>
               <button type="button" class="btn primary" id="redundancyEnroll">Enroll servers and witness</button>
               <button type="button" class="btn" id="redundancyQuorumCheck" hidden>Check quorum</button>
               <p id="redundancyEnrollmentResult" role="status" aria-live="polite" hidden></p>

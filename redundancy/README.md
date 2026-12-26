@@ -30,11 +30,10 @@ The two peers and witness also need TCP 2380 between them for quorum.
 From the first server's direct SCADA address, open **Configure Server → Redundancy
 → Set up redundancy**. Check the server and shared addresses. Open the other
 server's Redundancy card and select **Show this server's pairing code**. Copy
-that code and the witness installer's pairing code into the first server's
-enrollment form, enter the witness address, and select **Enroll servers and
+that code into the first server's enrollment form, enter the witness address, and select **Enroll servers and
 witness**.
 
-Pairing codes pin the enrollment service's TLS certificate and authorize
+The other server’s pairing code pins the enrollment service's TLS certificate and authorize
 installation of the member bundle. Only the member's own certificate and key
 are sent to each remote machine. The coordinator keeps the prepared cluster
 privately so retrying after a partial installation uses the same certificates.
@@ -57,11 +56,12 @@ at the shared IP after a role is confirmed. Continue with Workspace setup to
 reconcile existing configurations, and configure the shared identity source
 if the peers use separate user directories.
 
-To retrieve the witness code again on the witness machine, run:
-
-```sh
-sudo python3 /opt/opcbridge-suite/lib/redundancy/enrollment.py --instance witness --show-code
-```
+The witness accepts initial enrollment without a pairing code. Its bootstrap
+HTTPS endpoint uses an unverified certificate during this initial exchange;
+use the intended witness address on a trusted setup network. After enrollment,
+it rejects different member bundles and accepts identical retries. Quorum
+communication uses the enrolled cluster’s authenticated TLS certificates.
+A witness serves one cluster.
 
 ### Test the native role service on enrolled Linux peers
 

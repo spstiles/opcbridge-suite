@@ -61,6 +61,24 @@ class EnrollmentTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "different cluster"):
                     enrollment.install_bundle("peer", self.bundle("peer2"))
 
+    def test_witness_accepts_identical_retry_but_keeps_existing_membership(self):
+        with tempfile.TemporaryDirectory() as root:
+            (Path(root) / "witness").mkdir()
+            real_command = enrollment.command
+            def command(*args, **kwargs):
+                return "" if args[0] == "systemctl" else real_command(*args, **kwargs)
+            with patch.object(enrollment, "ROOT", Path(root)), patch.object(enrollment, "command", command), patch.object(enrollment.os, "chown"), patch.object(enrollment.pwd, "getpwnam", return_value=types.SimpleNamespace(pw_gid=os.getgid())):
+                bundle = self.bundle("witness")
+                enrollment.install_bundle("witness", bundle)
+                enrollment.install_bundle("witness", bundle)
+                changed = self.bundle("witness")
+                config = json.loads(changed["files"]["etcd.json"])
+                config["initial-cluster-token"] += "-different"
+                changed["files"]["etcd.json"] = json.dumps(config)
+                with self.assertRaisesRegex(ValueError, "different cluster"):
+                    enrollment.install_bundle("witness", changed)
+                self.assertEqual((Path(root) / "witness/etcd.json").read_text(), bundle["files"]["etcd.json"])
+
     def test_rejects_untrusted_paths_and_wrong_machine_type_before_installation(self):
         with tempfile.TemporaryDirectory() as root, patch.object(enrollment, "ROOT", Path(root)):
             with self.assertRaisesRegex(ValueError, "wrong installation type"):
@@ -115,6 +133,8 @@ class EnrollmentTests(unittest.TestCase):
                     self.assertEqual(requests, [])
                     self.assertTrue(enrollment.paired_request("127.0.0.1", fingerprint + "." + token, "/identity")["ok"])
                     self.assertEqual(requests, ["Bearer " + token])
+                    self.assertTrue(enrollment.paired_request("127.0.0.1", None, "/identity")["ok"])
+                    self.assertEqual(requests, ["Bearer " + token, None])
             finally:
                 server.shutdown()
                 thread.join()
