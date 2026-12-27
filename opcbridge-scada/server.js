@@ -3946,8 +3946,14 @@ const server = http.createServer(async (req, res) => {
       const auth = await fetchOpcbridgeAuthStatus(req, cfg);
       const cookie = String(req.headers.cookie || '').split(';').map(value => value.trim())
         .find(value => /^OPCBRIDGE_ADMIN_TOKEN=r1-[0-9a-f]{64}$/.test(value));
-      if (!authStatusHasPerm(auth, 'opcbridge.edit_config') || !cookie) {
-        sendJson(res, 403, { ok: false, error: 'A shared session with Workspace editing permission is required.' });
+      if (!authStatusHasPerm(auth, 'opcbridge.edit_config')) {
+        sendJson(res, 403, { ok: false, code: 'workspace_permission_required',
+          error: 'The current login does not have Workspace editing permission.' });
+        return;
+      }
+      if (!cookie) {
+        sendJson(res, 403, { ok: false, code: 'shared_session_required',
+          error: 'Workspace editing permission is confirmed, but this login is a local session. A shared login session is required to update both servers.' });
         return;
       }
       const relay = (method, path, body = null, timeout = 15000) => remoteUserDirectoryJson(

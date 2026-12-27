@@ -28593,6 +28593,11 @@ window.addEventListener("load", startAutoRefresh);
 			                resp["timeoutMinutes"] = g_userStoreConfigured ? g_authTimeoutMinutes : 0;
 			                resp["auth_debug"] = admin_session_diagnostics_for_status(userLoggedIn ? &sess : nullptr);
 			                resp["auth_debug"]["cookie_present"] = !get_cookie_value(req, "OPCBRIDGE_ADMIN_TOKEN").empty();
+                        resp["auth_debug"]["shared_session_cookie"] = RedundancySessions::isSharedToken(
+                            get_cookie_value(req, "OPCBRIDGE_ADMIN_TOKEN"));
+                        resp["auth_debug"]["shared_session_configured"] =
+                            std::getenv("OPCBRIDGE_SHARED_SESSION_HOST") != nullptr &&
+                            std::getenv("OPCBRIDGE_SHARED_SESSION_SOCKET") != nullptr;
 			                resp["groups"] = json::array();
 				                for (const auto &r : g_authRoles) {
 				                    resp["groups"].push_back({
