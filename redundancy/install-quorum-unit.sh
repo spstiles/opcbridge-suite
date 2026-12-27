@@ -57,7 +57,7 @@ install_enrollment_service() {
   local instance="$1" source_dir="$2" prefix="$3" group="$4"
   local start_service="${5:-1}" enable_service="${6:-1}"
   install -d -m 0755 "$prefix/lib/redundancy"
-  install -m 0644 "$source_dir/enrollment.py" "$source_dir/activation.py" "$source_dir/lab.py" \
+  install -m 0644 "$source_dir/enrollment.py" "$source_dir/activation.py" "$source_dir/accounts.py" "$source_dir/lab.py" \
     "$source_dir/screen_sync.py" "$source_dir/workspace_plan.py" "$source_dir/shared_ip.py" \
     "$source_dir/io_grant.py" "$prefix/lib/redundancy/"
   install -m 0755 "$source_dir/enable_lab_role.sh" "$prefix/lib/redundancy/"

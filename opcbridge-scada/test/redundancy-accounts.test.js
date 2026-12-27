@@ -1,0 +1,114 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const source = fs.readFileSync(`${__dirname}/../server.js`, 'utf8');
+const start = source.indexOf('async function redundancyAccountsLocal(');
+const end = source.indexOf('\nfunction redundancyNetworkAddresses()', start);
+
+function harness(failImport = false) {
+  const calls = [], saved = [];
+  const context = vm.createContext({
+    ADMIN_TOKEN: 'private-service-token', identitySyncRunning: false,
+    localOpcbridgeCandidate: () => ({}),
+    authStatusHasPerm: (status, permission) => status.user.permissions.includes(permission),
+    crypto: require('node:crypto'),
+    readIdentitySyncConfig: () => ({ mode: 'local' }),
+    writeIdentitySyncConfig: value => saved.push(value),
+    exportRemoteUserDirectory: async () => ({ file: 'source-directory', passphrase: 'transfer', users: 3, groups: 1 }),
+    remoteUserDirectoryJson: async (_candidate, method, route, body, cookie, headers) => {
+      calls.push({ method, route, body, cookie, headers });
+      if (route === '/auth/status') return { ok: true, json: { identity: { mode: 'local' },
+        user_logged_in: true, users: [{}, {}, {}], groups: [{}],
+        user: { permissions: ['auth.manage_users', 'opcbridge.edit_config'] } } };
+      if (route === '/auth/login') return { ok: true, cookie: `OPCBRIDGE_ADMIN_TOKEN=r1-${'a'.repeat(64)}`, json: {} };
+      if (route === '/auth/directory/export') return { ok: true, json: { file: 'original-directory' } };
+      if (route === '/auth/directory/import' && body.file === 'source-directory' && failImport) {
+        return { ok: false, json: { error: 'Import failed' } };
+      }
+      return { ok: true, json: {} };
+    }
+  });
+  vm.runInContext(source.slice(start, end), context);
+  return { context, calls, saved };
+}
+
+test('account setup synchronizes the central cache and saves ongoing synchronization', async () => {
+  const { context, calls, saved } = harness();
+  const result = await context.redundancyAccountsLocal({ action: 'configure', source_address: '192.0.2.1',
+    source_name: 'lmde1', username: 'admin', password: 'secret' });
+  assert.equal(result.users, 3);
+  const imported = calls.find(call => call.route === '/auth/directory/import');
+  assert.equal(imported.body.file, 'source-directory');
+  const switched = calls.find(call => call.route === '/auth/identity');
+  assert.equal(switched.body.mode, 'central');
+  assert.equal(switched.headers['X-OPCBridge-Redundancy-Setup'], '1');
+  assert.equal(saved[0].central_url, '192.0.2.1');
+  assert.equal(saved[0].password, 'secret');
+  assert.equal(context.identitySyncRunning, false);
+});
+
+test('failed account import restores the previous active directory and settings', async () => {
+  const { context, calls, saved } = harness(true);
+  await assert.rejects(context.redundancyAccountsLocal({ action: 'configure', source_address: '192.0.2.1',
+    source_name: 'lmde1', username: 'admin', password: 'secret' }), /Import failed/);
+  const imports = calls.filter(call => call.route === '/auth/directory/import');
+  assert.equal(imports.at(-1).body.file, 'original-directory');
+  const switches = calls.filter(call => call.route === '/auth/identity');
+  assert.equal(switches.at(-1).body.mode, 'local');
+  assert.equal(saved.at(-1).mode, 'local');
+  assert.equal(context.identitySyncRunning, false);
+});
+
+test('source credential preflight logs out without returning a token', async () => {
+  const { context, calls } = harness();
+  const result = await context.redundancyAccountsLocal({ action: 'source-check', username: 'admin', password: 'secret' });
+  assert.equal(result.cookie, undefined);
+  assert.equal(calls.at(-1).route, '/auth/logout');
+});
+
+test('internal account actions reject network requests and wrong local capabilities', async () => {
+  const from = source.indexOf("  if (url.pathname === '/api/redundancy/accounts-local')");
+  const to = source.indexOf("  if (['/api/redundancy/accounts-preview'", from);
+  const responses = [];
+  let actions = 0;
+  const context = vm.createContext({
+    url: { pathname: '/api/redundancy/accounts-local' }, fs: { readFileSync: () => 'secret' },
+    timingSafeEqualStr: (a, b) => a === b,
+    sendJson: (_res, status) => responses.push(status),
+    readBody: async () => Buffer.from('{"action":"summary"}'),
+    redundancyAccountsLocal: async () => { actions++; return { ok: true }; }
+  });
+  const handler = vm.runInContext(`(async (req,res)=>{${source.slice(from, to)}})`, context);
+  for (const [remoteAddress, token, expected] of [
+    ['192.0.2.5', 'secret', 403], ['127.0.0.1', 'wrong', 403], ['127.0.0.1', 'secret', 200]
+  ]) {
+    await handler({ socket: { remoteAddress }, method: 'POST',
+      headers: { 'x-opcbridge-enrollment': token, 'content-type': 'application/json' } }, {});
+    assert.equal(responses.at(-1), expected);
+  }
+  assert.equal(actions, 1);
+});
+
+test('card refresh keeps Workspace merging unavailable until shared account verification completes', async () => {
+  const app = fs.readFileSync(`${__dirname}/../public/app.js`, 'utf8');
+  const from = app.indexOf('async function refreshRedundancyStatus()');
+  const to = app.indexOf('\nfunction wireRedundancyAddressSetup()', from);
+  for (const verified of [false, true]) {
+    const els = Object.fromEntries(['overviewRedundancyStatus', 'configureRedundancyStatus',
+      'overviewRedundancyDifferences', 'configureWorkspaceSetup', 'configureWorkspaceImport',
+      'configureRedundancyStart', 'configureRedundancyAddresses', 'configureRedundancyWitnessNote']
+      .map(name => [name, { hidden: true }]));
+    const context = vm.createContext({
+      els, canEditConfig: () => true, canAccessConfigureTab: () => true,
+      apiGet: async route => route.endsWith('/enrollment')
+        ? { enrolled: true, accounts: { shared_login_verified: verified } }
+        : { configured: true, status: { quorum_ok: true, active_hostname: 'lmde1', detail: 'active' } }
+    });
+    vm.runInContext(app.slice(from, to), context);
+    await context.refreshRedundancyStatus();
+    assert.equal(els.configureWorkspaceSetup.hidden, !verified);
+    assert.equal(els.configureWorkspaceImport.hidden, !verified);
+    assert.equal(els.configureRedundancyStatus.textContent.includes('User account setup required'), !verified);
+  }
+});

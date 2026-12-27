@@ -1611,7 +1611,7 @@ function redundancyEnrollmentRequest(method, requestPath, body = null) {
     const raw = body === null ? null : Buffer.from(JSON.stringify(body));
     const request = http.request({
       socketPath: '/run/opcbridge-enrollment/control.sock', path: requestPath, method,
-      timeout: requestPath === '/activation' ? 300000 : 90000,
+      timeout: ['/activation', '/accounts-setup'].includes(requestPath) ? 300000 : 90000,
       headers: raw ? { 'Content-Type': 'application/json', 'Content-Length': raw.length } : {}
     }, response => {
       const chunks = [];
@@ -1631,6 +1631,103 @@ function redundancyEnrollmentRequest(method, requestPath, body = null) {
     request.on('timeout', () => request.destroy(new Error('Enrollment timed out. Retry the same settings to finish.')));
     request.end(raw);
   });
+}
+
+// Reachable only through the root enrollment helper's loopback capability.
+async function redundancyAccountsLocal(body) {
+  const core = (method, route, payload = null, cookie = '', headers = {}) =>
+    remoteUserDirectoryJson(localOpcbridgeCandidate(), method, route, payload, cookie, headers, 15000);
+  const service = { 'X-Admin-Token': ADMIN_TOKEN, 'X-OPCBridge-Redundancy-Setup': '1' };
+  const checked = result => {
+    if (!result.ok) throw new Error(result.json?.error || result.error || 'Account setup request failed.');
+    return result;
+  };
+  if (body.action === 'summary') {
+    const result = checked(await core('GET', '/auth/status', null, '', service));
+    return { ok: true, users: result.json.users?.length || 0,
+      groups: result.json.groups?.length || 0, mode: result.json.identity?.mode || 'local' };
+  }
+  if (['source-check', 'login'].includes(body.action)) {
+    const before = checked(await core('GET', '/auth/status', null, '', service));
+    if (before.json.identity?.mode !== 'local') {
+      throw new Error('The selected source already uses a central directory. Select its original source or restore its local directory in Users first.');
+    }
+    const headers = body.action === 'login' ? { 'X-OPCBridge-Login-Host': body.shared_address } : {};
+    const login = checked(await core('POST', '/auth/login', { username: body.username, password: body.password }, '', headers));
+    const cookie = login.cookie;
+    let keepSession = false;
+    try {
+      const status = checked(await core('GET', '/auth/status', null, cookie));
+      if (!authStatusHasPerm(status.json, 'auth.manage_users') || !authStatusHasPerm(status.json, 'opcbridge.edit_config')) {
+        throw new Error('The selected account must have user-management and Workspace editing permissions.');
+      }
+      if (body.action === 'login') {
+        if (!/^OPCBRIDGE_ADMIN_TOKEN=r1-[0-9a-f]{64}$/.test(cookie)) {
+          throw new Error('The account source did not create a shared login. Check activation on that server.');
+        }
+        keepSession = true;
+        return { ok: true, cookie };
+      }
+      return { ok: true };
+    } finally {
+      if (!keepSession) await core('POST', '/auth/logout', {}, cookie);
+    }
+  }
+  if (body.action === 'configure') {
+    if (identitySyncRunning) throw new Error('Account synchronization is already running. Try again shortly.');
+    identitySyncRunning = true;
+    let previous, backup, identity, changed = false;
+    try {
+      // Verify source access before changing the preserved local directory or active mode.
+      const directory = await exportRemoteUserDirectory({ address: body.source_address,
+        username: body.username, password: body.password });
+      previous = readIdentitySyncConfig();
+      identity = checked(await core('GET', '/auth/status', null, '', service)).json.identity;
+      const passphrase = crypto.randomBytes(32).toString('hex');
+      backup = { passphrase, ...checked(await core('POST', '/auth/directory/export', { passphrase }, '', service)).json };
+      const next = { mode: 'central', central_name: body.source_name,
+        central_url: body.source_address, username: body.username, password: body.password,
+        interval_ms: 60000, last_sync_ms: 0, last_error: '' };
+      checked(await core('PUT', '/auth/identity', next, '', service));
+      changed = true;
+      checked(await core('POST', '/auth/directory/import', {
+        file: directory.file, passphrase: directory.passphrase, mode: 'replace', preview: false
+      }, '', service));
+      next.last_sync_ms = Date.now();
+      checked(await core('PUT', '/auth/identity/sync-status', {
+        last_sync_ms: next.last_sync_ms, revision: next.last_sync_ms, last_error: ''
+      }, '', service));
+      writeIdentitySyncConfig(next);
+      return { ok: true, users: directory.users, groups: directory.groups };
+    } catch (error) {
+      if (changed) {
+        try {
+          checked(await core('PUT', '/auth/identity', identity, '', service));
+          checked(await core('POST', '/auth/directory/import', {
+            file: backup.file, passphrase: backup.passphrase, mode: 'replace', preview: false
+          }, '', service));
+          writeIdentitySyncConfig(previous);
+        } catch {
+          throw new Error('Account setup failed and the previous active directory could not be restored. The preserved local directory remains available in Users → Identity Source.');
+        }
+      }
+      throw error;
+    } finally {
+      identitySyncRunning = false;
+    }
+  }
+  if (body.action === 'verify') {
+    const result = checked(await core('GET', '/auth/status', null, body.cookie));
+    if (!result.json.user_logged_in || !authStatusHasPerm(result.json, 'opcbridge.edit_config')) {
+      throw new Error('This server does not accept the shared login. Account synchronization is not complete.');
+    }
+    return { ok: true };
+  }
+  if (body.action === 'logout') {
+    checked(await core('POST', '/auth/logout', {}, body.cookie));
+    return { ok: true };
+  }
+  throw new Error('Unsupported account setup action.');
 }
 
 function redundancyNetworkAddresses() {
@@ -4096,6 +4193,48 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, 200, { ...result.json, instance: LIVE_TAGS_INSTANCE });
     } catch {
       sendJson(res, 502, { ok: false, error: 'Could not read both saved Workspaces. Check that both lab sync agents are running.' });
+    }
+    return;
+  }
+
+  if (url.pathname === '/api/redundancy/accounts-local') {
+    const remote = String(req.socket.remoteAddress || '').replace(/^::ffff:/, '');
+    let secret = '';
+    try { secret = fs.readFileSync('/run/opcbridge-enrollment/accounts-token', 'utf8').trim(); } catch {}
+    if (remote !== '127.0.0.1' || !secret ||
+        !timingSafeEqualStr(secret, req.headers['x-opcbridge-enrollment'])) {
+      sendJson(res, 403, { ok: false, error: 'Enrollment service authentication required.' });
+      return;
+    }
+    if (req.method !== 'POST' || String(req.headers['content-type'] || '').split(';')[0] !== 'application/json') {
+      sendJson(res, 405, { ok: false, error: 'Account setup requires a JSON POST.' });
+      return;
+    }
+    try {
+      const body = JSON.parse((await readBody(req, 16384)).toString('utf8'));
+      sendJson(res, 200, await redundancyAccountsLocal(body));
+    } catch (error) {
+      sendJson(res, 400, { ok: false, error: String(error.message || error) });
+    }
+    return;
+  }
+
+  if (['/api/redundancy/accounts-preview', '/api/redundancy/accounts-setup'].includes(url.pathname)) {
+    if (!await requireManageServerPerm()) return;
+    if (!await localCallerCanManageUsers(String(req.headers.cookie || ''))) {
+      sendJson(res, 403, { ok: false, error: 'User-management permission required.' });
+      return;
+    }
+    if (req.method !== 'POST' || String(req.headers['content-type'] || '').split(';')[0] !== 'application/json') {
+      sendJson(res, 405, { ok: false, error: 'Account setup requires a JSON POST.' });
+      return;
+    }
+    try {
+      const body = JSON.parse((await readBody(req, 16384)).toString('utf8'));
+      const result = await redundancyEnrollmentRequest('POST', url.pathname.replace('/api/redundancy', ''), body);
+      sendJson(res, result.status, result.json);
+    } catch {
+      sendJson(res, 503, { ok: false, error: 'Account setup could not reach the enrollment service. Verify the updated core and SCADA are installed on both servers.' });
     }
     return;
   }

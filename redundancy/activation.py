@@ -161,6 +161,14 @@ def activate_cluster(body):
     identity, config = cluster_identity()
     if config["name"] != "peer1":
         raise ValueError("Enable redundancy from the server that enrolled the cluster.")
+    accounts_path = enrollment.ROOT / "enrollment/accounts.json"
+    if not accounts_path.exists():
+        raise ValueError("Choose and synchronize the user account source before enabling redundancy.")
+    account_state = json.loads(accounts_path.read_text())
+    if account_state.get("cluster_identity") != identity:
+        raise ValueError("The account setup belongs to a different cluster.")
+    if not account_state.get("shared_login_verified") and not all(body.get(key) for key in ("username", "password")):
+        raise ValueError("Enter the selected account source’s credentials to verify login after activation.")
     shared = str(ipaddress.IPv4Address(body["shared_address"]))
     if shared in (local_address, other_address, witness_address):
         raise ValueError("The shared IP must differ from all three machine addresses.")
@@ -176,4 +184,11 @@ def activate_cluster(body):
     start_activation(request)
     saved["addresses"][3] = shared
     enrollment.atomic_json(plan_path, saved)
+    if not account_state.get("shared_login_verified"):
+        import accounts
+        try:
+            accounts.setup({"source": account_state["source"], "username": body["username"],
+                            "password": body["password"], "other_code": code})
+        except ValueError as error:
+            raise ValueError(f"Redundancy roles are enabled, but account verification failed: {error}") from error
     return {"ok": True, "enabled": True, "shared_address": shared, "hostnames": saved["hostnames"]}

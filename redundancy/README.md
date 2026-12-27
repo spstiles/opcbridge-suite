@@ -39,8 +39,22 @@ are sent to each remote machine. The coordinator keeps the prepared cluster
 privately so retrying after a partial installation uses the same certificates.
 An already-enrolled machine rejects a different bundle.
 
-Select **Check quorum** until the card confirms quorum. Below that result,
-enter the desired shared IP and the other server's pairing code, then select
+Select **Check quorum** until the card confirms quorum. The **User accounts**
+step lists both hostnames and their user/group counts. Choose **Use accounts from**,
+enter an administrator username and password from that server, and select
+**Use these accounts**. The selected source must use its local directory; this
+avoids creating a cycle between central-directory clients. The other server
+preserves its local directory and uses the existing central-directory cache and
+periodic synchronization. The synchronization credentials are stored in that
+server's protected identity-sync configuration, as with the Users panel.
+
+Account setup can also be completed after activation through **Review redundancy
+setup** at the shared IP. It works from either active server. After activation,
+it creates a temporary shared login and checks that both cores accept it before
+unlocking **Set up redundant Workspace**. The verification login is logged out
+after the check. Each browser then signs in using the selected directory.
+
+Below the account result, enter the desired shared IP and the other server's pairing code, then select
 **Enable redundancy**. The shared IP can be changed here before activation
 without enrolling the cluster again.
 
@@ -53,8 +67,8 @@ IP requires a separate reconfiguration workflow.
 
 **Check activation** confirms which server holds the role. Open SCADA or HMI
 at the shared IP after a role is confirmed. Continue with Workspace setup to
-reconcile existing configurations, and configure the shared identity source
-if the peers use separate user directories.
+reconcile existing configurations. Account synchronization and shared-login
+verification must be complete before the Workspace setup button is available.
 
 The witness accepts initial enrollment without a pairing code. Its bootstrap
 HTTPS endpoint uses an unverified certificate during this initial exchange;

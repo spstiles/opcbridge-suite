@@ -28638,7 +28638,10 @@ window.addEventListener("load", startAutoRefresh);
 			                json resp;
 			                try {
 			                    AdminSessionInfo sess;
-			                    if (!get_session_from_request(req, sess) || sess.username == "service" || !session_has_permission(sess, "auth.manage_users")) {
+			                    if (!get_session_from_request(req, sess) || !session_has_permission(sess, "auth.manage_users") ||
+                            (sess.username == "service" &&
+                             (req.remote_addr != "127.0.0.1" ||
+                              req.get_header_value("X-OPCBridge-Redundancy-Setup") != "1"))) {
 			                        resp = {{"ok", false}, {"error", "User-management permission required."}};
 			                        res.status = 403;
 			                        res.set_content(resp.dump(2), "application/json");

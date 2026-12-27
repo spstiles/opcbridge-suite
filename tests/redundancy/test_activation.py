@@ -15,6 +15,7 @@ class ActivationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             (root / "enrollment").mkdir()
+            (root / "enrollment/accounts.json").write_text(json.dumps({"cluster_identity": "cluster", "source": "peer1", "shared_login_verified": True}))
             plan = {"addresses": ["192.168.217.143", "192.168.217.145", "192.168.217.146", "192.168.217.150"],
                     "hostnames": {"peer1": "lmde1", "peer2": "lmde2", "witness": "witness"}}
             (root / "enrollment/plan.json").write_text(json.dumps(plan))
@@ -37,6 +38,7 @@ class ActivationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             (root / "enrollment").mkdir()
+            (root / "enrollment/accounts.json").write_text(json.dumps({"cluster_identity": "cluster", "source": "peer1", "shared_login_verified": True}))
             (root / "enrollment/plan.json").write_text(json.dumps({
                 "addresses": ["192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.2.50"], "hostnames": {}
             }))
@@ -49,6 +51,20 @@ class ActivationTests(unittest.TestCase):
             with patch.object(enrollment, "ROOT", root),                     patch.object(activation, "cluster_identity", return_value=("cluster", {"name": "peer1"})),                     patch.object(activation, "activation_plan", return_value=({}, None)),                     patch.object(enrollment, "paired_request", side_effect=remote),                     patch.object(activation, "start_activation") as start:
                 with self.assertRaisesRegex(ValueError, "Guard failed"):
                     activation.activate_cluster({"shared_address": "192.0.2.60", "other_code": "code"})
+                start.assert_not_called()
+
+    def test_activation_requires_account_setup_before_starting_roles(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "enrollment").mkdir()
+            (root / "enrollment/plan.json").write_text(json.dumps({
+                "addresses": ["192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.2.50"], "hostnames": {}
+            }))
+            with patch.object(enrollment, "ROOT", root), \
+                 patch.object(activation, "cluster_identity", return_value=("cluster", {"name": "peer1"})), \
+                 patch.object(activation, "start_activation") as start:
+                with self.assertRaisesRegex(ValueError, "account source"):
+                    activation.activate_cluster({"shared_address": "192.0.2.50", "other_code": "code"})
                 start.assert_not_called()
 
     def test_retry_with_another_shared_ip_is_rejected_after_activation_begins(self):

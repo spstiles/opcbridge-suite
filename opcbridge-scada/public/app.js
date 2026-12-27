@@ -29090,8 +29090,8 @@ async function refreshRedundancyStatus() {
     element.hidden = !configured;
     differences.hidden = !configured || !canAccessConfigureTab() ||
       (workspace !== 'differs' && screen_sync !== 'conflict');
-    els.configureWorkspaceSetup.hidden = !configured || !canEditConfig();
-    els.configureWorkspaceImport.hidden = !configured || !canEditConfig();
+    els.configureWorkspaceSetup.hidden = !configured || !enrollment?.accounts?.shared_login_verified || !canEditConfig();
+    els.configureWorkspaceImport.hidden = !configured || !enrollment?.accounts?.shared_login_verified || !canEditConfig();
     els.configureRedundancyStart.textContent = configured ? 'Review redundancy setup'
       : enrollment?.enrolled ? 'Continue redundancy setup' : 'Set up redundancy';
     els.configureRedundancyStart.hidden = !canAccessConfigureTab() ||
@@ -29099,7 +29099,9 @@ async function refreshRedundancyStatus() {
     els.configureRedundancyWitnessNote.hidden = configured || Boolean(enrollment?.enrolled) || !canAccessConfigureTab();
     if (!configured) {
       cardStatus.textContent = enrollment?.enrolled
-        ? enrollment.quorum
+        ? !enrollment.accounts
+          ? 'Redundancy • Enrolled—choose a user account source to continue.'
+          : enrollment.quorum
           ? 'Redundancy • Enrolled—ready to activate.'
           : 'Redundancy • Enrolled—waiting for quorum before activation.'
         : enrollment
@@ -29130,7 +29132,9 @@ async function refreshRedundancyStatus() {
       pending: 'HMI screen sync is in progress'
     }[screen_sync];
     element.textContent = [summary, workspaceStatus, screenStatus, ...failedServices].filter(Boolean).join(' • ');
-    cardStatus.textContent = element.textContent;
+    cardStatus.textContent = enrollment && !enrollment.accounts?.shared_login_verified
+      ? `${element.textContent} • User account setup required before Workspace merging.`
+      : element.textContent;
   } catch {
     differences.hidden = true;
     cardStatus.textContent = 'Redundancy status unavailable.';
@@ -29158,6 +29162,20 @@ function wireRedundancyAddressSetup() {
   const quorumCheck = document.getElementById('redundancyQuorumCheck');
   const otherCode = document.getElementById('redundancyOtherCode');
   const witnessAddress = document.getElementById('redundancyWitnessAddress');
+  const accounts = document.getElementById('redundancyAccountsFields');
+  const accountsReview = document.getElementById('redundancyAccountsReview');
+  const accountsSource = document.getElementById('redundancyAccountsSource');
+  const accountsUsername = document.getElementById('redundancyAccountsUsername');
+  const accountsPassword = document.getElementById('redundancyAccountsPassword');
+  const accountsApply = document.getElementById('redundancyAccountsApply');
+  const accountsResult = document.getElementById('redundancyAccountsResult');
+  let accountState = null;
+  let enrollmentComplete = false;
+  const showAccountsResult = message => {
+    accountsResult.hidden = false;
+    accountsResult.textContent = message;
+    accountsResult.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  };
   const activation = document.getElementById('redundancyActivationFields');
   const activate = document.getElementById('redundancyActivate');
   const activationCheck = document.getElementById('redundancyActivationCheck');
@@ -29192,11 +29210,23 @@ function wireRedundancyAddressSetup() {
     showEnrollmentResult(status.quorum
       ? `Quorum confirmed${names ? ` for ${names}` : ''}. Enrollment is complete.`
       : 'The members are enrolled. Waiting for quorum. Click Check quorum to check again.');
-    activation.hidden = !status.quorum || status.member !== 'peer1';
-    enroll.disabled = Boolean(status.enrolled);
+    accountState = status.accounts || null;
+    accounts.hidden = !status.quorum || !['peer1', 'peer2'].includes(status.member);
+    if (!accounts.hidden && !accountState && otherCode.value.trim() && !accountsReview.disabled && accountsSource.options.length === 1 && !accountsSource.value) {
+      accountsReview.click();
+    }
+    activation.hidden = !status.quorum || status.member !== 'peer1' || !accountState;
+    if (accountState) {
+      accountsSource.replaceChildren(new Option(status.hostnames?.[accountState.source] || accountState.source, accountState.source));
+      showAccountsResult(accountState.shared_login_verified
+        ? `Accounts synchronized from ${status.hostnames?.[accountState.source] || accountState.source}. Shared login verified on both servers.`
+        : `Accounts synchronized from ${status.hostnames?.[accountState.source] || accountState.source}. Shared login will be verified when redundancy is enabled.`);
+    }
+    enrollmentComplete = Boolean(status.enrolled);
+    enroll.disabled = enrollmentComplete;
     if (activationAddress.value === '') activationAddress.value = status.activation?.shared_address || status.addresses?.[3] || shared.value;
     document.getElementById('redundancyOtherCodeLabel').textContent =
-      `${status.hostnames?.peer2 || 'Other server'}’s pairing code`;
+      `${status.hostnames?.[status.member === 'peer2' ? 'peer1' : 'peer2'] || 'Other server'}’s pairing code`;
     activationCheck.hidden = !status.activation;
     if (status.activation?.phase === 'enabled') {
       activationAddress.value = status.activation.shared_address;
@@ -29205,6 +29235,59 @@ function wireRedundancyAddressSetup() {
       showActivationResult(`Roles enabled on this server. Shared IP ${status.activation.shared_address}. Click Check activation to confirm the active server.`);
     }
   };
+  accountsReview.addEventListener('click', async () => {
+    if (!otherCode.value.trim()) {
+      showAccountsResult('Enter the other server’s pairing code above to review both servers.');
+      return;
+    }
+    accountsReview.disabled = true;
+    showAccountsResult('Reading user accounts from both servers…');
+    try {
+      const result = await apiPostJson('/api/redundancy/accounts-preview', { other_code: otherCode.value.trim() }, { timeoutMs: 95000 });
+      accountsSource.replaceChildren(new Option('Choose an account source', ''));
+      for (const [peer, info] of Object.entries(result.servers)) {
+        const option = new Option(`${info.hostname} — ${info.users} users, ${info.groups} groups${info.mode === 'central' ? ' (uses a central directory)' : ''}`, peer);
+        option.disabled = info.mode !== 'local';
+        accountsSource.add(option);
+      }
+      if (accountState) accountsSource.value = accountState.source;
+      showAccountsResult('Choose the account source and enter an administrator account from that server.');
+    } catch (error) { showAccountsResult(error.message); }
+    finally { accountsReview.disabled = false; }
+  });
+  accountsApply.addEventListener('click', async () => {
+    if (!accountsSource.value || !accountsUsername.value.trim() || !accountsPassword.value || !otherCode.value.trim()) {
+      showAccountsResult('Choose an account source, enter its administrator credentials, and enter the other server’s pairing code above.');
+      return;
+    }
+    const controls = [accountsReview, accountsApply, accountsSource, accountsUsername, accountsPassword, activate, enroll, otherCode, cancel];
+    controls.forEach(control => { control.disabled = true; });
+    showAccountsResult('Synchronizing accounts and checking access…');
+    try {
+      const result = await apiPostJson('/api/redundancy/accounts-setup', {
+        source: accountsSource.value, username: accountsUsername.value.trim(), password: accountsPassword.value,
+        other_code: otherCode.value.trim()
+      }, { timeoutMs: 305000 });
+      // The selected directory may replace the current login's identity on this server.
+      await apiPostJson('/api/opcbridge/auth/login', {
+        username: accountsUsername.value.trim(), password: accountsPassword.value
+      });
+      describeQuorum(await apiGet('/api/redundancy/enrollment'));
+      showAccountsResult(result.shared_login_verified
+        ? `Accounts synchronized from ${result.hostname}. Shared login verified on both servers. Workspace setup is ready.`
+        : `Accounts synchronized from ${result.hostname}. Continue below to enable redundancy and verify shared login.`);
+      if (result.shared_login_verified) accountsPassword.value = '';
+      await refreshRedundancyStatus();
+    } catch (error) {
+      try { describeQuorum(await apiGet('/api/redundancy/enrollment')); } catch {}
+      showAccountsResult(error.message);
+    }
+    finally {
+      controls.forEach(control => { control.disabled = false; });
+      enroll.disabled = enrollmentComplete;
+      if (activationAddress.disabled) activate.disabled = true;
+    }
+  });
   const checkActivation = async () => {
     const response = await apiGet('/api/redundancy/status');
     const role = response.status;
@@ -29223,19 +29306,26 @@ function wireRedundancyAddressSetup() {
     finally { activationCheck.disabled = false; }
   });
   activate.addEventListener('click', async () => {
+    if (!accountState?.shared_login_verified && (!accountsUsername.value.trim() || !accountsPassword.value)) {
+      showActivationResult('Enter the selected account source’s administrator credentials above to verify shared login after activation.');
+      return;
+    }
     if (!activationAddress.value.trim() || !otherCode.value.trim()) {
       showActivationResult('Enter the shared IP and the other server’s pairing code.');
       return;
     }
-    const controls = [local, other, shared, check, cancel, enroll, quorumCheck, activationAddress, otherCode, activate];
+    const controls = [local, other, shared, check, cancel, enroll, quorumCheck, activationAddress, otherCode, activate, accountsReview, accountsApply, accountsSource, accountsUsername, accountsPassword];
     controls.forEach(control => { control.disabled = true; });
     showActivationResult('Preparing both servers and enabling redundancy…');
     try {
       const response = await apiPostJson('/api/redundancy/activate', {
-        shared_address: activationAddress.value.trim(), other_code: otherCode.value.trim()
+        shared_address: activationAddress.value.trim(), other_code: otherCode.value.trim(),
+        username: accountsUsername.value.trim(), password: accountsPassword.value
       }, { timeoutMs: 305000 });
       shared.value = response.shared_address;
+      describeQuorum(await apiGet('/api/redundancy/enrollment'));
       otherCode.value = '';
+      accountsPassword.value = '';
       activationCheck.hidden = false;
       await checkActivation();
     } catch (error) {
@@ -29243,6 +29333,7 @@ function wireRedundancyAddressSetup() {
       activationCheck.hidden = false;
     } finally {
       controls.forEach(control => { control.disabled = false; });
+      enroll.disabled = enrollmentComplete;
       try {
         const status = await apiGet('/api/redundancy/enrollment');
         if (status.activation?.phase === 'enabled') {
@@ -29281,6 +29372,7 @@ function wireRedundancyAddressSetup() {
       showEnrollmentResult(error.message);
     } finally {
       controls.forEach(control => { control.disabled = false; });
+      enroll.disabled = enrollmentComplete;
     }
   });
   start.addEventListener('click', async () => {
@@ -29299,12 +29391,16 @@ function wireRedundancyAddressSetup() {
       start.hidden = true;
       const existing = await apiGet('/api/redundancy/enrollment').catch(() => null);
       if (existing?.addresses) {
-        [local.value, other.value, witnessAddress.value, shared.value] = existing.addresses;
+        const [first, second, witness, sharedAddress] = existing.addresses;
+        local.value = existing.member === 'peer2' ? second : first;
+        other.value = existing.member === 'peer2' ? first : second;
+        witnessAddress.value = witness;
+        shared.value = sharedAddress;
         checkedAddresses = addressSelection();
         enrollment.hidden = false;
         quorumCheck.hidden = !existing.enrolled;
         document.getElementById('redundancyOtherCodeLabel').textContent =
-          `${existing.hostnames?.peer2 || 'Other server'}’s pairing code`;
+          `${existing.hostnames?.[existing.member === 'peer2' ? 'peer1' : 'peer2'] || 'Other server'}’s pairing code`;
         if (existing.enrolled) describeQuorum(existing);
       }
       (local.value ? other : local).focus();
@@ -29316,6 +29412,7 @@ function wireRedundancyAddressSetup() {
   });
   cancel.addEventListener('click', () => {
     form.hidden = true;
+    accountsPassword.value = '';
     start.hidden = false;
     start.focus();
   });
@@ -29326,6 +29423,8 @@ function wireRedundancyAddressSetup() {
     enrollmentResult.textContent = '';
     enrollment.hidden = true;
     activation.hidden = true;
+    accounts.hidden = true;
+    accountsPassword.value = '';
   });
   form.addEventListener('submit', async event => {
     event.preventDefault();
@@ -29344,6 +29443,7 @@ function wireRedundancyAddressSetup() {
       result.textContent = error.message;
     } finally {
       controls.forEach(control => { control.disabled = false; });
+      enroll.disabled = enrollmentComplete;
     }
   });
 }

@@ -231,6 +231,12 @@ def enrollment_status(instance):
     if result["enrolled"]:
         config = json.loads((ROOT / instance / "etcd.json").read_text())
         result["member"] = config["name"]
+        from urllib.parse import urlsplit
+        urls = dict(item.split("=", 1) for item in config["initial-cluster"].split(","))
+        result["addresses"] = [urlsplit(urls[member]).hostname for member in ("peer1", "peer2", "witness")] + [""]
+        names_path = ROOT / "member-names.json"
+        if names_path.exists():
+            result["hostnames"] = json.loads(names_path.read_text())
         try:
             raw = command("etcdctl", "--endpoints=https://127.0.0.1:2379",
                           "--cacert=ca.crt", "--cert=member.crt", "--key=member.key",
@@ -248,6 +254,11 @@ def enrollment_status(instance):
     activation_path = ROOT / "enrollment/activation.json"
     if activation_path.exists():
         result["activation"] = json.loads(activation_path.read_text())
+        if result.get("addresses"):
+            result["addresses"][3] = result["activation"]["shared_address"]
+    accounts_path = ROOT / "enrollment/accounts.json"
+    if accounts_path.exists():
+        result["accounts"] = json.loads(accounts_path.read_text())
     return result
 
 
@@ -295,6 +306,14 @@ def serve(instance, group):
                         result = install_bundle(instance, body)
                     elif local and self.path == "/cluster":
                         result = enroll_cluster(instance, body)
+                    elif instance == "peer" and self.path.startswith("/accounts"):
+                        import accounts
+                        if local and self.path in ("/accounts-preview", "/accounts-setup"):
+                            result = accounts.setup(body, preview=self.path == "/accounts-preview")
+                        elif self.path == "/accounts-action":
+                            result = accounts.peer_action(body)
+                        else:
+                            raise ValueError("Unsupported account setup action.")
                     elif instance == "peer" and self.path.startswith("/activation"):
                         import activation
                         if local and self.path == "/activation":
@@ -355,6 +374,11 @@ def serve(instance, group):
         import grp
         os.chown(SOCKET, 0, grp.getgrnam(group).gr_gid)
         path.chmod(0o660)
+        if instance == "peer":
+            secret_path = path.parent / "accounts-token"
+            secret_path.write_text(secrets.token_hex(32))
+            os.chown(secret_path, 0, grp.getgrnam(group).gr_gid)
+            secret_path.chmod(0o640)
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         tls.minimum_version = ssl.TLSVersion.TLSv1_2
         tls.load_cert_chain(state / "tls.crt", state / "tls.key")
