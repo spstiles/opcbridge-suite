@@ -29182,6 +29182,8 @@ function wireRedundancyAddressSetup() {
       : 'The members are enrolled. Waiting for quorum. Click Check quorum to check again.');
     activation.hidden = !status.quorum || status.member !== 'peer1';
     enroll.disabled = Boolean(status.enrolled);
+    otherCode.closest('.form-row').hidden = Boolean(status.enrolled);
+    activationCode.closest('.form-row').hidden = Boolean(activationCode.value.trim()) || status.activation?.phase === 'enabled';
     if (activationAddress.value === '') activationAddress.value = status.activation?.shared_address || status.addresses?.[3] || shared.value;
     document.getElementById('redundancyActivationCodeLabel').textContent =
       `${status.hostnames?.peer2 || 'Other server'}’s pairing code`;

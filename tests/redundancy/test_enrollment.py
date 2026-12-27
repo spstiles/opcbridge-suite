@@ -61,6 +61,19 @@ class EnrollmentTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "different cluster"):
                     enrollment.install_bundle("peer", self.bundle("peer2"))
 
+    def test_wrong_peer_pairing_code_stops_before_any_membership_install(self):
+        body = {"local_address": "192.0.2.11", "other_address": "192.0.2.12",
+                "witness_address": "192.0.2.13", "shared_address": "192.0.2.14",
+                "other_code": "incorrect"}
+        interfaces = json.dumps([{"addr_info": [{"local": "192.0.2.11"}]}])
+        with patch.object(enrollment, "command", return_value=interfaces), \
+             patch.object(enrollment, "paired_request", side_effect=ValueError("The pairing code is incorrect.")) as request, \
+             patch.object(enrollment, "install_bundle") as install:
+            with self.assertRaisesRegex(ValueError, "pairing code"):
+                enrollment.enroll_cluster("peer", body)
+            request.assert_called_once_with("192.0.2.12", "incorrect", "/identity")
+            install.assert_not_called()
+
     def test_witness_accepts_identical_retry_but_keeps_existing_membership(self):
         with tempfile.TemporaryDirectory() as root:
             (Path(root) / "witness").mkdir()
