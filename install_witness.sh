@@ -33,4 +33,4 @@ install_enrollment_service witness "$root_dir/redundancy" /opt/opcbridge-suite o
 systemctl daemon-reload
 echo 'Installed opcbridge-quorum@witness.service.'
 echo 'Witness enrollment listens on TCP 2383.'
-echo 'Ready for enrollment from SCADA. Enter this machine’s IP as the witness; no witness pairing code is required.'
+echo 'Witness ready for enrollment from SCADA.'
