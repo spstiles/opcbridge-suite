@@ -29080,18 +29080,31 @@ async function refreshRedundancyStatus() {
   const cardStatus = els.configureRedundancyStatus;
   const differences = els.overviewRedundancyDifferences;
   try {
-    const { configured, status, services, workspace, screen_sync } = await apiGet('/api/redundancy/status', { timeoutMs: 3000 });
+    const [roleState, enrollment] = await Promise.all([
+      apiGet('/api/redundancy/status', { timeoutMs: 3000 }),
+      canAccessConfigureTab()
+        ? apiGet('/api/redundancy/enrollment', { timeoutMs: 6000 }).catch(() => null)
+        : Promise.resolve(null)
+    ]);
+    const { configured, status, services, workspace, screen_sync } = roleState;
     element.hidden = !configured;
     differences.hidden = !configured || !canAccessConfigureTab() ||
       (workspace !== 'differs' && screen_sync !== 'conflict');
     els.configureWorkspaceSetup.hidden = !configured || !canEditConfig();
     els.configureWorkspaceImport.hidden = !configured || !canEditConfig();
-    els.configureRedundancyStart.textContent = configured ? 'Review redundancy setup' : 'Set up redundancy';
+    els.configureRedundancyStart.textContent = configured ? 'Review redundancy setup'
+      : enrollment?.enrolled ? 'Continue redundancy setup' : 'Set up redundancy';
     els.configureRedundancyStart.hidden = !canAccessConfigureTab() ||
       !els.configureRedundancyAddresses.hidden;
-    els.configureRedundancyWitnessNote.hidden = configured || !canAccessConfigureTab();
+    els.configureRedundancyWitnessNote.hidden = configured || Boolean(enrollment?.enrolled) || !canAccessConfigureTab();
     if (!configured) {
-      cardStatus.textContent = 'Redundancy is not configured on this server.';
+      cardStatus.textContent = enrollment?.enrolled
+        ? enrollment.quorum
+          ? 'Redundancy • Enrolled—ready to activate.'
+          : 'Redundancy • Enrolled—waiting for quorum before activation.'
+        : enrollment
+          ? 'Redundancy • Not enrolled.'
+          : 'Redundancy • Enrollment status unavailable.';
       return;
     }
     const summary = status
