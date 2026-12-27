@@ -29149,7 +29149,6 @@ function wireRedundancyAddressSetup() {
   const activate = document.getElementById('redundancyActivate');
   const activationCheck = document.getElementById('redundancyActivationCheck');
   const activationAddress = document.getElementById('redundancyActivationAddress');
-  const activationCode = document.getElementById('redundancyActivationCode');
   const activationResult = document.getElementById('redundancyActivationResult');
   const showActivationResult = message => {
     activationResult.hidden = false;
@@ -29182,10 +29181,8 @@ function wireRedundancyAddressSetup() {
       : 'The members are enrolled. Waiting for quorum. Click Check quorum to check again.');
     activation.hidden = !status.quorum || status.member !== 'peer1';
     enroll.disabled = Boolean(status.enrolled);
-    otherCode.closest('.form-row').hidden = Boolean(status.enrolled);
-    activationCode.closest('.form-row').hidden = Boolean(activationCode.value.trim()) || status.activation?.phase === 'enabled';
     if (activationAddress.value === '') activationAddress.value = status.activation?.shared_address || status.addresses?.[3] || shared.value;
-    document.getElementById('redundancyActivationCodeLabel').textContent =
+    document.getElementById('redundancyOtherCodeLabel').textContent =
       `${status.hostnames?.peer2 || 'Other server'}’s pairing code`;
     activationCheck.hidden = !status.activation;
     if (status.activation?.phase === 'enabled') {
@@ -29213,23 +29210,22 @@ function wireRedundancyAddressSetup() {
     finally { activationCheck.disabled = false; }
   });
   activate.addEventListener('click', async () => {
-    if (!activationAddress.value.trim() || !activationCode.value.trim()) {
+    if (!activationAddress.value.trim() || !otherCode.value.trim()) {
       showActivationResult('Enter the shared IP and the other server’s pairing code.');
       return;
     }
-    const controls = [local, other, shared, check, cancel, enroll, quorumCheck, activationAddress, activationCode, activate];
+    const controls = [local, other, shared, check, cancel, enroll, quorumCheck, activationAddress, otherCode, activate];
     controls.forEach(control => { control.disabled = true; });
     showActivationResult('Preparing both servers and enabling redundancy…');
     try {
       const response = await apiPostJson('/api/redundancy/activate', {
-        shared_address: activationAddress.value.trim(), other_code: activationCode.value.trim()
+        shared_address: activationAddress.value.trim(), other_code: otherCode.value.trim()
       }, { timeoutMs: 305000 });
       shared.value = response.shared_address;
-      activationCode.value = '';
+      otherCode.value = '';
       activationCheck.hidden = false;
       await checkActivation();
     } catch (error) {
-      activationCode.closest('.form-row').hidden = false;
       showActivationResult(error.message);
       activationCheck.hidden = false;
     } finally {
@@ -29266,11 +29262,8 @@ function wireRedundancyAddressSetup() {
         witness_address: witnessAddress.value.trim(),
         other_code: otherCode.value.trim()
       }, { timeoutMs: 95000 });
-      activationCode.value = otherCode.value.trim();
-      activationCode.closest('.form-row').hidden = true;
       describeQuorum(status);
       quorumCheck.hidden = false;
-      otherCode.value = '';
     } catch (error) {
       showEnrollmentResult(error.message);
     } finally {
