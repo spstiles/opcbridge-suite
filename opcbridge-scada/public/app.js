@@ -29227,6 +29227,7 @@ function wireRedundancyAddressSetup() {
       activationCheck.hidden = false;
       await checkActivation();
     } catch (error) {
+      activationCode.closest('.form-row').hidden = false;
       showActivationResult(error.message);
       activationCheck.hidden = false;
     } finally {
@@ -29263,6 +29264,8 @@ function wireRedundancyAddressSetup() {
         witness_address: witnessAddress.value.trim(),
         other_code: otherCode.value.trim()
       }, { timeoutMs: 95000 });
+      activationCode.value = otherCode.value.trim();
+      activationCode.closest('.form-row').hidden = true;
       describeQuorum(status);
       quorumCheck.hidden = false;
       otherCode.value = '';
