@@ -112,3 +112,36 @@ test('card refresh keeps Workspace merging unavailable until shared account veri
     assert.equal(els.configureRedundancyStatus.textContent.includes('User account setup required'), !verified);
   }
 });
+
+test('confirmed enrollment loads account source choices automatically without a review button', async () => {
+  const app = fs.readFileSync(`${__dirname}/../public/app.js`, 'utf8');
+  const html = fs.readFileSync(`${__dirname}/../public/index.html`, 'utf8');
+  assert.equal(html.includes('redundancyAccountsReview'), false);
+  const from = app.indexOf('  const describeQuorum = status => {');
+  const to = app.indexOf("  accountsApply.addEventListener", from);
+  const select = { value: '', options: [{ value: '' }], disabled: false,
+    replaceChildren(...options) { this.options = options; }, add(option) { this.options.push(option); } };
+  let requests = 0;
+  const context = vm.createContext({
+    accountState: null, accountSourcesCode: '', accountSourcesLoading: false, enrollmentComplete: false,
+    accounts: { hidden: true }, accountsSource: select, accountsResult: {},
+    otherCode: { value: 'valid-code', addEventListener() {} },
+    enrollment: {}, enroll: {}, activation: {}, activate: {}, activationAddress: { value: '' },
+    activationCheck: {}, shared: { value: '192.0.2.50' },
+    showAccountsResult() {}, showEnrollmentResult() {}, showActivationResult() {},
+    document: { getElementById: () => ({}) },
+    Option: function(text, value) { this.text = text; this.value = value; },
+    apiPostJson: async () => {
+      requests++;
+      return { servers: { peer1: { hostname: 'lmde1', users: 3, groups: 1, mode: 'local' },
+        peer2: { hostname: 'lmde2', users: 2, groups: 1, mode: 'local' } } };
+    }
+  });
+  vm.runInContext(app.slice(from, to) + '\nglobalThis.describe = describeQuorum;', context);
+  context.describe({ enrolled: true, quorum: true, member: 'peer1', hostnames: { peer1: 'lmde1', peer2: 'lmde2' } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(requests, 1);
+  assert.equal(select.options.length, 3);
+  assert.match(select.options[1].text, /lmde1 — 3 users/);
+  assert.equal(select.disabled, false);
+});

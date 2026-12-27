@@ -29163,13 +29163,14 @@ function wireRedundancyAddressSetup() {
   const otherCode = document.getElementById('redundancyOtherCode');
   const witnessAddress = document.getElementById('redundancyWitnessAddress');
   const accounts = document.getElementById('redundancyAccountsFields');
-  const accountsReview = document.getElementById('redundancyAccountsReview');
   const accountsSource = document.getElementById('redundancyAccountsSource');
   const accountsUsername = document.getElementById('redundancyAccountsUsername');
   const accountsPassword = document.getElementById('redundancyAccountsPassword');
   const accountsApply = document.getElementById('redundancyAccountsApply');
   const accountsResult = document.getElementById('redundancyAccountsResult');
   let accountState = null;
+  let accountSourcesCode = '';
+  let accountSourcesLoading = false;
   let enrollmentComplete = false;
   const showAccountsResult = message => {
     accountsResult.hidden = false;
@@ -29212,12 +29213,15 @@ function wireRedundancyAddressSetup() {
       : 'The members are enrolled. Waiting for quorum. Click Check quorum to check again.');
     accountState = status.accounts || null;
     accounts.hidden = !status.quorum || !['peer1', 'peer2'].includes(status.member);
-    if (!accounts.hidden && !accountState && otherCode.value.trim() && !accountsReview.disabled && accountsSource.options.length === 1 && !accountsSource.value) {
-      accountsReview.click();
+    if (!accounts.hidden && accountsSource.options.length === 1 && !accountsSource.value) {
+      accountsSource.replaceChildren(new Option('Choose an account source', ''));
+      for (const peer of ['peer1', 'peer2']) {
+        accountsSource.add(new Option(status.hostnames?.[peer] || status.addresses?.[peer === 'peer1' ? 0 : 1] || peer, peer));
+      }
     }
     activation.hidden = !status.quorum || status.member !== 'peer1' || !accountState;
     if (accountState) {
-      accountsSource.replaceChildren(new Option(status.hostnames?.[accountState.source] || accountState.source, accountState.source));
+      accountsSource.value = accountState.source;
       showAccountsResult(accountState.shared_login_verified
         ? `Accounts synchronized from ${status.hostnames?.[accountState.source] || accountState.source}. Shared login verified on both servers.`
         : `Accounts synchronized from ${status.hostnames?.[accountState.source] || accountState.source}. Shared login will be verified when redundancy is enabled.`);
@@ -29227,6 +29231,7 @@ function wireRedundancyAddressSetup() {
     if (activationAddress.value === '') activationAddress.value = status.activation?.shared_address || status.addresses?.[3] || shared.value;
     document.getElementById('redundancyOtherCodeLabel').textContent =
       `${status.hostnames?.[status.member === 'peer2' ? 'peer1' : 'peer2'] || 'Other server'}’s pairing code`;
+    if (!accounts.hidden) void loadAccountSources();
     activationCheck.hidden = !status.activation;
     if (status.activation?.phase === 'enabled') {
       activationAddress.value = status.activation.shared_address;
@@ -29235,32 +29240,46 @@ function wireRedundancyAddressSetup() {
       showActivationResult(`Roles enabled on this server. Shared IP ${status.activation.shared_address}. Click Check activation to confirm the active server.`);
     }
   };
-  accountsReview.addEventListener('click', async () => {
-    if (!otherCode.value.trim()) {
-      showAccountsResult('Enter the other server’s pairing code above to review both servers.');
-      return;
-    }
-    accountsReview.disabled = true;
-    showAccountsResult('Reading user accounts from both servers…');
+  const loadAccountSources = async () => {
+    const code = otherCode.value.trim();
+    if (accounts.hidden || !code || accountSourcesLoading || accountSourcesCode === code) return;
+    accountSourcesLoading = true;
+    accountsSource.disabled = true;
+    showAccountsResult('Loading account sources…');
     try {
-      const result = await apiPostJson('/api/redundancy/accounts-preview', { other_code: otherCode.value.trim() }, { timeoutMs: 95000 });
+      const result = await apiPostJson('/api/redundancy/accounts-preview', { other_code: code }, { timeoutMs: 95000 });
+      if (otherCode.value.trim() !== code || accounts.hidden) return;
+      const selected = accountState?.source || accountsSource.value;
       accountsSource.replaceChildren(new Option('Choose an account source', ''));
       for (const [peer, info] of Object.entries(result.servers)) {
         const option = new Option(`${info.hostname} — ${info.users} users, ${info.groups} groups${info.mode === 'central' ? ' (uses a central directory)' : ''}`, peer);
         option.disabled = info.mode !== 'local';
         accountsSource.add(option);
       }
-      if (accountState) accountsSource.value = accountState.source;
-      showAccountsResult('Choose the account source and enter an administrator account from that server.');
+      accountsSource.value = selected;
+      accountSourcesCode = code;
+      if (!accountState) showAccountsResult('Choose the account source and enter an administrator account from that server.');
+      else {
+        accountsResult.hidden = false;
+        accountsResult.textContent = accountState.shared_login_verified
+          ? 'Accounts synchronized. Shared login verified on both servers.'
+          : 'Accounts synchronized. Continue below to enable redundancy.';
+      }
     } catch (error) { showAccountsResult(error.message); }
-    finally { accountsReview.disabled = false; }
-  });
+    finally {
+      accountsSource.disabled = false;
+      accountSourcesLoading = false;
+      if (!accounts.hidden && otherCode.value.trim() && otherCode.value.trim() !== code) void loadAccountSources();
+    }
+  };
+  otherCode.addEventListener('change', () => { void loadAccountSources(); });
   accountsApply.addEventListener('click', async () => {
+    if (accountSourcesLoading) return;
     if (!accountsSource.value || !accountsUsername.value.trim() || !accountsPassword.value || !otherCode.value.trim()) {
       showAccountsResult('Choose an account source, enter its administrator credentials, and enter the other server’s pairing code above.');
       return;
     }
-    const controls = [accountsReview, accountsApply, accountsSource, accountsUsername, accountsPassword, activate, enroll, otherCode, cancel];
+    const controls = [accountsApply, accountsSource, accountsUsername, accountsPassword, activate, enroll, otherCode, cancel];
     controls.forEach(control => { control.disabled = true; });
     showAccountsResult('Synchronizing accounts and checking access…');
     try {
@@ -29314,7 +29333,7 @@ function wireRedundancyAddressSetup() {
       showActivationResult('Enter the shared IP and the other server’s pairing code.');
       return;
     }
-    const controls = [local, other, shared, check, cancel, enroll, quorumCheck, activationAddress, otherCode, activate, accountsReview, accountsApply, accountsSource, accountsUsername, accountsPassword];
+    const controls = [local, other, shared, check, cancel, enroll, quorumCheck, activationAddress, otherCode, activate, accountsApply, accountsSource, accountsUsername, accountsPassword];
     controls.forEach(control => { control.disabled = true; });
     showActivationResult('Preparing both servers and enabling redundancy…');
     try {
@@ -29424,6 +29443,8 @@ function wireRedundancyAddressSetup() {
     enrollment.hidden = true;
     activation.hidden = true;
     accounts.hidden = true;
+    accountSourcesCode = '';
+    accountsSource.replaceChildren(new Option('Choose an account source', ''));
     accountsPassword.value = '';
   });
   form.addEventListener('submit', async event => {
