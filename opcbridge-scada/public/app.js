@@ -29183,8 +29183,7 @@ function wireRedundancyAddressSetup() {
   const accountRequiredFields = [
     [accountsSource, 'Choose the server whose accounts both servers should use.'],
     [accountsUsername, 'Enter an administrator username from the selected account source.'],
-    [accountsPassword, 'Enter that administrator’s password.'],
-    [otherCode, 'Enter the other server’s pairing code in the enrollment section above.']
+    [accountsPassword, 'Enter that administrator’s password.']
   ];
   for (const [control] of accountRequiredFields) {
     const clearError = () => control.setCustomValidity('');
@@ -29192,7 +29191,7 @@ function wireRedundancyAddressSetup() {
     control.addEventListener('change', clearError);
   }
   let accountState = null;
-  let accountSourcesCode = '';
+  let accountSourcesLoaded = false;
   let accountSourcesLoading = false;
   let enrollmentComplete = false;
   const showAccountsResult = (message, state = 'info') => {
@@ -29257,8 +29256,10 @@ function wireRedundancyAddressSetup() {
     enrollmentComplete = Boolean(status.enrolled);
     enroll.disabled = enrollmentComplete;
     if (activationAddress.value === '') activationAddress.value = status.activation?.shared_address || status.addresses?.[3] || shared.value;
-    document.getElementById('redundancyOtherCodeLabel').textContent =
-      `${status.hostnames?.[status.member === 'peer2' ? 'peer1' : 'peer2'] || 'Other server'}’s pairing code`;
+    if (enrollmentComplete) {
+      otherCode.value = '';
+      otherCode.closest('.form-row')?.remove();
+    }
     if (!accounts.hidden) void loadAccountSources();
     activationCheck.hidden = !status.activation;
     if (status.activation?.phase === 'enabled') {
@@ -29269,8 +29270,7 @@ function wireRedundancyAddressSetup() {
     }
   };
   const loadAccountSources = async () => {
-    const code = otherCode.value.trim();
-    if (accounts.hidden || !code || accountSourcesLoading || accountSourcesCode === code) return;
+    if (accounts.hidden || accountSourcesLoading || accountSourcesLoaded) return;
     accountSourcesLoading = true;
     accountsSource.disabled = true;
     const applyWasDisabled = accountsApply.disabled;
@@ -29278,8 +29278,8 @@ function wireRedundancyAddressSetup() {
     accountsSourceStatus.hidden = false;
     accountsSourceStatus.textContent = 'Loading account sources…';
     try {
-      const result = await apiPostJson('/api/redundancy/accounts-preview', { other_code: code }, { timeoutMs: 95000 });
-      if (otherCode.value.trim() !== code || accounts.hidden) return;
+      const result = await apiPostJson('/api/redundancy/accounts-preview', {}, { timeoutMs: 95000 });
+      if (accounts.hidden) return;
       const selected = accountState?.source || accountsSource.value;
       accountsSource.replaceChildren(new Option('Choose an account source', ''));
       for (const [peer, info] of Object.entries(result.servers)) {
@@ -29288,7 +29288,7 @@ function wireRedundancyAddressSetup() {
         accountsSource.add(option);
       }
       accountsSource.value = selected;
-      accountSourcesCode = code;
+      accountSourcesLoaded = true;
       if (result.accounts?.shared_login_verified) {
         describeQuorum(await apiGet('/api/redundancy/enrollment'));
         await refreshRedundancyStatus();
@@ -29305,10 +29305,8 @@ function wireRedundancyAddressSetup() {
       accountsSource.disabled = false;
       accountSourcesLoading = false;
       accountsApply.disabled = applyWasDisabled;
-      if (!accounts.hidden && otherCode.value.trim() && otherCode.value.trim() !== code) void loadAccountSources();
     }
   };
-  otherCode.addEventListener('change', () => { void loadAccountSources(); });
   accountsApply.addEventListener('click', async () => {
     if (accountSourcesLoading) {
       showAccountsResult('Account sources are still loading. Wait for the list to finish loading, then use these accounts.');
@@ -29324,7 +29322,7 @@ function wireRedundancyAddressSetup() {
         return;
       }
     }
-    const controls = [accountsApply, accountsSource, accountsUsername, accountsPassword, activate, enroll, otherCode, cancel];
+    const controls = [accountsApply, accountsSource, accountsUsername, accountsPassword, activate, enroll, cancel];
     controls.forEach(control => { control.disabled = true; });
     accountsApply.textContent = 'Applying accounts…';
     accountsApply.setAttribute('aria-busy', 'true');
@@ -29332,8 +29330,7 @@ function wireRedundancyAddressSetup() {
     let completed = null;
     try {
       const result = await apiPostJson('/api/redundancy/accounts-setup', {
-        source: accountsSource.value, username: accountsUsername.value.trim(), password: accountsPassword.value,
-        other_code: otherCode.value.trim()
+        source: accountsSource.value, username: accountsUsername.value.trim(), password: accountsPassword.value
       }, { timeoutMs: 305000 });
       completed = result;
       showAccountsResult(accountsCompletionMessage(result.hostname, result.shared_login_verified), 'success');
@@ -29382,21 +29379,20 @@ function wireRedundancyAddressSetup() {
       showActivationResult('Enter the selected account source’s administrator credentials above to verify shared login after activation.');
       return;
     }
-    if (!activationAddress.value.trim() || !otherCode.value.trim()) {
-      showActivationResult('Enter the shared IP and the other server’s pairing code.');
+    if (!activationAddress.value.trim()) {
+      showActivationResult('Enter the shared IP.');
       return;
     }
-    const controls = [local, other, shared, check, cancel, enroll, quorumCheck, activationAddress, otherCode, activate, accountsApply, accountsSource, accountsUsername, accountsPassword];
+    const controls = [local, other, shared, check, cancel, enroll, quorumCheck, activationAddress, activate, accountsApply, accountsSource, accountsUsername, accountsPassword];
     controls.forEach(control => { control.disabled = true; });
     showActivationResult('Preparing both servers and enabling redundancy…');
     try {
       const response = await apiPostJson('/api/redundancy/activate', {
-        shared_address: activationAddress.value.trim(), other_code: otherCode.value.trim(),
+        shared_address: activationAddress.value.trim(),
         username: accountsUsername.value.trim(), password: accountsPassword.value
       }, { timeoutMs: 305000 });
       shared.value = response.shared_address;
       describeQuorum(await apiGet('/api/redundancy/enrollment'));
-      otherCode.value = '';
       accountsPassword.value = '';
       activationCheck.hidden = false;
       await checkActivation();
@@ -29471,7 +29467,7 @@ function wireRedundancyAddressSetup() {
         checkedAddresses = addressSelection();
         enrollment.hidden = false;
         quorumCheck.hidden = !existing.enrolled;
-        document.getElementById('redundancyOtherCodeLabel').textContent =
+        if (!existing.enrolled) document.getElementById('redundancyOtherCodeLabel').textContent =
           `${existing.hostnames?.[existing.member === 'peer2' ? 'peer1' : 'peer2'] || 'Other server'}’s pairing code`;
         if (existing.enrolled) describeQuorum(existing);
       }
@@ -29497,7 +29493,7 @@ function wireRedundancyAddressSetup() {
     enrollment.hidden = true;
     activation.hidden = true;
     accounts.hidden = true;
-    accountSourcesCode = '';
+    accountSourcesLoaded = false;
     accountsSource.replaceChildren(new Option('Choose an account source', ''));
     accountsSourceStatus.hidden = true;
     accountsResult.hidden = true;
@@ -29513,7 +29509,8 @@ function wireRedundancyAddressSetup() {
         local_address: local.value, other_address: other.value.trim(), shared_address: shared.value.trim()
       }, { timeoutMs: 6000 });
       result.textContent = `${checked.local.hostname} (${checked.local.address}) reached ${checked.other.hostname} (${checked.other.address}). Shared IP ${checked.shared_address} is on both subnets. Confirm it is unused before enrollment.`;
-      document.getElementById('redundancyOtherCodeLabel').textContent = `${checked.other.hostname}’s pairing code`;
+      const codeLabel = document.getElementById('redundancyOtherCodeLabel');
+      if (codeLabel) codeLabel.textContent = `${checked.other.hostname}’s pairing code`;
       checkedAddresses = addressSelection();
       enrollment.hidden = false;
     } catch (error) {

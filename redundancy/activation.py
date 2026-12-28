@@ -129,25 +129,7 @@ def start_activation(body):
     enrollment.command("bash", str(PREFIX / "lib/redundancy/enable_lab_role.sh"),
                        str(enrollment.ROOT / "peer"), plan["shared_address"], plan["interface"], "--shared-sessions",
                        timeout=90)
-    sync_unit = Path("/etc/systemd/system/opcbridge-lab-screen-sync.service")
-    persist_text(sync_unit, f"""[Unit]
-Description=OPCBridge redundant HMI synchronization
-Wants=network-online.target opcbridge-quorum@peer.service
-After=network-online.target opcbridge-quorum@peer.service opcbridge.service
-
-[Service]
-Type=exec
-Environment=PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-ExecStart=/usr/bin/python3 "{PREFIX}/lib/redundancy/lab.py" sync-screens /etc/opcbridge-quorum/peer
-Restart=on-failure
-RestartSec=3
-UMask=0077
-
-[Install]
-WantedBy=multi-user.target
-""")
-    enrollment.command("systemctl", "daemon-reload")
-    enrollment.command("systemctl", "enable", "--now", sync_unit.name)
+    enrollment.command("systemctl", "enable", "--now", "opcbridge-lab-screen-sync.service")
     enrollment.atomic_json(enrollment.ROOT / "enrollment/activation.json", {**plan, "phase": "enabled"})
     return {"ok": True, **plan}
 
@@ -175,12 +157,11 @@ def activate_cluster(body):
     request = {"cluster_identity": identity, "shared_address": shared, "hostnames": saved["hostnames"]}
     # Both sides validate membership, quorum and IP before either bridge changes.
     activation_plan(request)
-    code = body["other_code"]
-    enrollment.paired_request(other_address, code, "/activation-check", request)
-    enrollment.paired_request(other_address, code, "/activation-guard", request, timeout=60)
+    enrollment.cluster_request(other_address, "/activation-check", request)
+    enrollment.cluster_request(other_address, "/activation-guard", request, timeout=60)
     prepare_activation(request)
     # At this point neither standalone bridge can dispatch unguarded PLC I/O.
-    enrollment.paired_request(other_address, code, "/activation-start", request, timeout=90)
+    enrollment.cluster_request(other_address, "/activation-start", request, timeout=90)
     start_activation(request)
     saved["addresses"][3] = shared
     enrollment.atomic_json(plan_path, saved)
@@ -188,7 +169,7 @@ def activate_cluster(body):
         import accounts
         try:
             accounts.setup({"source": account_state["source"], "username": body["username"],
-                            "password": body["password"], "other_code": code})
+                            "password": body["password"]})
         except ValueError as error:
             raise ValueError(f"Redundancy roles are enabled, but account verification failed: {error}") from error
     return {"ok": True, "enabled": True, "shared_address": shared, "hostnames": saved["hostnames"]}

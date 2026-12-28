@@ -84,9 +84,32 @@ ReadWritePaths=/etc/opcbridge-quorum /etc/systemd/system /run
 [Install]
 WantedBy=multi-user.target
 EOF
+  if [[ "$instance" == peer ]]; then
+    cat > /etc/systemd/system/opcbridge-lab-screen-sync.service <<EOF
+[Unit]
+Description=OPCBridge redundant peer services
+Wants=network-online.target opcbridge-quorum@peer.service
+After=network-online.target opcbridge-quorum@peer.service opcbridge.service
+
+[Service]
+Type=exec
+Environment=PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/usr/bin/python3 "$prefix/lib/redundancy/lab.py" sync-screens /etc/opcbridge-quorum/peer
+Restart=on-failure
+RestartSec=3
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  fi
   systemctl daemon-reload
   if [[ "$enable_service" -eq 1 ]]; then systemctl enable opcbridge-enrollment.service; fi
   if [[ "$start_service" -eq 1 ]]; then systemctl restart opcbridge-enrollment.service; fi
+  if [[ "$instance" == peer && -f /etc/opcbridge-quorum/peer/etcd.json ]]; then
+    if [[ "$enable_service" -eq 1 ]]; then systemctl enable opcbridge-lab-screen-sync.service; fi
+    if [[ "$start_service" -eq 1 ]]; then systemctl restart opcbridge-lab-screen-sync.service; fi
+  fi
 }
 
 install_quorum_unit() {

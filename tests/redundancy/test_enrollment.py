@@ -56,7 +56,8 @@ class EnrollmentTests(unittest.TestCase):
                 bundle = self.bundle()
                 enrollment.install_bundle("peer", bundle)
                 enrollment.install_bundle("peer", bundle)
-                self.assertEqual(len(calls), 2)
+                self.assertEqual(len(calls), 4)
+                self.assertEqual(sum(call[-1] == "opcbridge-lab-screen-sync.service" for call in calls), 2)
                 self.assertEqual((destination / "member.key").read_text(), bundle["files"]["member.key"])
                 with self.assertRaisesRegex(ValueError, "different cluster"):
                     enrollment.install_bundle("peer", self.bundle("peer2"))
@@ -114,6 +115,52 @@ class EnrollmentTests(unittest.TestCase):
                     enrollment.install_bundle("peer", bundle)
             self.assertEqual(list((Path(root) / "peer").iterdir()), [])
 
+
+    def test_enrolled_channel_requires_mutual_tls_and_the_other_peer_identity(self):
+        import shutil
+        for server_member in ("peer2", "witness"):
+            with self.subTest(server_member=server_member), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                shutil.copytree(self.cluster / "peer1", root / "peer")
+                config_path = root / "peer/etcd.json"
+                config = json.loads(config_path.read_text())
+                config["initial-cluster"] = config["initial-cluster"].replace("192.0.2.12", "127.0.0.1")
+                config_path.write_text(json.dumps(config))
+                received = []
+                class Handler(enrollment.BaseHTTPRequestHandler):
+                    def log_message(self, *_args):
+                        pass
+                    def do_POST(self):
+                        names = {value for item in self.connection.getpeercert()["subject"]
+                                 for key, value in item if key == "commonName"}
+                        received.append((names, self.headers.get("Authorization")))
+                        payload = b'{"ok":true}'
+                        self.send_response(200)
+                        self.send_header("Content-Length", str(len(payload)))
+                        self.end_headers()
+                        self.wfile.write(payload)
+                context = enrollment.ssl.SSLContext(enrollment.ssl.PROTOCOL_TLS_SERVER)
+                bundle = self.cluster / server_member
+                context.load_cert_chain(bundle / "member.crt", bundle / "member.key")
+                context.load_verify_locations(cafile=str(bundle / "ca.crt"))
+                context.verify_mode = enrollment.ssl.CERT_REQUIRED
+                with enrollment.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+                    server.socket = context.wrap_socket(server.socket, server_side=True)
+                    thread = threading.Thread(target=server.serve_forever, daemon=True)
+                    thread.start()
+                    try:
+                        with patch.object(enrollment, "ROOT", root), \
+                             patch.object(enrollment, "PEER_SETUP_PORT", server.server_port):
+                            if server_member == "peer2":
+                                self.assertTrue(enrollment.cluster_request("127.0.0.1", "/accounts-action", {"action": "summary"})["ok"])
+                                self.assertEqual(received, [({"peer1"}, None)])
+                            else:
+                                with self.assertRaisesRegex(ValueError, "certificate"):
+                                    enrollment.cluster_request("127.0.0.1", "/accounts-action", {"action": "summary"})
+                                self.assertEqual(received, [])
+                    finally:
+                        server.shutdown()
+                        thread.join()
 
     def test_pairing_pins_certificate_before_sending_authorization(self):
         requests = []

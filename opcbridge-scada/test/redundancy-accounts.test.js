@@ -136,11 +136,11 @@ test('confirmed enrollment loads account source choices automatically without a 
     replaceChildren(...options) { this.options = options; }, add(option) { this.options.push(option); } };
   let requests = 0;
   const context = vm.createContext({
-    accountState: null, accountSourcesCode: '', accountSourcesLoading: false, enrollmentComplete: false,
+    accountState: null, accountSourcesLoaded: false, accountSourcesLoading: false, enrollmentComplete: false,
     accounts: { hidden: true }, accountsSource: select, accountsResult: {},
     accountsApply: { disabled: false }, accountsSourceStatus: {},
     accountsCompletionMessage: () => "Accounts configured",
-    otherCode: { value: 'valid-code', addEventListener() {} },
+    otherCode: { value: '', closest: () => ({ remove() {} }) },
     enrollment: {}, enroll: {}, activation: {}, activate: {}, activationAddress: { value: '' },
     activationCheck: {}, shared: { value: '192.0.2.50' },
     showAccountsResult() {}, showEnrollmentResult() {}, showActivationResult() {},
@@ -221,7 +221,7 @@ test('missing account setup fields identify and focus the specific input before 
   const app = fs.readFileSync(`${__dirname}/../public/app.js`, 'utf8');
   const from = app.indexOf("  accountsApply.addEventListener('click'");
   const to = app.indexOf('  const checkActivation = ', from);
-  for (const missing of ['accountsSource', 'accountsUsername', 'accountsPassword', 'otherCode']) {
+  for (const missing of ['accountsSource', 'accountsUsername', 'accountsPassword']) {
     let handler, focused, message, requests = 0;
     const context = {
       accountSourcesLoading: false,
@@ -229,13 +229,13 @@ test('missing account setup fields identify and focus the specific input before 
       showAccountsResult: (text, state) => { message = { text, state }; },
       apiPostJson: async () => { requests++; }
     };
-    for (const name of ['accountsSource', 'accountsUsername', 'accountsPassword', 'otherCode']) {
+    for (const name of ['accountsSource', 'accountsUsername', 'accountsPassword']) {
       context[name] = { value: name === missing ? '' : 'value',
         setCustomValidity(value) { this.validationMessage = value; },
         focus() { focused = name; }, reportValidity() { return false; } };
     }
     context.accountRequiredFields = Object.entries(context).filter(([name]) =>
-      ['accountsSource', 'accountsUsername', 'accountsPassword', 'otherCode'].includes(name))
+      ['accountsSource', 'accountsUsername', 'accountsPassword'].includes(name))
       .map(([name, control]) => [control, `Missing ${name}`]);
     vm.createContext(context);
     vm.runInContext(app.slice(from, to), context);

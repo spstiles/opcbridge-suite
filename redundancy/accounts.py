@@ -77,12 +77,11 @@ def setup(body, preview=False):
     else:
         names = addresses
     other = "peer2" if local_member == "peer1" else "peer1"
-    code = body["other_code"]
     def perform(peer, action, **fields):
         request = {"cluster_identity": identity, "action": action, **fields}
         if peer == local_member:
             return peer_action(request)
-        return enrollment.paired_request(addresses[other], code, "/accounts-action", request, timeout=95)
+        return enrollment.cluster_request(addresses[other], "/accounts-action", request, timeout=110)
     summaries = {peer: perform(peer, "summary") for peer in ("peer1", "peer2")}
     if preview:
         result = {"ok": True, "servers": {peer: {**summary, "hostname": names[peer]}

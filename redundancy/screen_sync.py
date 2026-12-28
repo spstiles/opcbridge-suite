@@ -406,6 +406,20 @@ def run_screen_sync(directory, port, read_cluster, status_port=STATUS_PORT, *, w
             if names != {other}:
                 self.send_error(403)
                 return
+            if self.path in ("/accounts-action", "/activation-check", "/activation-guard", "/activation-start"):
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if not 0 < length <= 128 * 1024:
+                        raise ValueError("Invalid peer setup request size.")
+                    body = json.loads(self.rfile.read(length))
+                    from enrollment import control_request
+                    status, result = control_request(self.path, body)
+                    self.reply(result, status)
+                except (ValueError, TypeError):
+                    self.reply({"ok": False, "error": "Invalid peer setup request."}, 400)
+                except OSError:
+                    self.reply({"ok": False, "error": "The peer enrollment service is unavailable."}, 503)
+                return
             self.apply_request(allow_relay=False)
 
         def do_GET(self):

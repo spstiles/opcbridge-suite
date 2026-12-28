@@ -35,8 +35,8 @@ class AccountsTests(unittest.TestCase):
                 with patch.object(enrollment, 'ROOT', root), \
                      patch.object(activation, 'cluster_identity', return_value=('cluster', {'name': 'peer1', 'initial-cluster': 'peer1=https://192.0.2.1:2380,peer2=https://192.0.2.2:2380,witness=https://192.0.2.3:2380'})), \
                      patch.object(accounts, 'peer_action', side_effect=lambda body: action('peer1', body)), \
-                     patch.object(enrollment, 'paired_request', side_effect=lambda address, code, route, body, **kw: action('peer2', body)):
-                    result = accounts.setup({'source': source, 'username': 'admin', 'password': 'secret', 'other_code': 'code'})
+                     patch.object(enrollment, 'cluster_request', side_effect=lambda address, route, body, **kw: action('peer2', body)):
+                    result = accounts.setup({'source': source, 'username': 'admin', 'password': 'secret'})
                 target = 'peer2' if source == 'peer1' else 'peer1'
                 self.assertIn((target, 'configure'), events)
                 self.assertNotIn((source, 'configure'), events)
@@ -46,7 +46,7 @@ class AccountsTests(unittest.TestCase):
                 self.assertNotIn('cookie', result)
                 self.assertNotIn('password', result)
 
-    def test_preview_from_peer2_uses_peer1_pairing_channel_and_does_not_configure(self):
+    def test_preview_from_peer2_uses_peer1_certificate_channel_without_pairing_code(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             self.setup_root(root)
@@ -54,11 +54,11 @@ class AccountsTests(unittest.TestCase):
             with patch.object(enrollment, 'ROOT', root), \
                  patch.object(activation, 'cluster_identity', return_value=('cluster', config)), \
                  patch.object(accounts, 'peer_action', return_value={'ok': True, 'users': 2, 'mode': 'local'}) as local, \
-                 patch.object(enrollment, 'paired_request', return_value={'ok': True, 'users': 3, 'mode': 'local'}) as remote:
-                result = accounts.setup({'other_code': 'peer1-code'}, preview=True)
+                 patch.object(enrollment, 'cluster_request', return_value={'ok': True, 'users': 3, 'mode': 'local'}) as remote:
+                result = accounts.setup({}, preview=True)
                 self.assertEqual(result['servers']['peer1']['hostname'], 'lmde1')
                 self.assertEqual(result['servers']['peer2']['users'], 2)
-                self.assertEqual(remote.call_args.args[0:3], ('192.0.2.1', 'peer1-code', '/accounts-action'))
+                self.assertEqual(remote.call_args.args[0:2], ('192.0.2.1', '/accounts-action'))
                 self.assertEqual(local.call_args.args[0]['action'], 'summary')
                 self.assertEqual(remote.call_count, 1)
                 self.assertEqual(local.call_count, 1)
@@ -81,8 +81,8 @@ class AccountsTests(unittest.TestCase):
                 with patch.object(enrollment, 'ROOT', root), \
                      patch.object(activation, 'cluster_identity', return_value=('cluster', config)), \
                      patch.object(accounts, 'peer_action', side_effect=lambda body: action('peer1', body)), \
-                     patch.object(enrollment, 'paired_request', side_effect=lambda address, code, route, body, **kw: action('peer2', body)):
-                    result = accounts.setup({'other_code': 'code', 'cookie': 'OPCBRIDGE_ADMIN_TOKEN=r1-' + 'a' * 64}, preview=True)
+                     patch.object(enrollment, 'cluster_request', side_effect=lambda address, route, body, **kw: action('peer2', body)):
+                    result = accounts.setup({'cookie': 'OPCBRIDGE_ADMIN_TOKEN=r1-' + 'a' * 64}, preview=True)
                 if rejected:
                     self.assertNotIn('accounts', result)
                     self.assertEqual(result['verification_error'], 'Shared login rejected')
@@ -106,9 +106,9 @@ class AccountsTests(unittest.TestCase):
             with patch.object(enrollment, 'ROOT', root), \
                  patch.object(activation, 'cluster_identity', return_value=('cluster', {'name': 'peer1', 'initial-cluster': 'peer1=https://192.0.2.1:2380,peer2=https://192.0.2.2:2380,witness=https://192.0.2.3:2380'})), \
                  patch.object(accounts, 'peer_action', side_effect=action), \
-                 patch.object(enrollment, 'paired_request', return_value={'ok': True, 'users': 1}) as remote:
+                 patch.object(enrollment, 'cluster_request', return_value={'ok': True, 'users': 1}) as remote:
                 with self.assertRaisesRegex(ValueError, 'password'):
-                    accounts.setup({'source': 'peer1', 'username': 'admin', 'password': 'bad', 'other_code': 'code'})
+                    accounts.setup({'source': 'peer1', 'username': 'admin', 'password': 'bad'})
                 self.assertEqual(events, ['summary', 'source-check'])
                 self.assertEqual(remote.call_count, 1)
 
@@ -125,9 +125,9 @@ class AccountsTests(unittest.TestCase):
             with patch.object(enrollment, 'ROOT', root), \
                  patch.object(activation, 'cluster_identity', return_value=('cluster', {'name': 'peer1', 'initial-cluster': 'peer1=https://192.0.2.1:2380,peer2=https://192.0.2.2:2380,witness=https://192.0.2.3:2380'})), \
                  patch.object(accounts, 'peer_action', side_effect=lambda body: action('peer1', body)), \
-                 patch.object(enrollment, 'paired_request', side_effect=lambda address, code, route, body, **kw: action('peer2', body)):
+                 patch.object(enrollment, 'cluster_request', side_effect=lambda address, route, body, **kw: action('peer2', body)):
                 with self.assertRaisesRegex(ValueError, 'rejected'):
-                    accounts.setup({'source': 'peer1', 'username': 'admin', 'password': 'secret', 'other_code': 'code'})
+                    accounts.setup({'source': 'peer1', 'username': 'admin', 'password': 'secret'})
             self.assertEqual(events[-1], ('peer1', 'logout'))
             self.assertFalse(any(action == 'complete' for _, action in events))
 

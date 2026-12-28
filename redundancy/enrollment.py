@@ -22,6 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 ROOT = Path("/etc/opcbridge-quorum")
 SOCKET = "/run/opcbridge-enrollment/control.sock"
 PORT = 2383
+PEER_SETUP_PORT = 2381
 FILES = ("ca.crt", "member.crt", "member.key", "etcd.json")
 LOCK = threading.Lock()
 
@@ -72,6 +73,60 @@ def paired_request(address, code, path, body=None, timeout=8):
         if response.status != 200:
             raise ValueError(result.get("error", "The machine rejected enrollment."))
         return result
+    finally:
+        connection.close()
+
+
+def cluster_request(address, path, body, timeout=8):
+    """Authenticate an enrolled peer with cluster certificates, before sending a request."""
+    from urllib.parse import urlsplit
+    directory = ROOT / "peer"
+    config = json.loads((directory / "etcd.json").read_text())
+    other = "peer2" if config["name"] == "peer1" else "peer1"
+    members = dict(item.split("=", 1) for item in config["initial-cluster"].split(","))
+    if str(ipaddress.IPv4Address(address)) != urlsplit(members[other]).hostname:
+        raise ValueError("The request must target the other enrolled OPCBridge server.")
+    if path not in ("/accounts-action", "/activation-check", "/activation-guard", "/activation-start"):
+        raise ValueError("Unsupported enrolled peer action.")
+    context = ssl.create_default_context(cafile=str(directory / "ca.crt"))
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.load_cert_chain(directory / "member.crt", directory / "member.key")
+    connection = http.client.HTTPSConnection(address, PEER_SETUP_PORT, context=context, timeout=timeout)
+    try:
+        for attempt in range(10):
+            try:
+                connection.connect()
+                break
+            except ConnectionRefusedError:
+                if attempt == 9:
+                    raise ValueError("The enrolled peer service is unavailable. Install the updated core on both servers and allow TCP 2381 between them.")
+                import time
+                time.sleep(0.2)
+        certificate = connection.sock.getpeercert()
+        names = {value for item in certificate.get("subject", ()) for key, value in item if key == "commonName"}
+        if names != {other}:
+            raise ValueError("The peer certificate does not match the enrolled server.")
+        connection.request("POST", path, json.dumps(body), {"Content-Type": "application/json"})
+        response = connection.getresponse()
+        result = json.loads(response.read(256 * 1024))
+        if response.status != 200 or result.get("ok") is False:
+            raise ValueError(result.get("error", "The enrolled peer rejected setup."))
+        return result
+    finally:
+        connection.close()
+
+
+def control_request(path, body, timeout=100):
+    class LocalConnection(http.client.HTTPConnection):
+        def connect(self):
+            self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.sock.settimeout(self.timeout)
+            self.sock.connect(SOCKET)
+    connection = LocalConnection("localhost", timeout=timeout)
+    try:
+        connection.request("POST", path, json.dumps(body), {"Content-Type": "application/json"})
+        response = connection.getresponse()
+        return response.status, json.loads(response.read(256 * 1024))
     finally:
         connection.close()
 
@@ -165,6 +220,8 @@ def install_bundle(instance, body):
             if staging.exists():
                 shutil.rmtree(staging)
     command("systemctl", "enable", "--now", f"opcbridge-quorum@{instance}.service")
+    if instance == "peer":
+        command("systemctl", "enable", "--now", "opcbridge-lab-screen-sync.service")
     return {"ok": True, "hostname": socket.gethostname(), "member": member}
 
 
@@ -310,7 +367,7 @@ def serve(instance, group):
                         import accounts
                         if local and self.path in ("/accounts-preview", "/accounts-setup"):
                             result = accounts.setup(body, preview=self.path == "/accounts-preview")
-                        elif self.path == "/accounts-action":
+                        elif local and self.path == "/accounts-action":
                             result = accounts.peer_action(body)
                         else:
                             raise ValueError("Unsupported account setup action.")
@@ -318,12 +375,12 @@ def serve(instance, group):
                         import activation
                         if local and self.path == "/activation":
                             result = activation.activate_cluster(body)
-                        elif self.path == "/activation-check":
+                        elif local and self.path == "/activation-check":
                             plan, _previous = activation.activation_plan(body)
                             result = {"ok": True, **plan}
-                        elif self.path == "/activation-guard":
+                        elif local and self.path == "/activation-guard":
                             result = activation.prepare_activation(body)
-                        elif self.path == "/activation-start":
+                        elif local and self.path == "/activation-start":
                             result = activation.start_activation(body)
                         else:
                             raise ValueError("Unsupported activation action.")
@@ -335,8 +392,10 @@ def serve(instance, group):
             except (KeyError, TypeError):
                 self.reply(400, {"ok": False, "error": "The enrollment request has missing or invalid fields."})
             except (OSError, subprocess.SubprocessError):
-                message = ("Activation could not finish. Verify both servers are reachable and retry with the same shared IP."
+                message = ("Activation could not finish. Verify both servers are reachable on TCP 2381 and retry with the same shared IP."
                            if self.path.startswith("/activation") else
+                           "Account setup could not confirm the enrolled peer. Verify both servers are updated and reachable on TCP 2381."
+                           if self.path.startswith("/accounts") else
                            "Enrollment could not finish. Verify both machines are reachable on TCP 2383, then retry the same setup.")
                 self.reply(503, {"ok": False, "error": message})
 

@@ -26,6 +26,8 @@ Install the updated OPCBridge core and SCADA on both servers and run the updated
 witness installer on the third machine. These installers start the enrollment
 service on TCP 2383. Allow that port between the machines during setup.
 The two peers and witness also need TCP 2380 between them for quorum.
+The two OPCBridge peers need TCP 2381 for their certificate-authenticated setup
+and synchronization channel; it starts automatically after enrollment.
 
 From the first server's direct SCADA address, open **Configure Server → Redundancy
 → Set up redundancy**. Check the server and shared addresses. Open the other
@@ -33,11 +35,15 @@ server's Redundancy card and select **Show this server's pairing code**. Copy
 that code into the first server's enrollment form, enter the witness address, and select **Enroll servers and
 witness**.
 
-The other server’s pairing code pins the enrollment service's TLS certificate and authorize
+The other server’s pairing code pins the enrollment service's TLS certificate and authorizes
 installation of the member bundle. Only the member's own certificate and key
 are sent to each remote machine. The coordinator keeps the prepared cluster
 privately so retrying after a partial installation uses the same certificates.
-An already-enrolled machine rejects a different bundle.
+An already-enrolled machine rejects a different bundle. After enrollment,
+account setup, activation, and recovery authenticate through the existing
+cluster certificates on TCP 2381. They never require the pairing code again,
+including after a browser refresh. The completed enrollment code field is
+removed from the setup form.
 
 Select **Check quorum** until the card confirms quorum. The **User accounts**
 step lists both hostnames and their user/group counts. Choose **Use accounts from**,
@@ -54,7 +60,7 @@ it creates a temporary shared login and checks that both cores accept it before
 unlocking **Set up redundant Workspace**. The verification login is logged out
 after the check. Each browser then signs in using the selected directory.
 
-Below the account result, enter the desired shared IP and the other server's pairing code, then select
+Below the account result, enter the desired shared IP, then select
 **Enable redundancy**. The shared IP can be changed here before activation
 without enrolling the cluster again.
 

@@ -21,13 +21,13 @@ class ActivationTests(unittest.TestCase):
             (root / "enrollment/plan.json").write_text(json.dumps(plan))
             events = []
 
-            def remote(_address, _code, route, body, **_kwargs):
+            def remote(_address, route, body, **_kwargs):
                 self.assertEqual(body["shared_address"], "192.168.217.140")
                 events.append(route)
                 return {"ok": True}
 
-            with patch.object(enrollment, "ROOT", root),                     patch.object(activation, "cluster_identity", return_value=("cluster", {"name": "peer1"})),                     patch.object(activation, "activation_plan", return_value=({}, None)),                     patch.object(enrollment, "paired_request", side_effect=remote),                     patch.object(activation, "prepare_activation", side_effect=lambda _: events.append("local guard")),                     patch.object(activation, "start_activation", side_effect=lambda _: events.append("local start")):
-                result = activation.activate_cluster({"shared_address": "192.168.217.140", "other_code": "code"})
+            with patch.object(enrollment, "ROOT", root),                     patch.object(activation, "cluster_identity", return_value=("cluster", {"name": "peer1"})),                     patch.object(activation, "activation_plan", return_value=({}, None)),                     patch.object(enrollment, "cluster_request", side_effect=remote),                     patch.object(activation, "prepare_activation", side_effect=lambda _: events.append("local guard")),                     patch.object(activation, "start_activation", side_effect=lambda _: events.append("local start")):
+                result = activation.activate_cluster({"shared_address": "192.168.217.140"})
             self.assertTrue(result["enabled"])
             self.assertEqual(events, ["/activation-check", "/activation-guard", "local guard",
                                       "/activation-start", "local start"])
@@ -43,14 +43,14 @@ class ActivationTests(unittest.TestCase):
                 "addresses": ["192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.2.50"], "hostnames": {}
             }))
 
-            def remote(_address, _code, route, _body, **_kwargs):
+            def remote(_address, route, _body, **_kwargs):
                 if route == "/activation-guard":
                     raise ValueError("Guard failed")
                 return {"ok": True}
 
-            with patch.object(enrollment, "ROOT", root),                     patch.object(activation, "cluster_identity", return_value=("cluster", {"name": "peer1"})),                     patch.object(activation, "activation_plan", return_value=({}, None)),                     patch.object(enrollment, "paired_request", side_effect=remote),                     patch.object(activation, "start_activation") as start:
+            with patch.object(enrollment, "ROOT", root),                     patch.object(activation, "cluster_identity", return_value=("cluster", {"name": "peer1"})),                     patch.object(activation, "activation_plan", return_value=({}, None)),                     patch.object(enrollment, "cluster_request", side_effect=remote),                     patch.object(activation, "start_activation") as start:
                 with self.assertRaisesRegex(ValueError, "Guard failed"):
-                    activation.activate_cluster({"shared_address": "192.0.2.60", "other_code": "code"})
+                    activation.activate_cluster({"shared_address": "192.0.2.60"})
                 start.assert_not_called()
 
     def test_activation_requires_account_setup_before_starting_roles(self):
@@ -64,7 +64,7 @@ class ActivationTests(unittest.TestCase):
                  patch.object(activation, "cluster_identity", return_value=("cluster", {"name": "peer1"})), \
                  patch.object(activation, "start_activation") as start:
                 with self.assertRaisesRegex(ValueError, "account source"):
-                    activation.activate_cluster({"shared_address": "192.0.2.50", "other_code": "code"})
+                    activation.activate_cluster({"shared_address": "192.0.2.50"})
                 start.assert_not_called()
 
     def test_retry_with_another_shared_ip_is_rejected_after_activation_begins(self):
