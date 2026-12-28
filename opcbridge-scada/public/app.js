@@ -18,6 +18,9 @@
   configureRedundancyAddresses: document.getElementById('configureRedundancyAddresses'),
   configureWorkspaceSetup: document.getElementById('configureWorkspaceSetup'),
   configureWorkspaceImport: document.getElementById('configureWorkspaceImport'),
+  redundancyNextSteps: document.getElementById('redundancyNextSteps'),
+  redundancySharedScadaLink: document.getElementById('redundancySharedScadaLink'),
+  configureWorkspaceSetupNext: document.getElementById('configureWorkspaceSetupNext'),
   overviewHealthWatchdog: document.getElementById('overviewHealthWatchdog'),
   overviewHealthMeta: document.getElementById('overviewHealthMeta'),
   overviewHealthConnections: document.getElementById('overviewHealthConnections'),
@@ -29075,6 +29078,46 @@ function renderComponentVersions(payload) {
   }).join('');
 }
 
+function sharedScadaUrl(address, workspaceSetup = false) {
+  const url = new URL(window.location.href);
+  url.hostname = address;
+  url.pathname = '/';
+  url.search = '';
+  url.hash = '';
+  if (workspaceSetup) {
+    url.searchParams.set('tab', 'configure');
+    url.searchParams.set('setup', 'redundant-workspace');
+  }
+  return url.href;
+}
+
+async function continueRedundantWorkspaceSetup() {
+  try {
+    const response = await apiGet('/api/redundancy/status');
+    const address = response.shared_address;
+    if (!address || !response.status?.quorum_ok || !response.status?.active_node) {
+      throw new Error('Wait for a confirmed active server before setting up the redundant Workspace.');
+    }
+    if (window.location.hostname === address) {
+      await openRedundantWorkspaceSetup();
+    } else {
+      window.location.assign(sharedScadaUrl(address, true));
+    }
+  } catch (error) {
+    els.configureRedundancyStatus.textContent = error.message;
+  }
+}
+
+async function resumeRedundantWorkspaceSetup(address) {
+  const url = new URL(window.location.href);
+  if (url.hostname !== address || url.searchParams.get('setup') !== 'redundant-workspace') return;
+  // Consume the navigation intent before opening so repeated status refreshes cannot duplicate the modal.
+  url.searchParams.delete('setup');
+  window.history.replaceState(null, '', url.href);
+  setTab('configure');
+  await openRedundantWorkspaceSetup();
+}
+
 async function refreshRedundancyStatus() {
   const element = els.overviewRedundancyStatus;
   const cardStatus = els.configureRedundancyStatus;
@@ -29086,7 +29129,7 @@ async function refreshRedundancyStatus() {
         ? apiGet('/api/redundancy/enrollment', { timeoutMs: 6000 }).catch(() => null)
         : Promise.resolve(null)
     ]);
-    const { configured, status, services, workspace, screen_sync } = roleState;
+    const { configured, status, services, workspace, screen_sync, shared_address } = roleState;
     element.hidden = !configured;
     differences.hidden = !configured || !canAccessConfigureTab() ||
       (workspace !== 'differs' && screen_sync !== 'conflict');
@@ -29098,10 +29141,20 @@ async function refreshRedundancyStatus() {
         : !accountAccessReady
           ? 'Accounts are synchronized, but shared login has not been verified on both servers.'
           : '';
-    for (const button of [els.configureWorkspaceSetup, els.configureWorkspaceImport]) {
+    for (const button of [els.configureWorkspaceSetup, els.configureWorkspaceImport, els.configureWorkspaceSetupNext].filter(Boolean)) {
       button.hidden = !configured || !canEditConfig();
       button.disabled = !accountAccessReady;
       button.title = accountAccessReason;
+    }
+    const sharedAddress = shared_address || enrollment?.activation?.shared_address;
+    const active = configured && status?.quorum_ok && Boolean(status.active_node);
+    if (els.redundancyNextSteps) {
+      els.redundancyNextSteps.hidden = !active || !sharedAddress;
+      if (active && sharedAddress) {
+        const href = sharedScadaUrl(sharedAddress);
+        els.redundancySharedScadaLink.href = href;
+        els.redundancySharedScadaLink.textContent = href;
+      }
     }
     els.configureRedundancyStart.textContent = configured ? 'Review redundancy setup'
       : enrollment?.enrolled ? 'Continue redundancy setup' : 'Set up redundancy';
@@ -29146,6 +29199,7 @@ async function refreshRedundancyStatus() {
     cardStatus.textContent = accountAccessReason
       ? `${element.textContent} • Workspace setup unavailable: ${accountAccessReason}`
       : element.textContent;
+    if (active && accountAccessReady && canEditConfig()) void resumeRedundantWorkspaceSetup(sharedAddress);
   } catch {
     differences.hidden = true;
     cardStatus.textContent = 'Redundancy status unavailable.';
@@ -31982,7 +32036,8 @@ async function openWorkspaceConnectionPreview() {
 }
 
 els.configureWorkspaceImport?.addEventListener('click', openWorkspaceConnectionPreview);
-els.configureWorkspaceSetup?.addEventListener('click', openRedundantWorkspaceSetup);
+els.configureWorkspaceSetup?.addEventListener('click', continueRedundantWorkspaceSetup);
+els.configureWorkspaceSetupNext?.addEventListener('click', continueRedundantWorkspaceSetup);
 els.overviewRedundancyDifferences?.addEventListener('click', () => {
   if (!canAccessConfigureTab()) return;
   setTab('configure');
@@ -32075,6 +32130,7 @@ async function main() {
     // ignore
   }
   if (new URLSearchParams(window.location.search).get('tab') === 'users') setTab('users');
+  if (new URLSearchParams(window.location.search).get('tab') === 'configure' && canAccessConfigureTab()) setTab('configure');
 
   try {
     await loadScadaSettings();

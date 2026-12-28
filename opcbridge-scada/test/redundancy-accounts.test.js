@@ -246,3 +246,59 @@ test('missing account setup fields identify and focus the specific input before 
     assert.equal(requests, 0);
   }
 });
+
+test('activation offers shared SCADA and Workspace setup directly below its result', async () => {
+  const app = fs.readFileSync(`${__dirname}/../public/app.js`, 'utf8');
+  const html = fs.readFileSync(`${__dirname}/../public/index.html`, 'utf8');
+  assert(html.indexOf('id="redundancyNextSteps"') > html.indexOf('id="redundancyActivationResult"'));
+  const from = app.indexOf('function sharedScadaUrl(');
+  const to = app.indexOf('async function refreshRedundancyStatus()', from);
+  let navigated, opened = 0;
+  const location = { href: 'https://192.0.2.1:3010/?tab=configure', hostname: '192.0.2.1',
+    assign(value) { navigated = value; } };
+  const context = vm.createContext({
+    URL, window: { location, history: { replaceState(_state, _title, value) { location.href = value; } } },
+    apiGet: async () => ({ shared_address: '192.0.2.50', status: { quorum_ok: true, active_node: 'peer1' } }),
+    openRedundantWorkspaceSetup: async () => { opened++; }, setTab() {},
+    els: { configureRedundancyStatus: {} }
+  });
+  vm.runInContext(app.slice(from, to), context);
+  assert.equal(context.sharedScadaUrl('192.0.2.50'), 'https://192.0.2.50:3010/');
+  await context.continueRedundantWorkspaceSetup();
+  assert.equal(navigated, 'https://192.0.2.50:3010/?tab=configure&setup=redundant-workspace');
+  assert.equal(opened, 0);
+  location.href = navigated;
+  location.hostname = '192.0.2.50';
+  await context.resumeRedundantWorkspaceSetup('192.0.2.50');
+  await context.resumeRedundantWorkspaceSetup('192.0.2.50');
+  assert.equal(opened, 1);
+  assert.equal(new URL(location.href).searchParams.has('setup'), false);
+  await context.continueRedundantWorkspaceSetup();
+  assert.equal(opened, 2);
+});
+
+test('next-step actions appear only after confirmed activation and retain account prerequisites', async () => {
+  const app = fs.readFileSync(`${__dirname}/../public/app.js`, 'utf8');
+  const from = app.indexOf('async function refreshRedundancyStatus()');
+  const to = app.indexOf('\nfunction wireRedundancyAddressSetup()', from);
+  for (const [active, verified] of [[false, false], [true, false], [true, true]]) {
+    const els = Object.fromEntries(['overviewRedundancyStatus', 'configureRedundancyStatus',
+      'overviewRedundancyDifferences', 'configureWorkspaceSetup', 'configureWorkspaceImport',
+      'configureRedundancyStart', 'configureRedundancyAddresses', 'configureRedundancyWitnessNote',
+      'redundancyNextSteps', 'redundancySharedScadaLink', 'configureWorkspaceSetupNext']
+      .map(name => [name, { hidden: true }]));
+    const context = vm.createContext({
+      els, canEditConfig: () => true, canAccessConfigureTab: () => true,
+      sharedScadaUrl: () => 'http://192.0.2.50:3010/', resumeRedundantWorkspaceSetup: async () => {},
+      apiGet: async route => route.endsWith('/enrollment')
+        ? { enrolled: true, accounts: { shared_login_verified: verified } }
+        : { configured: true, shared_address: '192.0.2.50',
+            status: { quorum_ok: active, active_node: active ? 'peer1' : null, detail: 'status' } }
+    });
+    vm.runInContext(app.slice(from, to), context);
+    await context.refreshRedundancyStatus();
+    assert.equal(els.redundancyNextSteps.hidden, !active);
+    assert.equal(els.configureWorkspaceSetupNext.disabled, !verified);
+    if (active) assert.equal(els.redundancySharedScadaLink.href, 'http://192.0.2.50:3010/');
+  }
+});
