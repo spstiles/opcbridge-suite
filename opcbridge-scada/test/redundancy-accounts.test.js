@@ -117,9 +117,12 @@ test('card refresh keeps Workspace merging unavailable until shared account veri
     });
     vm.runInContext(app.slice(from, to), context);
     await context.refreshRedundancyStatus();
-    assert.equal(els.configureWorkspaceSetup.hidden, !verified);
-    assert.equal(els.configureWorkspaceImport.hidden, !verified);
-    assert.equal(els.configureRedundancyStatus.textContent.includes('User account setup required'), !verified);
+    assert.equal(els.configureWorkspaceSetup.hidden, false);
+    assert.equal(els.configureWorkspaceImport.hidden, false);
+    assert.equal(els.configureWorkspaceSetup.disabled, !verified);
+    assert.equal(els.configureWorkspaceImport.disabled, !verified);
+    assert.equal(els.configureRedundancyStatus.textContent.includes('Workspace setup unavailable'), !verified);
+    if (!verified) assert.match(els.configureWorkspaceSetup.title, /shared login has not been verified/);
   }
 });
 

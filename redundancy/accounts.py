@@ -85,8 +85,30 @@ def setup(body, preview=False):
         return enrollment.paired_request(addresses[other], code, "/accounts-action", request, timeout=95)
     summaries = {peer: perform(peer, "summary") for peer in ("peer1", "peer2")}
     if preview:
-        return {"ok": True, "servers": {peer: {**summary, "hostname": names[peer]}
-                for peer, summary in summaries.items()}}
+        result = {"ok": True, "servers": {peer: {**summary, "hostname": names[peer]}
+                  for peer, summary in summaries.items()}}
+        # A failed final cleanup can leave a working directory pair without its acknowledgment.
+        # Recover only from the configured source relationship and a real shared login on both cores.
+        import re
+        cookie = body.get("cookie", "")
+        if re.fullmatch(r"OPCBRIDGE_ADMIN_TOKEN=r1-[0-9a-f]{64}", cookie):
+            sources = [peer for peer, summary in summaries.items() if summary.get("mode") == "local"]
+            if len(sources) == 1:
+                source = sources[0]
+                target = "peer2" if source == "peer1" else "peer1"
+                central_url = summaries[target].get("central_url", "")
+                central_host = urlsplit(central_url if "://" in central_url else "http://" + central_url).hostname
+                if summaries[target].get("mode") == "central" and central_host == addresses[source]:
+                    try:
+                        for peer in (source, target):
+                            perform(peer, "verify", source=source, cookie=cookie)
+                        for peer in (target, source):
+                            perform(peer, "complete", source=source, shared_login_verified=True)
+                        result["accounts"] = {"source": source, "source_address": addresses[source],
+                                              "shared_login_verified": True}
+                    except ValueError as error:
+                        result["verification_error"] = str(error)
+        return result
     source = body["source"]
     if source not in summaries:
         raise ValueError("Choose one of the enrolled servers as the account source.")

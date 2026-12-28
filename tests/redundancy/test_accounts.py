@@ -63,6 +63,36 @@ class AccountsTests(unittest.TestCase):
                 self.assertEqual(remote.call_count, 1)
                 self.assertEqual(local.call_count, 1)
 
+    def test_preview_recovers_acknowledgment_only_after_both_cores_accept_shared_login(self):
+        for rejected in (False, True):
+            with self.subTest(rejected=rejected), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                self.setup_root(root)
+                config = {'name': 'peer1', 'initial-cluster': 'peer1=https://192.0.2.1:2380,peer2=https://192.0.2.2:2380,witness=https://192.0.2.3:2380'}
+                events = []
+                def action(peer, body):
+                    events.append((peer, body['action']))
+                    if body['action'] == 'summary':
+                        return {'ok': True, 'users': 2, 'mode': 'local' if peer == 'peer1' else 'central',
+                                'central_url': '' if peer == 'peer1' else '192.0.2.1'}
+                    if rejected and peer == 'peer2' and body['action'] == 'verify':
+                        raise ValueError('Shared login rejected')
+                    return {'ok': True}
+                with patch.object(enrollment, 'ROOT', root), \
+                     patch.object(activation, 'cluster_identity', return_value=('cluster', config)), \
+                     patch.object(accounts, 'peer_action', side_effect=lambda body: action('peer1', body)), \
+                     patch.object(enrollment, 'paired_request', side_effect=lambda address, code, route, body, **kw: action('peer2', body)):
+                    result = accounts.setup({'other_code': 'code', 'cookie': 'OPCBRIDGE_ADMIN_TOKEN=r1-' + 'a' * 64}, preview=True)
+                if rejected:
+                    self.assertNotIn('accounts', result)
+                    self.assertEqual(result['verification_error'], 'Shared login rejected')
+                    self.assertFalse(any(action == 'complete' for _, action in events))
+                else:
+                    self.assertTrue(result['accounts']['shared_login_verified'])
+                    self.assertEqual(events[-4:], [('peer1', 'verify'), ('peer2', 'verify'),
+                                                  ('peer2', 'complete'), ('peer1', 'complete')])
+                self.assertFalse(any(action in ('configure', 'login', 'logout') for _, action in events))
+
     def test_bad_source_credentials_never_configure_or_mark_complete(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

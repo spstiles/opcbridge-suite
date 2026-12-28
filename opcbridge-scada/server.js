@@ -1645,7 +1645,8 @@ async function redundancyAccountsLocal(body) {
   if (body.action === 'summary') {
     const result = checked(await core('GET', '/auth/status', null, '', service));
     return { ok: true, users: result.json.users?.length || 0,
-      groups: result.json.groups?.length || 0, mode: result.json.identity?.mode || 'local' };
+      groups: result.json.groups?.length || 0, mode: result.json.identity?.mode || 'local',
+      central_url: result.json.identity?.central_url || '' };
   }
   if (['source-check', 'login'].includes(body.action)) {
     const before = checked(await core('GET', '/auth/status', null, '', service));
@@ -4231,6 +4232,10 @@ const server = http.createServer(async (req, res) => {
     }
     try {
       const body = JSON.parse((await readBody(req, 16384)).toString('utf8'));
+      if (url.pathname.endsWith('/accounts-preview')) {
+        body.cookie = String(req.headers.cookie || '').split(';').map(value => value.trim())
+          .find(value => /^OPCBRIDGE_ADMIN_TOKEN=r1-[0-9a-f]{64}$/.test(value)) || '';
+      }
       const result = await redundancyEnrollmentRequest('POST', url.pathname.replace('/api/redundancy', ''), body);
       sendJson(res, result.status, result.json);
     } catch {

@@ -29090,8 +29090,19 @@ async function refreshRedundancyStatus() {
     element.hidden = !configured;
     differences.hidden = !configured || !canAccessConfigureTab() ||
       (workspace !== 'differs' && screen_sync !== 'conflict');
-    els.configureWorkspaceSetup.hidden = !configured || !enrollment?.accounts?.shared_login_verified || !canEditConfig();
-    els.configureWorkspaceImport.hidden = !configured || !enrollment?.accounts?.shared_login_verified || !canEditConfig();
+    const accountAccessReady = enrollment?.accounts?.shared_login_verified === true;
+    const accountAccessReason = !enrollment
+      ? 'Account verification status could not be read. Waiting for the next status update.'
+      : !enrollment.accounts
+        ? 'Account setup has no saved completion record. Continue User accounts below.'
+        : !accountAccessReady
+          ? 'Accounts are synchronized, but shared login has not been verified on both servers.'
+          : '';
+    for (const button of [els.configureWorkspaceSetup, els.configureWorkspaceImport]) {
+      button.hidden = !configured || !canEditConfig();
+      button.disabled = !accountAccessReady;
+      button.title = accountAccessReason;
+    }
     els.configureRedundancyStart.textContent = configured ? 'Review redundancy setup'
       : enrollment?.enrolled ? 'Continue redundancy setup' : 'Set up redundancy';
     els.configureRedundancyStart.hidden = !canAccessConfigureTab() ||
@@ -29132,8 +29143,8 @@ async function refreshRedundancyStatus() {
       pending: 'HMI screen sync is in progress'
     }[screen_sync];
     element.textContent = [summary, workspaceStatus, screenStatus, ...failedServices].filter(Boolean).join(' • ');
-    cardStatus.textContent = enrollment && !enrollment.accounts?.shared_login_verified
-      ? `${element.textContent} • User account setup required before Workspace merging.`
+    cardStatus.textContent = accountAccessReason
+      ? `${element.textContent} • Workspace setup unavailable: ${accountAccessReason}`
       : element.textContent;
   } catch {
     differences.hidden = true;
@@ -29278,7 +29289,15 @@ function wireRedundancyAddressSetup() {
       }
       accountsSource.value = selected;
       accountSourcesCode = code;
-      accountsSourceStatus.textContent = 'Choose the account source and enter an administrator account from that server.';
+      if (result.accounts?.shared_login_verified) {
+        describeQuorum(await apiGet('/api/redundancy/enrollment'));
+        await refreshRedundancyStatus();
+        accountsSourceStatus.textContent = 'Existing account synchronization and shared login confirmed on both servers.';
+      } else {
+        accountsSourceStatus.textContent = result.verification_error
+          ? `Existing account verification did not complete: ${result.verification_error}`
+          : 'Choose the account source and enter an administrator account from that server.';
+      }
     } catch (error) {
       accountsSourceStatus.textContent = `Could not load account sources: ${error.message}`;
     }
