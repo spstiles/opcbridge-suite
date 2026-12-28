@@ -1604,8 +1604,15 @@ function setFatalStatus(err) {
   if (els.statusLine) els.statusLine.textContent = `UI error: ${msg}`;
 }
 
+function canInitializeUsers() {
+  const status = state.opcbridgeAuthStatus;
+  return status?.initialized === false && status?.configured === false &&
+    status?.legacy_admin_auth_configured !== true &&
+    !(status?.passwords_store?.exists && status.passwords_store.load_ok === false);
+}
+
 function canAccessUsersTab() {
-  return hasPerm('auth.manage_users');
+  return canInitializeUsers() || hasPerm('auth.manage_users');
 }
 
 function canAccessConfigureTab() {
@@ -29779,7 +29786,15 @@ async function refreshUserAuthLine({ initial = false } = {}) {
     state.authWasLoggedIn = loggedIn;
 
     if (!configured) {
-      els.authLine.innerHTML = `<span class="badge warn">auth</span> not configured`;
+      if (canInitializeUsers()) {
+        els.authLine.innerHTML = '<button class="btn primary" id="authInitializeBtn" type="button">Create administrator</button> <span class="status">Set up your first account to use SCADA.</span>';
+        document.getElementById('authInitializeBtn')?.addEventListener('click', () => {
+          setTab('users');
+          els.usersInitUsername?.focus();
+        });
+      } else {
+        els.authLine.innerHTML = `<span class="badge warn">auth</span> not configured`;
+      }
       return;
     }
     if (loggedIn) {
@@ -30420,7 +30435,7 @@ async function refreshUsersPanel() {
     const who = loggedIn ? `${username || '?'} (${groups.join(', ') || 'no groups'})` : 'not logged in';
     setUsersStatus(`OPCBridge auth: configured=${configured ? 'yes' : 'no'} initialized=${initialized ? 'yes' : 'no'} · ${who}`);
 
-    if (els.usersInitWrap) els.usersInitWrap.style.display = (!initialized) ? 'block' : 'none';
+    if (els.usersInitWrap) els.usersInitWrap.style.display = canInitializeUsers() ? 'block' : 'none';
     if (els.usersManageWrap) els.usersManageWrap.style.display = (initialized) ? 'flex' : 'none';
 
 	    if (!initialized) {
@@ -30530,15 +30545,31 @@ function wireUsersUi() {
       if (!password) { setUsersInitStatus('Password required.'); return; }
       if (!confirm) { setUsersInitStatus('Confirm password required.'); return; }
       if (password !== confirm) { setUsersInitStatus('Passwords do not match.'); return; }
-      setUsersInitStatus('Initializing…');
+      if (!canInitializeUsers()) { setUsersInitStatus('Administrator setup is not available on this server.'); return; }
+      setUsersInitStatus('Creating administrator…');
+      els.usersInitBtn.disabled = true;
+      let created = false;
       try {
         await apiPostJson('/api/opcbridge/auth/init', { username, first_name, last_name, password, confirm, timeoutMinutes });
-        if (els.usersInitPassword) els.usersInitPassword.value = '';
-        if (els.usersInitConfirm) els.usersInitConfirm.value = '';
+        created = true;
+        await apiPostJson('/api/opcbridge/auth/login', { username, password });
         await Promise.all([refreshUserAuthLine(), refreshUsersPanel()]);
-        setUsersInitStatus('Initialized.');
+        setUsersStatus('Administrator created. You are signed in and can continue configuring this server.');
       } catch (err) {
-        setUsersInitStatus(`Init failed: ${err.message}`);
+        if (created) {
+          await refreshUserAuthLine().catch(() => {});
+          openLoginModal();
+          if (els.loginUsername) els.loginUsername.value = username;
+          if (els.loginStatus) els.loginStatus.textContent = `Administrator created. Sign in with your new account. Automatic sign-in failed: ${err.message}`;
+        } else {
+          setUsersInitStatus(`Could not create administrator: ${err.message}`);
+        }
+      } finally {
+        if (created) {
+          if (els.usersInitPassword) els.usersInitPassword.value = '';
+          if (els.usersInitConfirm) els.usersInitConfirm.value = '';
+        }
+        els.usersInitBtn.disabled = false;
       }
     });
   }
