@@ -178,6 +178,8 @@ test('account apply shows progress, persistent success and an explicit next step
       },
       apiGet: async () => ({}), describeQuorum() {}, refreshRedundancyStatus: async () => {}
     });
+    context.accountRequiredFields = [context.accountsSource, context.accountsUsername, context.accountsPassword, context.otherCode]
+      .map(control => { control.setCustomValidity = () => {}; return [control, 'Required field']; });
     vm.runInContext(app.slice(completionFrom, completionTo) + app.slice(from, to), context);
     const pending = handler();
     assert.equal(button.disabled, true);
@@ -199,5 +201,35 @@ test('account apply shows progress, persistent success and an explicit next step
     assert.equal(button.disabled, false);
     assert.equal(button.attributes['aria-busy'], undefined);
     assert.equal(button.textContent, 'Use these accounts');
+  }
+});
+
+test('missing account setup fields identify and focus the specific input before any request', async () => {
+  const app = fs.readFileSync(`${__dirname}/../public/app.js`, 'utf8');
+  const from = app.indexOf("  accountsApply.addEventListener('click'");
+  const to = app.indexOf('  const checkActivation = ', from);
+  for (const missing of ['accountsSource', 'accountsUsername', 'accountsPassword', 'otherCode']) {
+    let handler, focused, message, requests = 0;
+    const context = {
+      accountSourcesLoading: false,
+      accountsApply: { addEventListener(_event, callback) { handler = callback; } },
+      showAccountsResult: (text, state) => { message = { text, state }; },
+      apiPostJson: async () => { requests++; }
+    };
+    for (const name of ['accountsSource', 'accountsUsername', 'accountsPassword', 'otherCode']) {
+      context[name] = { value: name === missing ? '' : 'value',
+        setCustomValidity(value) { this.validationMessage = value; },
+        focus() { focused = name; }, reportValidity() { return false; } };
+    }
+    context.accountRequiredFields = Object.entries(context).filter(([name]) =>
+      ['accountsSource', 'accountsUsername', 'accountsPassword', 'otherCode'].includes(name))
+      .map(([name, control]) => [control, `Missing ${name}`]);
+    vm.createContext(context);
+    vm.runInContext(app.slice(from, to), context);
+    await handler();
+    assert.equal(focused, missing);
+    assert.equal(context[missing].validationMessage, `Missing ${missing}`);
+    assert.equal(message.state, 'error');
+    assert.equal(requests, 0);
   }
 });

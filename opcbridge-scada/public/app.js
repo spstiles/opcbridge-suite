@@ -29169,6 +29169,17 @@ function wireRedundancyAddressSetup() {
   const accountsApply = document.getElementById('redundancyAccountsApply');
   const accountsResult = document.getElementById('redundancyAccountsResult');
   const accountsSourceStatus = document.getElementById('redundancyAccountsSourceStatus');
+  const accountRequiredFields = [
+    [accountsSource, 'Choose the server whose accounts both servers should use.'],
+    [accountsUsername, 'Enter an administrator username from the selected account source.'],
+    [accountsPassword, 'Enter that administrator’s password.'],
+    [otherCode, 'Enter the other server’s pairing code in the enrollment section above.']
+  ];
+  for (const [control] of accountRequiredFields) {
+    const clearError = () => control.setCustomValidity('');
+    control.addEventListener('input', clearError);
+    control.addEventListener('change', clearError);
+  }
   let accountState = null;
   let accountSourcesCode = '';
   let accountSourcesLoading = false;
@@ -29284,9 +29295,15 @@ function wireRedundancyAddressSetup() {
       showAccountsResult('Account sources are still loading. Wait for the list to finish loading, then use these accounts.');
       return;
     }
-    if (!accountsSource.value || !accountsUsername.value.trim() || !accountsPassword.value || !otherCode.value.trim()) {
-      showAccountsResult('Choose an account source, enter its administrator credentials, and enter the other server’s pairing code above.');
-      return;
+    for (const [control, message] of accountRequiredFields) {
+      control.setCustomValidity('');
+      if (!(control === accountsPassword ? control.value : control.value.trim())) {
+        showAccountsResult(message, 'error');
+        control.setCustomValidity(message);
+        control.focus();
+        control.reportValidity();
+        return;
+      }
     }
     const controls = [accountsApply, accountsSource, accountsUsername, accountsPassword, activate, enroll, otherCode, cancel];
     controls.forEach(control => { control.disabled = true; });
@@ -29448,6 +29465,7 @@ function wireRedundancyAddressSetup() {
   });
   cancel.addEventListener('click', () => {
     form.hidden = true;
+    for (const [control] of accountRequiredFields) control.setCustomValidity('');
     accountsPassword.value = '';
     start.hidden = false;
     start.focus();
