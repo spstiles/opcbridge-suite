@@ -18,6 +18,7 @@ function harness(failImport = false) {
     exportRemoteUserDirectory: async () => ({ file: 'source-directory', passphrase: 'transfer', users: 3, groups: 1 }),
     remoteUserDirectoryJson: async (_candidate, method, route, body, cookie, headers) => {
       calls.push({ method, route, body, cookie, headers });
+      if (route === '/auth/logout') assert.equal(body.explicit, true, 'temporary sessions require explicit logout');
       if (route === '/auth/status') return { ok: true, json: { identity: { mode: 'local' },
         user_logged_in: true, users: [{}, {}, {}], groups: [{}],
         user: { permissions: ['auth.manage_users', 'opcbridge.edit_config'] } } };
@@ -65,6 +66,15 @@ test('source credential preflight logs out without returning a token', async () 
   const result = await context.redundancyAccountsLocal({ action: 'source-check', username: 'admin', password: 'secret' });
   assert.equal(result.cookie, undefined);
   assert.equal(calls.at(-1).route, '/auth/logout');
+});
+
+test('shared verification session cleanup sends explicit logout confirmation', async () => {
+  const { context, calls } = harness();
+  const result = await context.redundancyAccountsLocal({ action: 'logout', cookie: 'verification-cookie' });
+  assert.equal(result.ok, true);
+  assert.equal(calls.at(-1).route, '/auth/logout');
+  assert.equal(calls.at(-1).body.explicit, true);
+  assert.equal(calls.at(-1).cookie, 'verification-cookie');
 });
 
 test('internal account actions reject network requests and wrong local capabilities', async () => {

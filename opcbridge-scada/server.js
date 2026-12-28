@@ -1670,7 +1670,7 @@ async function redundancyAccountsLocal(body) {
       }
       return { ok: true };
     } finally {
-      if (!keepSession) await core('POST', '/auth/logout', {}, cookie);
+      if (!keepSession) await core('POST', '/auth/logout', { explicit: true }, cookie);
     }
   }
   if (body.action === 'configure') {
@@ -1724,7 +1724,7 @@ async function redundancyAccountsLocal(body) {
     return { ok: true };
   }
   if (body.action === 'logout') {
-    checked(await core('POST', '/auth/logout', {}, body.cookie));
+    checked(await core('POST', '/auth/logout', { explicit: true }, body.cookie));
     return { ok: true };
   }
   throw new Error('Unsupported account setup action.');
@@ -1818,7 +1818,7 @@ async function exportRemoteUserDirectory({ address, username, password }) {
     }
     const passphrase = crypto.randomBytes(32).toString('hex');
     const exported = await remoteUserDirectoryJson(candidate, 'POST', '/auth/directory/export', { passphrase }, cookie);
-    remoteUserDirectoryJson(candidate, 'POST', '/auth/logout', {}, cookie).catch(() => {});
+    remoteUserDirectoryJson(candidate, 'POST', '/auth/logout', { explicit: true }, cookie).catch(() => {});
     if (!exported.ok || !exported.json?.file) {
       lastError = exported.json?.error || exported.error || `Source export failed (HTTP ${exported.status || 0}).`;
       continue;
