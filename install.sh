@@ -1069,6 +1069,7 @@ build_if_needed() {
   if printf '%s\n' "${COMPONENTS[@]}" | grep -qx 'opcbridge'; then
     (cd "$ROOT_DIR/opcbridge" && ./build.sh)
     "$ROOT_DIR/redundancy/build.sh"
+    "$ROOT_DIR/redundancy/build-services.sh"
   fi
 
   if printf '%s\n' "${COMPONENTS[@]}" | grep -qx 'alarms'; then
@@ -1104,9 +1105,14 @@ install_opcbridge() {
   echo "Installing opcbridge..."
   local src="$ROOT_DIR/opcbridge/opcbridge"
   [[ -x "$src" ]] || { echo "Missing $src (build first)" >&2; exit 1; }
+  local redundancy_executable
+  for redundancy_executable in opcbridge-redundancy-role opcbridge-redundancy-services; do
+    [[ -x "$ROOT_DIR/build/$redundancy_executable" ]] || { echo "Missing $ROOT_DIR/build/$redundancy_executable (build first)" >&2; exit 1; }
+  done
 
   install -m 0755 "$src" "$PREFIX/bin/opcbridge"
   install -m 0755 "$ROOT_DIR/build/opcbridge-redundancy-role" "$PREFIX/bin/opcbridge-redundancy-role"
+  install -m 0755 "$ROOT_DIR/build/opcbridge-redundancy-services" "$PREFIX/bin/opcbridge-redundancy-services"
 
   install -m 0755 "$ROOT_DIR/opcbridge/scripts/provision-opcua-identity.sh" \
     "$PREFIX/bin/opcbridge-provision-opcua-identity"
@@ -1938,7 +1944,7 @@ install_systemd_units() {
 	if printf '%s\n' "${COMPONENTS[@]}" | grep -qx 'opcbridge'; then
 	    source "$ROOT_DIR/redundancy/install-quorum-unit.sh"
 	    install_quorum_unit peer "$ROOT_DIR/redundancy"
-	    install_enrollment_service peer "$ROOT_DIR/redundancy" "$PREFIX" "$SERVICE_GROUP" "$START_SERVICES" "$ENABLE_SERVICES"
+	    install_enrollment_service peer "$PREFIX" "$SERVICE_GROUP" "$START_SERVICES" "$ENABLE_SERVICES"
 	    write_unit "opcbridge-redundancy-role.service" "[Unit]
 Description=OPCBridge lab redundancy role controller
 Wants=network-online.target

@@ -7,7 +7,7 @@ install_quorum_dependencies() {
   if ! PATH=/usr/local/bin:/usr/sbin:/usr/bin:/bin command -v etcd >/dev/null; then
     packages+=(etcd-server)
   fi
-  local tools="etcdctl:etcd-client python3:python3 openssl:openssl"
+  local tools="etcdctl:etcd-client openssl:openssl"
   if [[ "$instance" == peer ]]; then tools+=" ip:iproute2 arping:iputils-arping"; fi
   for pair in $tools; do
     command="${pair%%:*}"
@@ -54,13 +54,12 @@ install_quorum_dependencies() {
 }
 
 install_enrollment_service() {
-  local instance="$1" source_dir="$2" prefix="$3" group="$4"
-  local start_service="${5:-1}" enable_service="${6:-1}"
-  install -d -m 0755 "$prefix/lib/redundancy"
-  install -m 0644 "$source_dir/enrollment.py" "$source_dir/activation.py" "$source_dir/accounts.py" "$source_dir/lab.py" \
-    "$source_dir/screen_sync.py" "$source_dir/workspace_plan.py" "$source_dir/shared_ip.py" \
-    "$source_dir/io_grant.py" "$prefix/lib/redundancy/"
-  install -m 0755 "$source_dir/enable_lab_role.sh" "$prefix/lib/redundancy/"
+  local instance="$1" prefix="$2" group="$3"
+  local start_service="${4:-1}" enable_service="${5:-1}"
+  if [[ ! -x "$prefix/bin/opcbridge-redundancy-services" ]]; then
+    echo 'The native redundancy services executable has not been installed.' >&2
+    return 1
+  fi
   cat > /etc/systemd/system/opcbridge-enrollment.service <<EOF
 [Unit]
 Description=OPCBridge redundancy enrollment
@@ -72,7 +71,7 @@ Type=exec
 Environment=PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 RuntimeDirectory=opcbridge-enrollment
 RuntimeDirectoryMode=0755
-ExecStart=/usr/bin/python3 "$prefix/lib/redundancy/enrollment.py" --instance $instance --group $group
+ExecStart="$prefix/bin/opcbridge-redundancy-services" enrollment --instance $instance --group $group
 Restart=on-failure
 RestartSec=2
 UMask=0077
@@ -94,7 +93,7 @@ After=network-online.target opcbridge-quorum@peer.service opcbridge.service
 [Service]
 Type=exec
 Environment=PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-ExecStart=/usr/bin/python3 "$prefix/lib/redundancy/lab.py" sync-screens /etc/opcbridge-quorum/peer
+ExecStart="$prefix/bin/opcbridge-redundancy-services" peer --directory /etc/opcbridge-quorum/peer
 Restart=on-failure
 RestartSec=3
 UMask=0077
@@ -110,6 +109,15 @@ EOF
     if [[ "$enable_service" -eq 1 ]]; then systemctl enable opcbridge-lab-screen-sync.service; fi
     if [[ "$start_service" -eq 1 ]]; then systemctl restart opcbridge-lab-screen-sync.service; fi
   fi
+  # Remove only retired files installed by earlier redundancy versions; preserve user files and all configuration.
+  local legacy_module
+  for legacy_module in enrollment activation accounts lab screen_sync workspace_plan shared_ip io_grant; do
+    rm -f -- "$prefix/lib/redundancy/$legacy_module.py"
+    rm -f -- "$prefix/lib/redundancy/__pycache__/$legacy_module."*.pyc
+  done
+  rm -f -- "$prefix/lib/redundancy/enable_lab_role.sh"
+  if [[ -d "$prefix/lib/redundancy/__pycache__" ]]; then rmdir -- "$prefix/lib/redundancy/__pycache__" 2>/dev/null || true; fi
+  if [[ -d "$prefix/lib/redundancy" ]]; then rmdir -- "$prefix/lib/redundancy" 2>/dev/null || true; fi
 }
 
 install_quorum_unit() {

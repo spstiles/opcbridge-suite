@@ -29226,6 +29226,7 @@ function wireRedundancyAddressSetup() {
   };
   const quorumCheck = document.getElementById('redundancyQuorumCheck');
   const otherCode = document.getElementById('redundancyOtherCode');
+  otherCode.addEventListener('input', () => otherCode.setCustomValidity(''));
   const witnessAddress = document.getElementById('redundancyWitnessAddress');
   const accounts = document.getElementById('redundancyAccountsFields');
   const accountsSource = document.getElementById('redundancyAccountsSource');
@@ -29479,6 +29480,14 @@ function wireRedundancyAddressSetup() {
       showEnrollmentResult('Enter the other server’s pairing code and the witness IP.');
       return;
     }
+    if (!/^[0-9a-f]{64}\.[0-9a-f]{32}$/.test(otherCode.value.trim())) {
+      const message = 'Enter the other server’s complete pairing code from its Redundancy card, rather than an IP address.';
+      showEnrollmentResult(message);
+      otherCode.setCustomValidity(message);
+      otherCode.focus();
+      otherCode.reportValidity();
+      return;
+    }
     const controls = [local, other, shared, check, cancel, enroll, witnessAddress, otherCode];
     controls.forEach(control => { control.disabled = true; });
     showEnrollmentResult('Verifying the machines and enrolling quorum members…');
@@ -29535,6 +29544,7 @@ function wireRedundancyAddressSetup() {
   cancel.addEventListener('click', () => {
     form.hidden = true;
     for (const [control] of accountRequiredFields) control.setCustomValidity('');
+    otherCode.setCustomValidity('');
     accountsPassword.value = '';
     start.hidden = false;
     start.focus();

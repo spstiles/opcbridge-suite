@@ -66,14 +66,20 @@ class PeerSetupTests(unittest.TestCase):
                                   .replace('/etc/opcbridge-quorum', str(quorum)))
                 command = '''source "$1"
 systemctl() { printf '%s\\n' "$*"; }
-install_enrollment_service peer "$2" "$3" opcbridge 1 1
+install_enrollment_service peer "$3" opcbridge 1 1
 '''
+                binary = directory / 'prefix/bin/opcbridge-redundancy-services'
+                binary.parent.mkdir(parents=True)
+                binary.write_text('#!/bin/sh\nexit 0\n')
+                binary.chmod(0o755)
                 result = subprocess.run(['bash', '-eu', '-c', command, 'check', str(script),
                                          str(ROOT / 'redundancy'), str(directory / 'prefix')],
                                         capture_output=True, text=True, check=True)
                 self.assertTrue((units / 'opcbridge-lab-screen-sync.service').exists())
                 self.assertEqual('restart opcbridge-lab-screen-sync.service' in result.stdout, enrolled)
-                self.assertTrue((directory / 'prefix/lib/redundancy/accounts.py').exists())
+                self.assertFalse((directory / 'prefix/lib/redundancy/accounts.py').exists())
+                self.assertIn('opcbridge-redundancy-services', (units / 'opcbridge-enrollment.service').read_text())
+                self.assertNotIn('/usr/bin/python', (units / 'opcbridge-enrollment.service').read_text())
 
 
 if __name__ == '__main__':
