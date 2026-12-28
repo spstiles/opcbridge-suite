@@ -294,6 +294,7 @@
                   <label for="redundancyAccountsSource">Use accounts from</label>
                   <select id="redundancyAccountsSource"><option value="">Choose an account source</option></select>
                 </div>
+                <p class="hint" id="redundancyAccountsSourceStatus" role="status" aria-live="polite" hidden></p>
                 <div class="form-row">
                   <label for="redundancyAccountsUsername">Source administrator username</label>
                   <input id="redundancyAccountsUsername" type="text" autocomplete="username">
@@ -303,7 +304,7 @@
                   <input id="redundancyAccountsPassword" type="password" autocomplete="current-password">
                 </div>
                 <button type="button" class="btn primary" id="redundancyAccountsApply">Use these accounts</button>
-                <p id="redundancyAccountsResult" role="status" aria-live="polite" hidden></p>
+                <p class="redundancy-step-result" id="redundancyAccountsResult" role="status" aria-live="polite" hidden></p>
               </fieldset>
               <fieldset id="redundancyActivationFields" hidden>
                 <legend>Enable redundancy</legend>

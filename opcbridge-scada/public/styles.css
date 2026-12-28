@@ -2206,3 +2206,15 @@ body.app-viewport #tab-configure.is-active { display: flex; flex-direction: colu
 
 #tagValidationOverlay .tag-audit-controls input[type="checkbox"] { width:auto; margin-left:0; }
 #tagValidationOverlay .tag-audit-controls > label { white-space:nowrap; display:inline-flex; align-items:center; gap:6px; margin-right:10px; }
+
+.redundancy-step-result {
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-left-width: 3px;
+  border-radius: 6px;
+  background: var(--panel2);
+  color: var(--text);
+}
+.redundancy-step-result[data-state="success"] { border-left-color: var(--ok); }
+.redundancy-step-result[data-state="warning"] { border-left-color: var(--warn); }
+.redundancy-step-result[data-state="error"] { border-left-color: var(--bad); }

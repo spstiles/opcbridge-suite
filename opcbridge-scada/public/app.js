@@ -29168,15 +29168,21 @@ function wireRedundancyAddressSetup() {
   const accountsPassword = document.getElementById('redundancyAccountsPassword');
   const accountsApply = document.getElementById('redundancyAccountsApply');
   const accountsResult = document.getElementById('redundancyAccountsResult');
+  const accountsSourceStatus = document.getElementById('redundancyAccountsSourceStatus');
   let accountState = null;
   let accountSourcesCode = '';
   let accountSourcesLoading = false;
   let enrollmentComplete = false;
-  const showAccountsResult = message => {
+  const showAccountsResult = (message, state = 'info') => {
     accountsResult.hidden = false;
+    accountsResult.dataset.state = state;
     accountsResult.textContent = message;
     accountsResult.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
   };
+  const accountsCompletionMessage = (hostname, verified) =>
+    `User accounts configured successfully. Both servers use ${hostname}’s accounts. ${verified
+      ? 'Shared login verified. Next: Set up redundant Workspace.'
+      : 'Next: Enable redundancy below to verify shared login.'}`;
   const activation = document.getElementById('redundancyActivationFields');
   const activate = document.getElementById('redundancyActivate');
   const activationCheck = document.getElementById('redundancyActivationCheck');
@@ -29222,9 +29228,9 @@ function wireRedundancyAddressSetup() {
     activation.hidden = !status.quorum || status.member !== 'peer1' || !accountState;
     if (accountState) {
       accountsSource.value = accountState.source;
-      showAccountsResult(accountState.shared_login_verified
-        ? `Accounts synchronized from ${status.hostnames?.[accountState.source] || accountState.source}. Shared login verified on both servers.`
-        : `Accounts synchronized from ${status.hostnames?.[accountState.source] || accountState.source}. Shared login will be verified when redundancy is enabled.`);
+      showAccountsResult(accountsCompletionMessage(
+        status.hostnames?.[accountState.source] || status.addresses?.[accountState.source === 'peer1' ? 0 : 1] || 'the selected server',
+        accountState.shared_login_verified), 'success');
     }
     enrollmentComplete = Boolean(status.enrolled);
     enroll.disabled = enrollmentComplete;
@@ -29245,7 +29251,10 @@ function wireRedundancyAddressSetup() {
     if (accounts.hidden || !code || accountSourcesLoading || accountSourcesCode === code) return;
     accountSourcesLoading = true;
     accountsSource.disabled = true;
-    showAccountsResult('Loading account sources…');
+    const applyWasDisabled = accountsApply.disabled;
+    accountsApply.disabled = true;
+    accountsSourceStatus.hidden = false;
+    accountsSourceStatus.textContent = 'Loading account sources…';
     try {
       const result = await apiPostJson('/api/redundancy/accounts-preview', { other_code: code }, { timeoutMs: 95000 });
       if (otherCode.value.trim() !== code || accounts.hidden) return;
@@ -29258,51 +29267,59 @@ function wireRedundancyAddressSetup() {
       }
       accountsSource.value = selected;
       accountSourcesCode = code;
-      if (!accountState) showAccountsResult('Choose the account source and enter an administrator account from that server.');
-      else {
-        accountsResult.hidden = false;
-        accountsResult.textContent = accountState.shared_login_verified
-          ? 'Accounts synchronized. Shared login verified on both servers.'
-          : 'Accounts synchronized. Continue below to enable redundancy.';
-      }
-    } catch (error) { showAccountsResult(error.message); }
+      accountsSourceStatus.textContent = 'Choose the account source and enter an administrator account from that server.';
+    } catch (error) {
+      accountsSourceStatus.textContent = `Could not load account sources: ${error.message}`;
+    }
     finally {
       accountsSource.disabled = false;
       accountSourcesLoading = false;
+      accountsApply.disabled = applyWasDisabled;
       if (!accounts.hidden && otherCode.value.trim() && otherCode.value.trim() !== code) void loadAccountSources();
     }
   };
   otherCode.addEventListener('change', () => { void loadAccountSources(); });
   accountsApply.addEventListener('click', async () => {
-    if (accountSourcesLoading) return;
+    if (accountSourcesLoading) {
+      showAccountsResult('Account sources are still loading. Wait for the list to finish loading, then use these accounts.');
+      return;
+    }
     if (!accountsSource.value || !accountsUsername.value.trim() || !accountsPassword.value || !otherCode.value.trim()) {
       showAccountsResult('Choose an account source, enter its administrator credentials, and enter the other server’s pairing code above.');
       return;
     }
     const controls = [accountsApply, accountsSource, accountsUsername, accountsPassword, activate, enroll, otherCode, cancel];
     controls.forEach(control => { control.disabled = true; });
+    accountsApply.textContent = 'Applying accounts…';
+    accountsApply.setAttribute('aria-busy', 'true');
     showAccountsResult('Synchronizing accounts and checking access…');
+    let completed = null;
     try {
       const result = await apiPostJson('/api/redundancy/accounts-setup', {
         source: accountsSource.value, username: accountsUsername.value.trim(), password: accountsPassword.value,
         other_code: otherCode.value.trim()
       }, { timeoutMs: 305000 });
+      completed = result;
+      showAccountsResult(accountsCompletionMessage(result.hostname, result.shared_login_verified), 'success');
       // The selected directory may replace the current login's identity on this server.
       await apiPostJson('/api/opcbridge/auth/login', {
         username: accountsUsername.value.trim(), password: accountsPassword.value
       });
       describeQuorum(await apiGet('/api/redundancy/enrollment'));
-      showAccountsResult(result.shared_login_verified
-        ? `Accounts synchronized from ${result.hostname}. Shared login verified on both servers. Workspace setup is ready.`
-        : `Accounts synchronized from ${result.hostname}. Continue below to enable redundancy and verify shared login.`);
+      showAccountsResult(accountsCompletionMessage(result.hostname, result.shared_login_verified), 'success');
       if (result.shared_login_verified) accountsPassword.value = '';
       await refreshRedundancyStatus();
     } catch (error) {
       try { describeQuorum(await apiGet('/api/redundancy/enrollment')); } catch {}
-      showAccountsResult(error.message);
+      showAccountsResult(completed
+        ? `User accounts were configured from ${completed.hostname}, but this page could not refresh the login or status: ${error.message}. Sign in again using the selected accounts.`
+        : `Account setup did not complete: ${error.message}`, completed ? 'warning' : 'error');
     }
     finally {
+      accountsApply.textContent = 'Use these accounts';
+      accountsApply.removeAttribute('aria-busy');
       controls.forEach(control => { control.disabled = false; });
+      accountsApply.disabled = accountSourcesLoading;
       enroll.disabled = enrollmentComplete;
       if (activationAddress.disabled) activate.disabled = true;
     }
@@ -29445,6 +29462,8 @@ function wireRedundancyAddressSetup() {
     accounts.hidden = true;
     accountSourcesCode = '';
     accountsSource.replaceChildren(new Option('Choose an account source', ''));
+    accountsSourceStatus.hidden = true;
+    accountsResult.hidden = true;
     accountsPassword.value = '';
   });
   form.addEventListener('submit', async event => {

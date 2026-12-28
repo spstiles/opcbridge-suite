@@ -125,6 +125,8 @@ test('confirmed enrollment loads account source choices automatically without a 
   const context = vm.createContext({
     accountState: null, accountSourcesCode: '', accountSourcesLoading: false, enrollmentComplete: false,
     accounts: { hidden: true }, accountsSource: select, accountsResult: {},
+    accountsApply: { disabled: false }, accountsSourceStatus: {},
+    accountsCompletionMessage: () => "Accounts configured",
     otherCode: { value: 'valid-code', addEventListener() {} },
     enrollment: {}, enroll: {}, activation: {}, activate: {}, activationAddress: { value: '' },
     activationCheck: {}, shared: { value: '192.0.2.50' },
@@ -144,4 +146,58 @@ test('confirmed enrollment loads account source choices automatically without a 
   assert.equal(select.options.length, 3);
   assert.match(select.options[1].text, /lmde1 — 3 users/);
   assert.equal(select.disabled, false);
+});
+
+test('account apply shows progress, persistent success and an explicit next step', async () => {
+  const app = fs.readFileSync(`${__dirname}/../public/app.js`, 'utf8');
+  const from = app.indexOf("  accountsApply.addEventListener('click'");
+  const to = app.indexOf('  const checkActivation = ', from);
+  const completionFrom = app.indexOf('  const accountsCompletionMessage = ');
+  const completionTo = app.indexOf('  const activation = ', completionFrom);
+  for (const outcome of ['success', 'setup-failure', 'login-failure']) {
+    let handler, finish;
+    const messages = [];
+    const button = { disabled: false, attributes: {},
+      addEventListener(_event, callback) { handler = callback; },
+      setAttribute(name, value) { this.attributes[name] = value; },
+      removeAttribute(name) { delete this.attributes[name]; } };
+    const context = vm.createContext({
+      accountSourcesLoading: false, enrollmentComplete: true,
+      accountsApply: button, accountsSource: { value: 'peer1' },
+      accountsUsername: { value: 'admin' }, accountsPassword: { value: 'password' },
+      otherCode: { value: 'pairing-code' }, activate: {}, enroll: {}, cancel: {}, activationAddress: {},
+      showAccountsResult: (message, state) => messages.push({ message, state }),
+      apiPostJson: async route => {
+        if (route.endsWith('/accounts-setup')) {
+          await new Promise(resolve => { finish = resolve; });
+          if (outcome === 'setup-failure') throw Error('Credentials rejected');
+          return { hostname: 'lmde1', shared_login_verified: true };
+        }
+        if (outcome === 'login-failure') throw Error('Login unavailable');
+        return {};
+      },
+      apiGet: async () => ({}), describeQuorum() {}, refreshRedundancyStatus: async () => {}
+    });
+    vm.runInContext(app.slice(completionFrom, completionTo) + app.slice(from, to), context);
+    const pending = handler();
+    assert.equal(button.disabled, true);
+    assert.equal(button.textContent, 'Applying accounts…');
+    assert.equal(button.attributes['aria-busy'], 'true');
+    finish();
+    await pending;
+    const result = messages.at(-1);
+    if (outcome === 'success') {
+      assert.equal(result.state, 'success');
+      assert.match(result.message, /configured successfully.*lmde1.*Next: Set up redundant Workspace/);
+    } else if (outcome === 'setup-failure') {
+      assert.equal(result.state, 'error');
+      assert.match(result.message, /did not complete.*Credentials rejected/);
+    } else {
+      assert.equal(result.state, 'warning');
+      assert.match(result.message, /were configured from lmde1.*could not refresh.*Login unavailable/);
+    }
+    assert.equal(button.disabled, false);
+    assert.equal(button.attributes['aria-busy'], undefined);
+    assert.equal(button.textContent, 'Use these accounts');
+  }
 });
