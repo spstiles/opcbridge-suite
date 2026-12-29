@@ -1,5 +1,9 @@
 # OPCBridge redundancy
 
+**Development status:** This branch is not yet ready for deployment. The confirmed
+VM baseline, current operating workflow and outstanding work are recorded in
+[VM_VALIDATION.md](VM_VALIDATION.md).
+
 The Linux redundancy runtime uses C++ services and etcd. Enrollment, account
 setup, activation, Workspace reconciliation, and HMI synchronization run without
 Python. Initial configuration and normal operation are driven by SCADA.
@@ -181,6 +185,15 @@ advertise support for the handoff protocol; an older running controller is
 reported as an update that has not been activated, rather than accepting a
 request it cannot acknowledge.
 
+
+### Editing addresses after activation
+
+Use the shared IP for Workspace and HMI edits. Direct-address SCADA hides the
+Workspace tab and routes its HMI link to the shared IP. Server checks reject
+direct-address Workspace mutations and screen/image/SVG changes, including saves
+from already-open tabs. Direct viewing, runtime writes and local server settings
+remain subject to their existing permissions. Standalone systems remain editable
+before redundancy activation.
 
 ### Ongoing HMI synchronization
 

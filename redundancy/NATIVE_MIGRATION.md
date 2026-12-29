@@ -38,8 +38,10 @@ conflict preservation, quorum loss, and installer cleanup/state preservation.
 
 These tests use temporary state and loopback application fixtures. They do not
 substitute for the three-VM reboot, failover, planned switchover and network
-partition checks. This is a Linux native-runtime candidate pending that VM
-verification. Windows witness packaging remains separate platform work.
+partition checks. The Linux VM checks confirmed so far are recorded in
+[VM_VALIDATION.md](VM_VALIDATION.md). They do not constitute release approval;
+remaining feature and acceptance work is still open. Windows witness packaging
+remains separate platform work.
 
 The dependency audit also found Python in the pre-existing GraphWorx import
 feature. That separate feature was not changed by this redundancy migration.
