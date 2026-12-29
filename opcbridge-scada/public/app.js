@@ -28357,7 +28357,7 @@ function renderLiveTagsInto(tbody, tags, instance) {
       <td title="${escapeHtml(ts)}"><code>${escapeHtml(ts)}</code></td>
     `;
 
-    if (t?.writable === true && t.enabled !== false && conn && conn !== '_system' && name && !t.is_array_root) {
+    if (t?.writable === true && t.enabled !== false && conn && name && !t.is_array_root) {
       const button = document.createElement('button');
       button.type = 'button';
       button.className = 'btn live-tag-write';
