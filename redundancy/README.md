@@ -126,3 +126,50 @@ hidden `.img.before-<operation>` sibling of the HMI image directory. These recov
 copies are intentionally retained. Cancelled staging data is removed. The initial
 merge includes images and startup selection; ongoing automatic synchronization
 continues to cover screen files, as before.
+
+### HMI status and planned switchover
+
+Use the normal HMI tag picker under the **System** connection. Existing
+`System/Redundancy/ActiveNode`, `QuorumOK`, `AgentConnected`, `StandbyReachable`,
+`ScreenSyncState`, and `LastSyncTimeMs` bindings remain compatible.
+
+Additional status tags are:
+
+| Tag under `System/Redundancy/` | Use |
+| --- | --- |
+| `ActiveServer` | Active server hostname; falls back to its address. |
+| `StandbyServer` | Standby server hostname; falls back to its address. |
+| `StandbyReady` | Standby has recent role confirmation, matching applied Workspace and matching HMI screens, images and startup selection. |
+| `StandbyNotReadyReason` | Explanation when a planned switch cannot be confirmed ready. |
+| `RequestSwitchover` | Momentary boolean command. Write `true` or `1` to request the other server; it always reads `false`. Writing `false`/`0` does nothing. |
+| `SwitchoverInProgress` | A request is awaiting completion. |
+| `SwitchoverState` | `idle`, `requested`, `completed`, `rejected`, `failed`, or `unavailable`. |
+| `SwitchoverMessage` | Last request's result or rejection reason. |
+| `SwitchoverRequestId` | Correlation ID for the last request. |
+| `SwitchoverTimeMs` | Last result update as Unix milliseconds. |
+
+For an HMI button, select the existing tag-write click action, choose
+`_system::System/Redundancy/RequestSwitchover`, and write `1`. Enable **Require
+Confirmation** on that action. Bind indicators/text to readiness, active server,
+and result tags. The successful write means **request accepted**, not that the
+switchover has already completed. Read the result tags for completion.
+
+The command requires an interactive login with **Write tags** and **Request
+redundancy switchover** (`redundancy.switchover`) permissions. Existing server
+managers with Write tags also qualify. A configured PLC write token alone cannot
+request a switchover. Only the HTTP/HMI command path is writable; the corresponding
+OPC UA system node remains read-only, as do all other system tags.
+
+The server checks readiness again when a request is made. The standby checks it
+before acknowledging and again before takeover. The active role controller first
+withdraws the shared IP and drains admitted I/O tickets, then releases its role
+lease. The target acquires authority through the existing quorum transaction; it
+cannot be forced active. Missing acknowledgements expire, leaving the active
+server polling normally. Accepted and rejected results are recorded in quorum
+and remain visible across a switch. A second request while one is in progress
+is rejected without replacing that request's result.
+
+Readiness is cached for status displays and refreshed on a command. It confirms
+configuration and service readiness, not PLC connectivity from the standby;
+that can only be established when the standby becomes active and polls. This
+feature does not change the existing unplanned-failover lease or recovery timing.

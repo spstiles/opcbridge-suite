@@ -4,10 +4,12 @@ namespace opcbridge::redundancy {
 inline constexpr auto activeRoleKey = "/opcbridge/lab/role/active";
 class NativeEtcd {
 public:
-    explicit NativeEtcd(fs::path directory, std::function<Json()> reader = {}, Transaction transaction = {})
-        : directory_(std::move(directory)), reader_(std::move(reader)), transaction_(std::move(transaction)) {}
+    using Request = std::function<Json(const std::vector<std::string> &, const std::string &)>;
+    explicit NativeEtcd(fs::path directory, std::function<Json()> reader = {}, Transaction transaction = {}, Request requester = {})
+        : directory_(std::move(directory)), reader_(std::move(reader)), transaction_(std::move(transaction)), requester_(std::move(requester)) {}
     Json request(const std::vector<std::string> &arguments, const std::string &input = {}) const
     {
+        if (requester_) return requester_(arguments, input);
         std::vector<std::string> commandLine{"etcdctl", "--endpoints=https://127.0.0.1:2379",
             "--cacert=" + (directory_ / "ca.crt").string(), "--cert=" + (directory_ / "member.crt").string(),
             "--key=" + (directory_ / "member.key").string(), "--dial-timeout=1s", "--command-timeout=3s", "--write-out=json"};
@@ -38,6 +40,7 @@ private:
     fs::path directory_;
     std::function<Json()> reader_;
     Transaction transaction_;
+    Request requester_;
 };
 struct ActiveRole {
     std::string owner;

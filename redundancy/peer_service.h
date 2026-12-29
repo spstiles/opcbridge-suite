@@ -1,6 +1,7 @@
 #pragma once
 #include "setup_coordinator.h"
 #include "native_etcd.h"
+#include "switchover.h"
 #include <atomic>
 
 namespace opcbridge::redundancy {
@@ -20,8 +21,8 @@ inline bool quorumMemberAvailable(const fs::path &directory, const std::string &
 }
 class PeerService {
 public:
-    PeerService(fs::path directory, fs::path controlSocket, int hmiPort = 3000, int corePort = 8080, std::function<Json()> records = {}, Transaction transaction = {})
-        : directory_(std::move(directory)), controlSocket_(std::move(controlSocket)), etcd_(directory_, std::move(records), std::move(transaction)), hmiPort_(hmiPort), corePort_(corePort)
+    PeerService(fs::path directory, fs::path controlSocket, int hmiPort = 3000, int corePort = 8080, std::function<Json()> records = {}, Transaction transaction = {}, NativeEtcd::Request requester = {})
+        : directory_(std::move(directory)), controlSocket_(std::move(controlSocket)), etcd_(directory_, std::move(records), std::move(transaction), std::move(requester)), hmiPort_(hmiPort), corePort_(corePort)
     {
         const auto config = readJson(directory_ / "etcd.json");
         member_ = config.at("name");
@@ -57,6 +58,7 @@ public:
     }
     int port() const { return remotePort_; }
     int statusPort() const { return statusPort_; }
+    void setRoleStatusPath(const fs::path &path) { roleStatusPath_ = path; }
     void setPeerPort(int port) { if (port < 1 || port > 65535) throw std::invalid_argument("Invalid peer port."); peerPort_ = port; }
     void listen()
     {
@@ -141,6 +143,21 @@ private:
         std::lock_guard<std::mutex> lock(summaryMutex_);
         auto result = std::chrono::steady_clock::now() - sampled_ > std::chrono::seconds(15) ? makeSummary() : summary_;
         result["quorum_members"] = std::chrono::steady_clock::now() - membersSampled_ < std::chrono::seconds(25) ? memberHealth_ : Json(nullptr);
+        const bool fresh = std::chrono::steady_clock::now() - readinessSampled_ < std::chrono::seconds(25) &&
+            readiness_.value("active_node", Json(nullptr)) == result["active_node"] && readiness_.value("revision", Json(nullptr)) == result["revision"];
+        const bool pending = switchResult_.is_object() && switchResult_.value("phase", "") == "requested";
+        result["standby_ready"] = fresh && !pending && result.value("quorum_ok", false) && readiness_.value("ready", false);
+        result["standby_not_ready_reason"] = !result.value("quorum_ok", false) ? "Quorum is not confirmed." :
+            result.value("active_node", std::string{}).empty() ? "No confirmed active server." :
+            pending ? "A switchover request is already in progress." :
+            fresh ? readiness_.value("reason", "Standby readiness is unavailable.") : "Waiting for a current standby readiness check.";
+        result["switchover"] = switchResult_;
+        Json names = Json::object();
+        try { names = readJson(directory_.parent_path() / "member-names.json"); } catch (const std::exception &) {}
+        const auto active = result.value("active_node", std::string{});
+        result["active_hostname"] = names.value(active, hosts_.contains(active) ? hosts_.at(active).get<std::string>() : std::string{});
+        const auto standby = active == "peer1" ? "peer2" : active == "peer2" ? "peer1" : "";
+        result["standby_hostname"] = names.value(standby, hosts_.contains(standby) ? hosts_.at(standby).get<std::string>() : std::string{});
         return result;
     }
     static std::string workspaceState(const Json &local, const Json &remote)
@@ -216,6 +233,118 @@ private:
         } else if (!remote) result = peer("POST", request.path, body, {{"Cookie", cookie}}, 45);
         else throw std::invalid_argument("The import targets a different peer.");
         jsonReply(response, result.body, result.status);
+    }
+    Json switchRecord() const
+    { return readWorkspacePlan(etcd_.records().value(switchResultKey, Json::object())); }
+    Json switchoverSnapshot() const
+    {
+        const auto role = readJson(roleStatusPath_);
+        return {{"role", role}, {"role_age_ms", wallTimeMillis() - role.value("updated_ms", std::int64_t{0})},
+            {"workspace", localWorkspaceStatus()}, {"hmi_revision", hmiLocal("catalog").at("revision")}};
+    }
+    Json switchoverReadiness(bool allowVacant = false) const
+    {
+        const auto role = currentRole(etcd_);
+        auto active = role.owner;
+        const auto records = etcd_.records();
+        if (active.empty() && allowVacant) {
+            const auto handoff = parseHandoff(records.contains(handoffKey) ? base64Decode(records.at(handoffKey).at("value")) : "");
+            if (handoff) active = handoff.target == "peer1" ? "peer2" : "peer1";
+        }
+        const auto plan = readWorkspacePlan(records.value(planKey, Json::object()));
+        const bool workspacePending = !plan.is_null() && plan.value("phase", "") == "committed";
+        const auto hmi = readWorkspacePlan(records.value(hmiPlanKey, Json::object()));
+        const bool hmiPending = !hmi.is_null() && (hmi.value("phase", "") == "preparing" || hmi.value("phase", "") == "committed");
+        std::string reason;
+        try {
+            const auto own = switchoverSnapshot();
+            const auto other = requireSuccess(peer("GET", "/switchover-snapshot", nullptr, {}, 5));
+            reason = standbyReadinessReason(own, other, active, wallTimeMillis(), workspacePending, hmiPending, allowVacant && role.owner.empty());
+        } catch (const std::exception &error) { reason = std::string("Standby readiness could not be verified: ") + error.what(); }
+        if (currentRole(etcd_) != role) reason = "The active role changed during the readiness check.";
+        return {{"ready", reason.empty()}, {"reason", reason}, {"active_node", role.owner}, {"revision", role.revision}};
+    }
+    void cacheSwitchResult(const Json &value)
+    { std::lock_guard<std::mutex> lock(summaryMutex_); switchResult_ = value; }
+    void refreshSwitchResult(const ActiveRole &role)
+    {
+        const auto records = etcd_.records();
+        auto result = readWorkspacePlan(records.value(switchResultKey, Json::object()));
+        if (!result.is_null() && result.value("phase", "") == "requested" && role.owner == member_) {
+            const auto local = readJson(roleStatusPath_);
+            const auto age = wallTimeMillis() - local.value("updated_ms", std::int64_t{0});
+            const bool confirmed = local.value("detail", "") == "Active" && local.value("active_node", "") == member_ &&
+                local.value("quorum_ok", false) && age >= 0 && age < 12000;
+            const bool completed = confirmed && result.at("to") == member_;
+            const bool failed = confirmed && result.at("from") == member_ && !records.contains(handoffKey);
+            if (completed || failed) {
+                result["phase"] = completed ? "completed" : "failed";
+                result["message"] = completed ? "Switchover completed. The requested server is active." : "Switchover did not complete. The original server is active.";
+                result["updated_ms"] = wallTimeMillis();
+                const auto previous = records.at(switchResultKey);
+                if (!etcd_.transaction({"mod(\"" + std::string(activeRoleKey) + "\") = \"" + std::to_string(role.revision) + "\"",
+                        "mod(\"" + std::string(switchResultKey) + "\") = \"" + std::to_string(recordRevision(previous)) + "\""},
+                        {"put " + std::string(switchResultKey) + " " + base64Encode(result.dump())})) result = switchRecord();
+            }
+        }
+        cacheSwitchResult(result);
+    }
+    void switchoverRequest(const httplib::Request &request, httplib::Response &response)
+    {
+        std::lock_guard<std::mutex> commandLock(switchMutex_);
+        const auto cookie = request.get_header_value("Cookie");
+        const auto auth = requireSuccess(loopbackRequest(corePort_, "GET", "/auth/status", nullptr, {{"Cookie", cookie}}, 5));
+        const auto user = auth.value("user", Json::object());
+        const auto permissions = user.value("permissions", Json::array());
+        const auto has = [&](const std::string &permission) { return std::find(permissions.begin(), permissions.end(), Json(permission)) != permissions.end(); };
+        if (!auth.value("user_logged_in", false) || user.value("username", "") == "service" ||
+            !has("opcbridge.write_tags") || (!has("redundancy.switchover") && !has("suite.manage_server")))
+            throw ServiceError(403, "Sign in with Write tags and Request redundancy switchover permission.");
+        const auto role = currentRole(etcd_);
+        if (role.owner != member_) throw ServiceError(409, "Only the confirmed active server can request a switchover.");
+        refreshSwitchResult(role);
+        const auto records = etcd_.records();
+        const auto existing = readWorkspacePlan(records.value(switchResultKey, Json::object()));
+        if (records.contains(handoffKey) || (!existing.is_null() && existing.value("phase", "") == "requested"))
+            throw ServiceError(409, "A switchover request is already in progress.");
+        const auto readiness = switchoverReadiness();
+        const auto bytes = randomHex(16);
+        const auto id = bytes.substr(0, 8) + "-" + bytes.substr(8, 4) + "-" + bytes.substr(12, 4) + "-" + bytes.substr(16, 4) + "-" + bytes.substr(20);
+        const bool ready = readiness.at("ready") == true && readiness.at("revision") == role.revision;
+        Json result{{"id", id}, {"from", member_}, {"to", other_}, {"phase", ready ? "requested" : "rejected"},
+            {"message", ready ? Json("Waiting for the standby to acknowledge the switchover.") : readiness.at("reason")},
+            {"requested_by", user.value("username", std::string{})}, {"updated_ms", wallTimeMillis()}};
+        const auto previous = records.value(switchResultKey, Json::object());
+        std::vector<std::string> compares{"mod(\"" + std::string(activeRoleKey) + "\") = \"" + std::to_string(role.revision) + "\"",
+            "version(\"" + std::string(handoffKey) + "\") = \"0\"",
+            "mod(\"" + std::string(switchResultKey) + "\") = \"" + std::to_string(recordRevision(previous)) + "\""};
+        std::vector<std::string> writes{"put " + std::string(switchResultKey) + " " + base64Encode(result.dump())};
+        std::string lease;
+        if (ready) {
+            const auto grant = etcd_.request({"lease", "grant", std::to_string(handoffSeconds)});
+            const auto numeric = grant.at("ID").is_string() ? std::stoll(grant.at("ID").get<std::string>()) : grant.at("ID").get<std::int64_t>();
+            if (numeric == 0) throw std::runtime_error("Could not reserve the switchover request.");
+            std::ostringstream stream; stream << std::hex << numeric; lease = stream.str();
+            writes.push_back("put " + std::string(handoffKey) + " " + other_ + ":" + std::to_string(role.revision) + ":" + id + " --lease=" + lease);
+            writes.push_back("del " + std::string(handoffAckKey));
+        }
+        if (!etcd_.transaction(compares, writes)) {
+            if (!lease.empty()) try { etcd_.request({"lease", "revoke", lease}); } catch (const std::exception &) {}
+            throw ServiceError(409, "The active role or switchover request changed. Check the result tags before trying again.");
+        }
+        cacheSwitchResult(result);
+        jsonReply(response, {{"ok", ready}, {"request_id", id}, {"message", result.at("message")}, {"error", ready ? Json(nullptr) : result.at("message")}}, ready ? 202 : 409);
+    }
+    void switchoverProof(const httplib::Request &request, httplib::Response &response) const
+    {
+        const auto records = etcd_.records();
+        const auto raw = records.contains(handoffKey) ? base64Decode(records.at(handoffKey).at("value")) : "";
+        const auto parsed = parseHandoff(raw);
+        if (!parsed || parsed.target != member_ || request.get_param_value("request") != raw) {
+            jsonReply(response, {{"ready", false}}); return;
+        }
+        const auto readiness = switchoverReadiness(true);
+        jsonReply(response, {{"ready", readiness.at("ready")}, {"request", raw}});
     }
     static constexpr auto hmiPlanKey = "/opcbridge/lab/role/hmi-plan";
     Json hmiPlan() const
@@ -376,6 +505,9 @@ private:
                 std::unique_ptr<X509, decltype(&X509_free)> certificate(request.ssl ? SSL_get1_peer_certificate(const_cast<SSL *>(request.ssl)) : nullptr, X509_free);
                 if (certificateCommonName(certificate.get()) != other_) { jsonReply(response, {{"ok", false}}, 403); return; }
             }
+            if (request.method == "GET" && request.path == "/switchover-snapshot" && remote) { jsonReply(response, switchoverSnapshot()); return; }
+            if (request.method == "GET" && request.path == "/switchover-proof" && !remote) { switchoverProof(request, response); return; }
+            if (request.method == "POST" && request.path == "/switchover-request" && !remote) { switchoverRequest(request, response); return; }
             if (request.path.rfind("/hmi-merge-", 0) == 0) {
                 if ((request.method == "GET" && (request.path == "/hmi-merge-preview" || request.path == "/hmi-merge-catalog")) ||
                     (request.method == "POST" && (request.path == "/hmi-merge-apply" || request.path == "/hmi-merge-step"))) {
@@ -478,6 +610,9 @@ private:
                 std::lock_guard<std::mutex> lock(summaryMutex_);
                 memberHealth_ = health; membersSampled_ = std::chrono::steady_clock::now();
             }
+            Json readiness{{"ready", false}, {"reason", "Standby readiness could not be verified."}};
+            try { readiness = switchoverReadiness(); } catch (const std::exception &) {}
+            { std::lock_guard<std::mutex> lock(summaryMutex_); readiness_ = readiness; readinessSampled_ = std::chrono::steady_clock::now(); }
             for (int i = 0; i < 100 && !stopping_; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
     }
@@ -490,6 +625,7 @@ private:
             try {
                 std::lock_guard<std::mutex> screenLock(screenMutex_);
                 role = currentRole(etcd_); quorum = true;
+                try { refreshSwitchResult(role); } catch (const std::exception &) {}
                 if (hmiMergePending()) {
                     publish(makeSummary(true, role, summary().value("standby_reachable", false), "pending", lastSync));
                 } else
@@ -529,14 +665,15 @@ private:
             for (int i = 0; i < 30 && !stopping_; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
     }
-    fs::path directory_, controlSocket_;
+    fs::path directory_, controlSocket_, roleStatusPath_ = "/run/opcbridge-redundancy-role/status.json";
     NativeEtcd etcd_;
     int hmiPort_, corePort_;
     int remotePort_ = -1, statusPort_ = -1, peerPort_ = 2381;
     std::string member_, other_, cluster_;
-    Json hosts_, revisions_ = Json::object(), summary_, memberHealth_ = nullptr;
+    Json hosts_, revisions_ = Json::object(), summary_, memberHealth_ = nullptr, readiness_ = Json::object(), switchResult_ = nullptr;
+    std::chrono::steady_clock::time_point readinessSampled_{};
     std::chrono::steady_clock::time_point membersSampled_{};
-    mutable std::mutex revisionsMutex_, summaryMutex_, lifecycleMutex_, screenMutex_;
+    mutable std::mutex revisionsMutex_, summaryMutex_, lifecycleMutex_, screenMutex_, switchMutex_;
     std::chrono::steady_clock::time_point sampled_ = std::chrono::steady_clock::now();
     std::atomic<bool> stopping_{false};
     std::unique_ptr<httplib::Server> local_;

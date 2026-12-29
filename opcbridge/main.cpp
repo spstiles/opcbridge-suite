@@ -127,6 +127,7 @@ extern "C" {
 #define OPCBRIDGE_VERSION "dev"
 #endif
 
+#include "redundancy_system_tags.h"
 using json = nlohmann::json;
 
 static const RedundancySessions redundancySessions(std::getenv("OPCBRIDGE_SHARED_SESSION_SOCKET"),
@@ -2323,30 +2324,17 @@ static std::vector<SystemTagDef> collect_redundancy_system_tags()
             if (response && response->status == 200) {
                 const auto data = json::parse(response->body);
                 if (data.is_object()) {
-                    const auto state = data.value("screen_sync_state", std::string("unknown"));
-                    cached = {
-                        {"agent_connected", true},
-                        {"quorum_ok", data.value("quorum_ok", false)},
-                        {"active_node", data.value("active_node", std::string{})},
-                        {"standby_reachable", data.value("standby_reachable", false)},
-                        {"screen_sync_state", state == "synced" || state == "pending" || state == "conflict"
-                            ? state : "unknown"},
-                        {"last_sync_time_ms", data.value("last_sync_time_ms", int64_t{0})}
-                    };
+                    cached = data;
+                    cached["agent_connected"] = true;
                 }
             }
         } catch (const std::exception &) {
-            // An unavailable or malformed lab agent must not interrupt tag publication.
+            // An unavailable or malformed redundancy service must not interrupt tag publication.
         }
     }
-    return {
-        {"System/Redundancy/AgentConnected", "bool", cached.value("agent_connected", false)},
-        {"System/Redundancy/QuorumOK", "bool", cached.value("quorum_ok", false)},
-        {"System/Redundancy/ActiveNode", "string", cached.value("active_node", std::string{})},
-        {"System/Redundancy/StandbyReachable", "bool", cached.value("standby_reachable", false)},
-        {"System/Redundancy/ScreenSyncState", "string", cached.value("screen_sync_state", std::string("unknown"))},
-        {"System/Redundancy/LastSyncTimeMs", "int64", cached.value("last_sync_time_ms", int64_t{0})}
-    };
+    std::vector<SystemTagDef> rows;
+    for (const auto &row : opcbridge::redundancySystemTags(cached)) rows.push_back({row.name, row.datatype, row.value});
+    return rows;
 }
 
 static std::vector<SystemTagDef> collect_runtime_system_tags(
@@ -3556,6 +3544,7 @@ static const std::vector<std::string> &all_permission_ids() {
         "scada.access",
         "hmi.edit_screens",
         "opcbridge.write_tags",
+        "redundancy.switchover",
         "opcua.read",
         "opcua.write",
         "opcbridge.edit_config",
@@ -6399,7 +6388,7 @@ void ws_notify_system_tag_update(const SystemTagDef &def, int64_t timestamp_ms)
     j["timestamp_ms"] = timestamp_ms;
     j["value"] = def.value;
     j["enabled"] = true;
-    j["writable"] = false;
+    j["writable"] = opcbridge::redundancyCommandWritable(def.name);
     j["log_event_on_change"] = false;
     j["log_periodic_mode"] = false;
     j["log_periodic_interval_sec"] = 0;
@@ -17566,6 +17555,7 @@ const USERS_PERMISSION_DEFS = [
     { id: "scada.access", label: "Access SCADA portal and Overview" },
     { id: "hmi.edit_screens", label: "HMI screen editing" },
     { id: "opcbridge.write_tags", label: "Write tags" },
+    { id: "redundancy.switchover", label: "Request redundancy switchover" },
     { id: "opcua.read", label: "OPC UA read access" },
     { id: "opcua.write", label: "OPC UA write access" },
     { id: "opcbridge.edit_config", label: "Edit OPCBridge config" },
@@ -23904,7 +23894,7 @@ window.addEventListener("load", startAutoRefresh);
 		                jt["has_snapshot"]  = r.has_snapshot;
 		                jt["is_array_root"] = r.is_array_root;
 		                jt["system"]        = r.system;
-		                jt["read_only"]     = r.system || !r.writable;
+		                jt["read_only"]     = !r.writable;
 
 		                if (r.system) {
 		                    jt["quality"] = 1;
@@ -24121,7 +24111,7 @@ window.addEventListener("load", startAutoRefresh);
 		                    if (!seen.insert(key).second) continue;
 		                    rows.push_back({
 		                        "_system", "System", systemTag.name, "", "", systemTag.datatype,
-		                        true, false, false, true
+		                        true, opcbridge::redundancyCommandWritable(systemTag.name), false, true
 		                    });
 		                }
 
@@ -24154,7 +24144,7 @@ window.addEventListener("load", startAutoRefresh);
 		                    item["datatype"] = row.datatype;
 		                    item["enabled"] = row.enabled;
 		                    item["writable"] = row.writable;
-		                    item["read_only"] = row.system || !row.writable;
+		                    item["read_only"] = !row.writable;
 		                    item["is_array_root"] = row.is_array_root;
 		                    item["system"] = row.system;
 		                    root["tags"].push_back(std::move(item));
@@ -24310,7 +24300,7 @@ window.addEventListener("load", startAutoRefresh);
 										row.name = name;
 										row.datatype = datatype;
 										row.enabled = true;
-										row.writable = false;
+										row.writable = opcbridge::redundancyCommandWritable(name);
 										row.handle_ok = true;
 										row.has_snapshot = true;
 										row.is_array_root = false;
@@ -24561,7 +24551,7 @@ window.addEventListener("load", startAutoRefresh);
 		                        row.name = name;
 		                        row.datatype = datatype;
 		                        row.enabled = true;
-		                        row.writable = false;
+		                        row.writable = opcbridge::redundancyCommandWritable(name);
 		                        row.handle_ok = true;
 		                        row.has_snapshot = true;
 		                        row.is_array_root = false;
@@ -24878,6 +24868,29 @@ window.addEventListener("load", startAutoRefresh);
                 json resp;
                 try {
                     json body = json::parse(req.body);
+
+                    const auto commandConnection = body.value("connection_id", std::string{});
+                    const auto commandName = body.value("name", std::string{});
+                    if (commandConnection == "_system" && opcbridge::redundancyCommandWritable(commandName)) {
+                        AdminSessionInfo session;
+                        if (!is_user_logged_in(req, session) || !session_has_permission(session, "opcbridge.write_tags") ||
+                            (!session_has_permission(session, "redundancy.switchover") && !session_has_permission(session, "suite.manage_server"))) {
+                            res.status = 403; res.set_content(json{{"ok", false}, {"error", "Sign in with Write tags and Request redundancy switchover permission."}}.dump(), "application/json"); return;
+                        }
+                        if (!redundancyIo.enabled() || !plc_io_authorized()) {
+                            res.status = 409; res.set_content(json{{"ok", false}, {"error", "Only a confirmed active server can request a switchover."}}.dump(), "application/json"); return;
+                        }
+                        const auto input = body.at("value");
+                        const auto text = input.is_string() ? input.get<std::string>() : input.dump();
+                        if (text == "0" || text == "false") { res.set_content(json{{"ok", true}, {"message", "No switchover requested."}}.dump(), "application/json"); return; }
+                        if (text != "1" && text != "true") { res.status = 400; res.set_content(json{{"ok", false}, {"error", "Write true or 1 to request a switchover."}}.dump(), "application/json"); return; }
+                        httplib::Client peer("127.0.0.1", 2382);
+                        peer.set_connection_timeout(1); peer.set_read_timeout(30); peer.set_write_timeout(2);
+                        const auto cookie = get_cookie_value(req, "OPCBRIDGE_ADMIN_TOKEN");
+                        const auto response = peer.Post("/switchover-request", {{"Cookie", "OPCBRIDGE_ADMIN_TOKEN=" + cookie}}, "{}", "application/json");
+                        if (!response) { res.status = 503; res.set_content(json{{"ok", false}, {"error", "Redundancy service did not confirm the request. Check the result tags before trying again."}}.dump(), "application/json"); return; }
+                        res.status = response->status; res.set_content(response->body, "application/json"); return;
+                    }
 
                     std::string clientToken = body.value("token", std::string{});
                     bool hasWriteToken = (clientToken == writeToken);

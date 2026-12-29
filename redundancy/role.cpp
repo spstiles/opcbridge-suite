@@ -1,6 +1,7 @@
 #include <nlohmann/json.hpp>
 #include "../opcbridge/httplib.h"
 #include <openssl/evp.h>
+#include "switchover.h"
 
 #include <algorithm>
 #include <arpa/inet.h>
@@ -42,6 +43,8 @@ constexpr auto lastActiveKey = "/opcbridge/lab/role/last-active";
 constexpr auto workspacePlanKey = "/opcbridge/lab/role/workspace-plan";
 constexpr auto workspaceRequiredKey = "/opcbridge/lab/role/workspace-required";
 constexpr auto grantPath = "/run/opcbridge-io-grant";
+constexpr auto handoffKey = opcbridge::redundancy::handoffKey;
+constexpr auto handoffAckKey = opcbridge::redundancy::handoffAckKey;
 constexpr int leaseSeconds = 10;
 constexpr Millis grantMillis = 4000;
 volatile std::sig_atomic_t stopping = 0;
@@ -150,11 +153,13 @@ public:
         if (runCommand(command, 2600, input.get(), output.get()) != 0)
             throw std::runtime_error("etcdctl " + *args.begin() + " did not complete");
         if (fseek(output.get(), 0, SEEK_SET) != 0) throw std::runtime_error("Cannot read etcdctl output");
-        std::string response(65536, '\0');
-        const auto size = fread(response.data(), 1, response.size(), output.get());
-        if (size == response.size() || ferror(output.get()))
-            throw std::runtime_error("Invalid etcdctl response size");
-        response.resize(size);
+        std::string response;
+        char buffer[16384];
+        while (const auto size = fread(buffer, 1, sizeof(buffer), output.get())) {
+            if (response.size() + size > 8 * 1024 * 1024) throw std::runtime_error("Invalid etcdctl response size");
+            response.append(buffer, size);
+        }
+        if (ferror(output.get())) throw std::runtime_error("Cannot read etcdctl output");
         return Json::parse(response);
     }
 
@@ -210,6 +215,18 @@ bool workspaceReadyForTakeover(const Json &planRecord, const Json &requiredRecor
     if (!response || response->status != 200) return false;
     const auto status = Json::parse(response->body);
     return status.value("ready_for_takeover", false) && status.value("digest", std::string{}) == required;
+}
+
+bool handoffLocalReady(const std::string &request)
+{
+    httplib::Client peer("127.0.0.1", 2382);
+    peer.set_connection_timeout(0, 250000); peer.set_read_timeout(2); peer.set_write_timeout(0, 250000);
+    const auto response = peer.Get(("/switchover-proof?request=" + request).c_str());
+    if (!response || response->status != 200) return false;
+    try {
+        const auto proof = Json::parse(response->body);
+        return proof.value("ready", false) && proof.value("request", "") == request;
+    } catch (const std::exception &) { return false; }
 }
 
 #include "session_broker.h"
@@ -326,8 +343,14 @@ void publishRoleStatus(const std::string &member, bool quorum, const std::string
         unlink(temporary);
 }
 
-template <typename Authority>
-void runRole(const Etcd &etcd, Authority &local, const std::string &sharedAddress)
+struct RoleHooks {
+    std::function<void(const std::string &, bool, const std::string &, const std::string &, const std::string &)> publish = publishRoleStatus;
+    std::function<bool(const std::string &)> ready = handoffLocalReady;
+    std::function<void()> wait = [] { std::this_thread::sleep_for(100ms); };
+};
+
+template <typename Client, typename Authority>
+void runRole(const Client &etcd, Authority &local, const std::string &sharedAddress, const RoleHooks &hooks = {})
 {
     Millis lease = 0;
     std::optional<Millis> vacantSince;
@@ -335,7 +358,7 @@ void runRole(const Etcd &etcd, Authority &local, const std::string &sharedAddres
     auto report = [&](const std::string &message, bool quorum = false, const std::string &active = "") {
         if (message != previous) std::cout << etcd.member << ' ' << message << std::endl;
         previous = message;
-        publishRoleStatus(etcd.member, quorum, active, message, sharedAddress);
+        hooks.publish(etcd.member, quorum, active, message, sharedAddress);
     };
     auto revoke = [&] {
         const auto expiredLease = std::exchange(lease, 0);
@@ -364,13 +387,29 @@ void runRole(const Etcd &etcd, Authority &local, const std::string &sharedAddres
             if (stopping) break;
             const auto active = record(roles, activeKey);
             const auto owner = value(active);
+            const auto handoff = record(roles, handoffKey), ack = record(roles, handoffAckKey);
+            const auto request = value(handoff);
+            const auto intent = opcbridge::redundancy::parseHandoff(request);
+            const bool fromOwner = opcbridge::redundancy::handoffFromOwner(intent, owner, number(active, "mod_revision"));
+            const bool acknowledged = opcbridge::redundancy::handoffAcknowledged(request, value(ack));
             if (!owner.empty()) {
                 vacantSince.reset();
                 if (lease && number(active, "lease") == lease) {
-                    renew(active);
-                    if (!stopping) report("Active", true, etcd.member);
+                    if (fromOwner && acknowledged) {
+                        // Withdraw the shared IP and drain all admitted I/O tickets before releasing the lease.
+                        revoke();
+                        report("Releasing the active role for planned switchover", true);
+                    } else {
+                        renew(active);
+                        if (!stopping) report("Active", true, etcd.member);
+                    }
                 } else {
                     if (lease) revoke();
+                    if (fromOwner && intent.target == etcd.member && !acknowledged && hooks.ready(request)) {
+                        const auto handoffLease = number(handoff, "lease");
+                        if (handoffLease != 0) etcd.request({"txn"}, revisionMatches(activeKey, active) + revisionMatches(handoffKey, handoff) + "\n" +
+                            "put " + handoffAckKey + " " + request + " --lease=" + leaseArgument(handoffLease) + "\n\n\n");
+                    }
                     report("Standby", true, owner);
                 }
             } else {
@@ -381,8 +420,12 @@ void runRole(const Etcd &etcd, Authority &local, const std::string &sharedAddres
                 const auto plan = record(roles, workspacePlanKey);
                 const auto required = record(roles, workspaceRequiredKey);
                 const auto preferred = value(last).empty() ? "peer1" : value(last);
-                if (etcd.member != preferred && now - *vacantSince < 5000) {
+                if (acknowledged && intent.target != etcd.member) {
+                    report("Waiting for the requested server to take over", true);
+                } else if (!acknowledged && etcd.member != preferred && now - *vacantSince < 5000) {
                     report("Waiting for the active role", true);
+                } else if (acknowledged && !hooks.ready(request)) {
+                    report("Waiting for planned switchover readiness", true);
                 } else if (!workspaceReadyForTakeover(plan, required)) {
                     report("Waiting for the committed Workspace revision", true);
                 } else {
@@ -390,9 +433,12 @@ void runRole(const Etcd &etcd, Authority &local, const std::string &sharedAddres
                     if (!lease) throw std::runtime_error("No role lease granted");
                     const auto transaction = etcd.request({"txn"},
                         revisionMatches(activeKey, active) + revisionMatches(lastActiveKey, last) +
-                        revisionMatches(workspacePlanKey, plan) + revisionMatches(workspaceRequiredKey, required) + "\n" +
+                        revisionMatches(workspacePlanKey, plan) + revisionMatches(workspaceRequiredKey, required) +
+                        revisionMatches(handoffKey, handoff) + revisionMatches(handoffAckKey, ack) + "\n" +
                         "put " + activeKey + " " + etcd.member + " --lease=" + leaseArgument(lease) + "\n" +
-                        "put " + lastActiveKey + " " + etcd.member + "\n\n\n");
+                        "put " + lastActiveKey + " " + etcd.member + "\n" +
+                        (!handoff.empty() ? "del " + std::string(handoffKey) + "\n" : std::string{}) +
+                        (!ack.empty() ? "del " + std::string(handoffAckKey) + "\n" : std::string{}) + "\n\n");
                     if (transaction.value("succeeded", false)) {
                         renew(record(etcd.roles(), activeKey));
                         if (!stopping) report("Active", true, etcd.member);
@@ -407,7 +453,7 @@ void runRole(const Etcd &etcd, Authority &local, const std::string &sharedAddres
             if (lease) revoke();
             vacantSince.reset();
         }
-        for (int i = 0; !stopping && i < 10; ++i) std::this_thread::sleep_for(100ms);
+        for (int i = 0; !stopping && i < 10; ++i) hooks.wait();
     }
     if (lease) revoke();
     report("Role service stopped");

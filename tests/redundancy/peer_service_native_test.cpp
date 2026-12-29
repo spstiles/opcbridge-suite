@@ -16,7 +16,7 @@ struct LocalApplication {
     std::map<std::string, std::string> images;
     std::string startup;
     Json mergeJobs = Json::object();
-    std::atomic<bool> failMergeInstall{false}, failMergeSeal{false};
+    std::atomic<bool> failMergeInstall{false}, failMergeSeal{false}, allowSwitchover{true};
     Json mergeCatalog() const {
         Json files = Json::object();
         for (const auto &entry : screens) files["screens/" + entry.first] = sha256(entry.second);
@@ -49,7 +49,9 @@ struct LocalApplication {
         });
         server.Get("/auth/status", [&](const auto &request, auto &response) {
             const bool valid = request.get_header_value("Cookie") == "OPCBRIDGE_ADMIN_TOKEN=r1-" + std::string(64, 'b');
-            jsonReply(response, {{"ok", true}, {"user_logged_in", valid}, {"user", {{"permissions", valid ? Json::array({"opcbridge.edit_config", "hmi.edit_screens"}) : Json::array()}}}});
+            auto permissions = valid ? Json::array({"opcbridge.edit_config", "hmi.edit_screens", "opcbridge.write_tags"}) : Json::array();
+            if (valid && allowSwitchover) permissions.push_back("redundancy.switchover");
+            jsonReply(response, {{"ok", true}, {"user_logged_in", valid}, {"user", {{"username", "admin"}, {"permissions", permissions}}}});
         });
         server.Post("/redundancy/workspace-prepare", [&](const auto &request, auto &response) {
             if (request.get_header_value("Cookie") != "OPCBRIDGE_ADMIN_TOKEN=r1-" + std::string(64, 'b')) { jsonReply(response, {{"ok", false}}, 403); return; }
@@ -190,30 +192,41 @@ int main()
         writeAtomic(temporary / "accounts-token", "test-capability");
         std::mutex recordsMutex;
         Json extraRecords = Json::object();
-        std::int64_t planRevision = 20;
+        std::int64_t planRevision = 20, activeRevision = 7;
+        std::string activeOwner = "peer1";
         const auto records = [&] {
             if (!quorum) throw std::runtime_error("Quorum unavailable");
             std::lock_guard<std::mutex> lock(recordsMutex);
             auto result = extraRecords;
-            result[activeRoleKey] = {{"value", base64Encode("peer1")}, {"mod_revision", "7"}};
+            result[activeRoleKey] = {{"value", base64Encode(activeOwner)}, {"mod_revision", activeRevision}, {"lease", 11}};
             return result;
         };
         const Transaction transaction = [&](const auto &compares, const auto &writes) {
             if (!quorum) return false;
             std::lock_guard<std::mutex> lock(recordsMutex);
             for (const auto &compare : compares) {
-                if (compare.find(activeRoleKey) != std::string::npos) continue;
-                const auto currentRevision = extraRecords.contains("/opcbridge/lab/role/hmi-plan") ? recordRevision(extraRecords.at("/opcbridge/lab/role/hmi-plan")) : 0;
+                const auto firstQuote = compare.find('"'), secondQuote = compare.find('"', firstQuote + 1);
+                const auto key = compare.substr(firstQuote + 1, secondQuote - firstQuote - 1);
+                const bool exists = key == activeRoleKey || extraRecords.contains(key);
+                const auto currentRevision = compare.rfind("version", 0) == 0 ? (exists ? 1 : 0) : key == activeRoleKey ? activeRevision : exists ? recordRevision(extraRecords.at(key)) : 0;
                 if (compare.find("= \"" + std::to_string(currentRevision) + "\"") == std::string::npos) return false;
             }
             for (const auto &write : writes) {
-                const auto separator = write.find(' ', 4);
-                extraRecords[write.substr(4, separator - 4)] = {{"value", base64Encode(write.substr(separator + 1))}, {"mod_revision", ++planRevision}};
+                std::istringstream input(write); std::string action, key, payload, leaseFlag; input >> action >> key;
+                if (action == "del") { extraRecords.erase(key); continue; }
+                input >> payload >> leaseFlag;
+                extraRecords[key] = {{"value", base64Encode(payload)}, {"mod_revision", ++planRevision}};
+                if (leaseFlag.rfind("--lease=", 0) == 0) extraRecords[key]["lease"] = std::stoll(leaseFlag.substr(8), nullptr, 16);
             }
             return true;
         };
-        first = std::make_unique<PeerService>(cluster / "peer1", socket, applicationA->port, applicationA->port, records, transaction);
-        second = std::make_unique<PeerService>(cluster / "peer2", socket, applicationB->port, applicationB->port, records, transaction);
+        const NativeEtcd::Request leaseRequest = [](const auto &arguments, const auto &) {
+            if (arguments.size() >= 2 && arguments[0] == "lease" && arguments[1] == "grant") return Json{{"ID", 777}};
+            return Json::object();
+        };
+        first = std::make_unique<PeerService>(cluster / "peer1", socket, applicationA->port, applicationA->port, records, transaction, leaseRequest);
+        second = std::make_unique<PeerService>(cluster / "peer2", socket, applicationB->port, applicationB->port, records, transaction, leaseRequest);
+        first->setRoleStatusPath(temporary / "role1.json"); second->setRoleStatusPath(temporary / "role2.json");
         first->bind(0, 0); second->bind(0, 0);
         first->setPeerPort(second->port()); second->setPeerPort(first->port());
         firstThread = std::thread([&] { first->listen(); }); secondThread = std::thread([&] { second->listen(); });
@@ -272,6 +285,37 @@ int main()
         check(applicationA->get("Plant overview.screen") == "standby edit" && applicationB->get("Plant overview.screen") == "standby edit");
         check(applicationA->startup == "Only second" && applicationB->startup == "Only second");
         check(applicationA->images.at("pump.svg") == "<svg>pump</svg>" && applicationB->images.at("pump.svg") == "<svg>pump</svg>");
+        const auto roleStatus = [&](const std::string &member, const std::string &owner) {
+            writeJson(temporary / (member == "peer1" ? "role1.json" : "role2.json"), {{"member", member}, {"active_node", owner},
+                {"quorum_ok", true}, {"detail", member == owner ? "Active" : "Standby"}, {"updated_ms", wallTimeMillis()}});
+        };
+        roleStatus("peer1", "peer1"); roleStatus("peer2", "peer1");
+        check(loopbackRequest(first->statusPort(), "POST", "/switchover-request", Json::object()).status == 403);
+        applicationA->allowSwitchover = false;
+        check(mergeCall("POST", "/switchover-request", Json::object()).status == 403);
+        applicationA->allowSwitchover = true;
+        applicationB->set("Unsynced.screen", "must reject");
+        const auto denied = mergeCall("POST", "/switchover-request", Json::object());
+        check(denied.status == 409 && denied.body.at("error").get<std::string>().find("HMI") != std::string::npos);
+        check(loopbackRequest(first->statusPort(), "GET", "/summary").body.at("switchover").at("phase") == "rejected");
+        { std::lock_guard<std::mutex> lock(applicationB->mutex); applicationB->screens.erase("Unsynced.screen"); }
+        const auto accepted = mergeCall("POST", "/switchover-request", Json::object());
+        check(accepted.status == 202 && accepted.body.at("ok") == true);
+        check(mergeCall("POST", "/switchover-request", Json::object()).status == 409);
+        check(loopbackRequest(first->statusPort(), "GET", "/summary").body.at("switchover").at("id") == accepted.body.at("request_id"));
+        std::string handoffRequest;
+        { std::lock_guard<std::mutex> lock(recordsMutex); handoffRequest = base64Decode(extraRecords.at(handoffKey).at("value")); }
+        check(loopbackRequest(second->statusPort(), "GET", "/switchover-proof?request=" + urlEncode(handoffRequest)).body.at("ready") == true);
+        applicationA->set("Changed after request.screen", "new content");
+        check(loopbackRequest(second->statusPort(), "GET", "/switchover-proof?request=" + urlEncode(handoffRequest)).body.at("ready") == false);
+        { std::lock_guard<std::mutex> lock(applicationA->mutex); applicationA->screens.erase("Changed after request.screen"); }
+        { std::lock_guard<std::mutex> lock(recordsMutex); activeOwner = "peer2"; activeRevision = 77; extraRecords.erase(handoffKey); extraRecords.erase(handoffAckKey); }
+        roleStatus("peer1", "peer2"); roleStatus("peer2", "peer2");
+        eventually([&] {
+            const auto result = loopbackRequest(second->statusPort(), "GET", "/summary").body.at("switchover");
+            return result.is_object() && result.value("phase", "") == "completed";
+        });
+        check(loopbackRequest(second->statusPort(), "GET", "/summary").body.at("switchover").at("id") == accepted.body.at("request_id"));
         quorum = false;
         applicationA->set("New screen.screen", "must not synchronize without quorum");
         eventually([&] { return loopbackRequest(second->statusPort(), "GET", "/summary").body.at("quorum_ok") == false; });

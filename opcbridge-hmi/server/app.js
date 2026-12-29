@@ -820,7 +820,8 @@ const createApp = () => {
       try {
         response = await fetch(`http://${host}:${port}/write`, {
           method: "POST",
-          headers: { "Content-Type": "application/json", Accept: "application/json" },
+          headers: { "Content-Type": "application/json", Accept: "application/json",
+            ...(connection_id === "_system" && name === "System/Redundancy/RequestSwitchover" && req.headers.cookie ? { Cookie: req.headers.cookie } : {}) },
           body: JSON.stringify({ connection_id, name, value: valueString, token })
         });
       } catch (error) {

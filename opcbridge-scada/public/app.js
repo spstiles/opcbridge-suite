@@ -1497,6 +1497,7 @@ function isMemoryTagConfig(tag) {
 const ROLE_PERMISSION_DEFS = [
   { id: 'scada.access', label: 'Access SCADA portal and Overview' },
   { id: 'hmi.edit_screens', label: 'Edit screens (HMI editor)' },
+  { id: 'redundancy.switchover', label: 'Request redundancy switchover' },
   { id: 'opcbridge.write_tags', label: 'Write tags (runtime)' },
   { id: 'opcua.read', label: 'OPC UA read access' },
   { id: 'opcua.write', label: 'OPC UA write access' },
