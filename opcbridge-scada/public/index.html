@@ -253,6 +253,7 @@
             <button type="button" class="btn primary" id="configureRedundancyStart" hidden>Set up redundancy</button>
             <button type="button" class="btn" id="configureRedundancyPairing">Show this server’s pairing code</button>
             <button type="button" class="btn primary" id="configureWorkspaceSetup" hidden>Set up redundant Workspace</button>
+            <button type="button" class="btn" id="configureHmiSetup" hidden>Set up redundant HMI screens</button>
             <button type="button" class="btn" id="configureWorkspaceImport" hidden>Preview connection import</button>
           </div>
           <form class="form" id="configureRedundancyAddresses" hidden>
@@ -319,9 +320,10 @@
                 <p id="redundancyActivationResult" role="status" aria-live="polite" hidden></p>
               </fieldset>
               <div id="redundancyNextSteps" hidden>
-                <p><strong>Next: combine your Workspace configurations.</strong></p>
+                <p><strong>Next: combine your Workspace and HMI configurations.</strong></p>
                 <p>Continue using SCADA at <a id="redundancySharedScadaLink" target="_blank" rel="noopener"></a>.</p>
                 <button type="button" class="btn primary" id="configureWorkspaceSetupNext">Set up redundant Workspace</button>
+                <button type="button" class="btn" id="configureHmiSetupNext">Set up redundant HMI screens</button>
                 <p class="hint">Continue at the shared address using your selected user accounts. Sign in there if prompted.</p>
               </div>
             </fieldset>

@@ -29117,12 +29117,14 @@ async function continueRedundantWorkspaceSetup() {
 
 async function resumeRedundantWorkspaceSetup(address) {
   const url = new URL(window.location.href);
-  if (url.hostname !== address || url.searchParams.get('setup') !== 'redundant-workspace') return;
+  const setup = url.searchParams.get('setup');
+  if (url.hostname !== address || !['redundant-workspace', 'redundant-hmi'].includes(setup)) return;
   // Consume the navigation intent before opening so repeated status refreshes cannot duplicate the modal.
   url.searchParams.delete('setup');
   window.history.replaceState(null, '', url.href);
   setTab('configure');
-  await openRedundantWorkspaceSetup();
+  if (setup === 'redundant-hmi') await openRedundantHmiSetup();
+  else await openRedundantWorkspaceSetup();
 }
 
 function redundancyHealthIndicator(roleState) {
@@ -29176,6 +29178,14 @@ async function refreshRedundancyStatus() {
       button.hidden = !configured || !canEditConfig();
       button.disabled = !accountAccessReady;
       button.title = accountAccessReason;
+    }
+    for (const id of ['configureHmiSetup', 'configureHmiSetupNext']) {
+      const button = document.getElementById(id);
+      if (button) {
+        button.hidden = !configured || !canEditConfig() || !hasPerm('hmi.edit_screens');
+        button.disabled = !accountAccessReady;
+        button.title = accountAccessReason;
+      }
     }
     const sharedAddress = shared_address || enrollment?.activation?.shared_address;
     const active = configured && status?.quorum_ok && Boolean(status.active_node);
@@ -31398,6 +31408,171 @@ async function applyPeerConnectionImport(catalog, draft) {
   return result;
 }
 
+function redundantHmiDraft(catalog) {
+  const peers = Object.keys(catalog.catalogs).sort();
+  const files = new Map();
+  for (const peer of peers) for (const [path, digest] of Object.entries(catalog.catalogs[peer].files)) {
+    if (!files.has(path)) files.set(path, { path, sources: {}, selected: null });
+    files.get(path).sources[peer] = digest;
+  }
+  for (const entry of files.values()) {
+    const sources = Object.keys(entry.sources);
+    if (sources.length === 1 || new Set(Object.values(entry.sources)).size === 1) entry.selected = sources[0];
+  }
+  return { peers, files: [...files.values()].sort((a, b) => a.path.localeCompare(b.path, undefined, { numeric: true })) };
+}
+
+async function continueRedundantHmiSetup() {
+  try {
+    const response = await apiGet('/api/redundancy/status');
+    if (!response.shared_address || !response.status?.quorum_ok || !response.status.active_node) throw new Error('Wait for a confirmed active server before setting up HMI screens.');
+    if (window.location.hostname !== response.shared_address) {
+      const url = new URL(sharedScadaUrl(response.shared_address));
+      url.searchParams.set('tab', 'configure'); url.searchParams.set('setup', 'redundant-hmi');
+      window.location.assign(url.href); return;
+    }
+    await openRedundantHmiSetup();
+  } catch (error) { els.configureRedundancyStatus.textContent = error.message; }
+}
+
+async function openRedundantHmiSetup() {
+  if (!canEditConfig() || !hasPerm('hmi.edit_screens') || document.getElementById('redundantHmiSetup')) return;
+  const overlay = document.createElement('div');
+  overlay.id = 'redundantHmiSetup'; overlay.className = 'modal-overlay workspace-connection-preview';
+  overlay.innerHTML = `<section class="modal workspace-tag-information" role="dialog" aria-modal="true" aria-label="Set up redundant HMI screens">
+    <div class="modal-titlebar"><div class="modal-title">Set up redundant HMI screens</div><button class="btn" data-close>Close</button></div>
+    <div class="workspace-tag-information-body">
+      <p>Combine whole screen files and image resources. Identical paths and contents are included once. Choose a server for each conflicting file, or exclude it.</p>
+      <p class="hint">Both collections are prepared before applying. Original files are retained for recovery. HMI editing and screen synchronization pause while applying. Files larger than 40 MB cannot be merged yet.</p>
+      <div data-content></div>
+      <div class="row-actions"><button class="btn" data-review hidden>Review result</button><button class="btn primary" data-apply hidden disabled>Apply to Both Servers</button></div>
+      <p data-status role="status" aria-live="polite">Reading both HMI collections…</p>
+    </div></section>`;
+  document.body.appendChild(overlay);
+  const get = selector => overlay.querySelector(selector), status = get('[data-status]'), apply = get('[data-apply]'), review = get('[data-review]'), content = get('[data-content]'), close = get('[data-close]');
+  close.onclick = () => overlay.remove(); close.focus();
+  const add = (parent, tag, text, className = '') => { const node = document.createElement(tag); node.textContent = text; node.className = className; parent.appendChild(node); return node; };
+  try {
+    const catalog = await apiGet('/api/redundancy/hmi-preview', { timeoutMs: 45000 });
+    const run = async body => {
+      apply.disabled = close.disabled = review.disabled = true;
+      content.querySelectorAll('button,input,select').forEach(node => { node.disabled = true; });
+      status.textContent = 'Preparing and applying the HMI collection on both servers. Keep this window open…';
+      try {
+        const result = await apiPostJson('/api/redundancy/hmi-apply', body, { timeoutMs: 620000 });
+        if (result.phase !== 'applied') throw new Error('The HMI merge has not finished. Reopen setup to check its status.');
+        status.textContent = 'HMI screens, images and startup screen applied and verified on both servers. Original files were retained for recovery.';
+        content.querySelectorAll('button,input,select').forEach(node => { node.disabled = true; });
+        void refreshRedundancyStatus();
+      } catch (error) {
+        status.textContent = `${error.message} Reopen HMI setup to finish an applied merge or cancel an interrupted preparation.`;
+      } finally { close.disabled = false; }
+    };
+    if (['preparing', 'committed'].includes(catalog.plan?.phase)) {
+      const committed = catalog.plan.phase === 'committed';
+      status.textContent = committed ? 'An HMI merge is committed and needs to finish on both servers.' : 'An interrupted HMI preparation is holding edits and synchronization. Cancel it before choosing files again.';
+      apply.hidden = false; apply.disabled = false; apply.textContent = committed ? 'Finish Applying' : 'Cancel Preparation';
+      apply.onclick = committed ? () => run({ resume: true }) : async () => {
+        apply.disabled = close.disabled = true;
+        try {
+          await apiPostJson('/api/redundancy/hmi-apply', { cancel: true }, { timeoutMs: 90000 });
+          status.textContent = 'Preparation cancelled. Original HMI files were kept. Close and reopen setup to choose files again.';
+        } catch (error) { status.textContent = error.message; apply.disabled = false; }
+        finally { close.disabled = false; }
+      };
+      return;
+    }
+    const draft = redundantHmiDraft(catalog), names = catalog.node_names || {};
+    const tools = add(content, 'div', '', 'row-actions');
+    const search = add(tools, 'input', ''); search.type = 'search'; search.placeholder = 'Find a screen or image…'; search.setAttribute('aria-label', 'Find HMI file');
+    const kind = add(tools, 'select', ''); kind.setAttribute('aria-label', 'File type');
+    for (const [value, label] of [['screens/', 'Screens'], ['images/', 'Images and resources']]) { const option = add(kind, 'option', label); option.value = value; }
+    const columns = add(content, 'div', '', 'workspace-setup-columns workspace-target-layout');
+    const left = add(columns, 'section', ''), right = add(columns, 'section', '');
+    add(left, 'h3', 'Available on both servers'); add(right, 'h3', 'Result for both servers');
+    add(left, 'p', 'Drag a file into the result, or use its Add button.', 'hint');
+    add(right, 'p', 'Choose a version for conflicts. Remove excludes the file from both servers.', 'hint');
+    const sources = add(left, 'div', '', 'hmi-merge-list'), result = add(right, 'div', '', 'hmi-merge-list');
+    result.setAttribute('aria-label', 'Merged HMI collection');
+    const startupLabel = add(content, 'label', 'Startup screen '), startup = add(startupLabel, 'select', '');
+    startup.setAttribute('aria-label', 'Startup screen');
+    const startupValues = draft.peers.map(peer => catalog.catalogs[peer].startup || '');
+    let startupValue = startupValues.every(value => value === startupValues[0]) ? startupValues[0] : '__choose__';
+    let reviewed = false;
+    const changed = () => { reviewed = false; apply.disabled = true; status.textContent = 'Review the result before applying.'; };
+    const refreshStartup = () => {
+      startup.replaceChildren();
+      const placeholder = add(startup, 'option', 'Choose a startup screen…'); placeholder.value = '__choose__';
+      const automatic = add(startup, 'option', 'Automatic — first screen alphabetically'); automatic.value = '';
+      for (const entry of draft.files.filter(item => item.path.startsWith('screens/') && item.selected)) {
+        const ref = entry.path.slice(8).replace(/\.(screen|jsonc)$/i, ''); const option = add(startup, 'option', ref); option.value = ref;
+      }
+      const normalized = startupValue.replace(/\.(screen|jsonc)$/i, '');
+      startup.value = [...startup.options].some(option => option.value === normalized) ? normalized : '__choose__';
+    };
+    const choose = (entry, peer) => { if (close.disabled) return; entry.selected = peer; changed(); render(); };
+    const render = () => {
+      sources.replaceChildren(); result.replaceChildren();
+      const term = search.value.toLocaleLowerCase();
+      const visible = draft.files.filter(entry => entry.path.startsWith(kind.value) && entry.path.toLocaleLowerCase().includes(term));
+      for (const entry of visible.slice(0, 300)) {
+        const identical = Object.keys(entry.sources).length === 2 && new Set(Object.values(entry.sources)).size === 1;
+        const candidates = identical ? [Object.keys(entry.sources)[0]] : Object.keys(entry.sources);
+        for (const peer of candidates) {
+          const row = add(sources, 'div', '', 'hmi-merge-row'); row.draggable = true;
+          add(row, 'span', `${entry.path.slice(kind.value.length)} (${identical ? 'identical on both' : names[peer] || peer})`);
+          const button = add(row, 'button', entry.selected === peer ? 'Selected' : 'Add', 'btn'); button.type = 'button'; button.onclick = () => choose(entry, peer);
+          row.ondragstart = event => event.dataTransfer.setData('application/x-opcbridge-hmi-file', JSON.stringify({ path: entry.path, peer }));
+        }
+        if (entry.selected !== false) {
+          const row = add(result, 'div', '', 'hmi-merge-row');
+          row.draggable = Boolean(entry.selected);
+          row.ondragstart = event => event.dataTransfer.setData('application/x-opcbridge-hmi-file', JSON.stringify({ path: entry.path, remove: true }));
+          add(row, 'span', entry.path.slice(kind.value.length));
+          if (entry.selected === null) add(row, 'strong', 'Choose a version', 'status');
+          const select = add(row, 'select', ''); select.setAttribute('aria-label', `Version for ${entry.path}`);
+          const prompt = add(select, 'option', 'Choose server…'); prompt.value = '';
+          for (const peer of Object.keys(entry.sources)) { const option = add(select, 'option', names[peer] || peer); option.value = peer; }
+          select.value = entry.selected || ''; select.onchange = () => choose(entry, select.value || null);
+          const remove = add(row, 'button', 'Remove', 'btn'); remove.type = 'button'; remove.onclick = () => choose(entry, false);
+        }
+      }
+      if (visible.length > 300) { add(sources, 'p', `Showing 300 of ${visible.length} paths. Use search to narrow the list.`, 'hint'); }
+      refreshStartup();
+    };
+    result.ondragover = event => { if ([...event.dataTransfer.types].includes('application/x-opcbridge-hmi-file')) event.preventDefault(); };
+    result.ondrop = event => {
+      event.preventDefault();
+      try { const item = JSON.parse(event.dataTransfer.getData('application/x-opcbridge-hmi-file')); const entry = draft.files.find(file => file.path === item.path); if (entry && Object.hasOwn(entry.sources, item.peer)) choose(entry, item.peer); } catch {}
+    };
+    sources.ondragover = event => { if ([...event.dataTransfer.types].includes('application/x-opcbridge-hmi-file')) event.preventDefault(); };
+    sources.ondrop = event => {
+      event.preventDefault();
+      try { const item = JSON.parse(event.dataTransfer.getData('application/x-opcbridge-hmi-file')); const entry = draft.files.find(file => file.path === item.path); if (entry && item.remove) choose(entry, false); } catch {}
+    };
+    search.oninput = render; kind.onchange = render;
+    startup.onchange = () => { startupValue = startup.value; changed(); };
+    review.hidden = apply.hidden = false;
+    review.onclick = () => {
+      const unresolved = draft.files.filter(entry => entry.selected === null);
+      if (unresolved.length) { status.textContent = `Choose a version or remove ${unresolved.length} conflicting file(s), including images and resources.`; return; }
+      const selected = draft.files.filter(entry => entry.selected);
+      const screens = selected.filter(entry => entry.path.startsWith('screens/')).length;
+      if (!screens) { status.textContent = 'Include at least one screen.'; return; }
+      if (startup.value === '__choose__') { status.textContent = 'Choose the startup screen for both servers.'; return; }
+      reviewed = true; apply.disabled = false;
+      status.textContent = `Result: ${screens} screens, ${selected.length - screens} images/resources, ${draft.files.length - selected.length} excluded. Startup: ${startup.value || 'first screen alphabetically'}. Apply will replace both collections with this result.`;
+    };
+    apply.onclick = () => {
+      if (!reviewed) return;
+      const choices = Object.fromEntries(draft.files.filter(entry => entry.selected).map(entry => [entry.path, entry.selected]));
+      void run({ choices, startup: startup.value,
+        expected: Object.fromEntries(draft.peers.map(peer => [peer, catalog.catalogs[peer].revision])) });
+    };
+    render(); status.textContent = 'Identical files and unique files are included. Resolve conflicts, choose the startup screen, then review the result.';
+  } catch (error) { status.textContent = error.message; }
+}
+
 function redundantWorkspaceDraft(catalog) {
   const peers = {
     [catalog.source_peer]: catalog.source,
@@ -32104,6 +32279,8 @@ async function openWorkspaceConnectionPreview() {
 els.configureWorkspaceImport?.addEventListener('click', openWorkspaceConnectionPreview);
 els.configureWorkspaceSetup?.addEventListener('click', continueRedundantWorkspaceSetup);
 els.configureWorkspaceSetupNext?.addEventListener('click', continueRedundantWorkspaceSetup);
+document.getElementById('configureHmiSetup')?.addEventListener('click', continueRedundantHmiSetup);
+document.getElementById('configureHmiSetupNext')?.addEventListener('click', continueRedundantHmiSetup);
 els.overviewRedundancyDifferences?.addEventListener('click', () => {
   if (!canAccessConfigureTab()) return;
   setTab('configure');

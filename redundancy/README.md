@@ -95,3 +95,34 @@ network partition checks still belong in the VM test environment.
 The native migration status is tracked in [NATIVE_MIGRATION.md](NATIVE_MIGRATION.md).
 Earlier Python lab instructions remain in [LAB_REFERENCE.md](LAB_REFERENCE.md)
 for reference only; they are not the installed runtime or the user workflow.
+
+### Initial HMI collection merge
+
+After enrollment, account setup and activation, open SCADA at the shared IP and
+choose **Set up redundant HMI screens** in Configure Server. This requires both
+Workspace configuration and HMI editing permissions. Both peers need the current
+SCADA, HMI and native redundancy services; the witness needs no HMI update.
+
+The combined source list identifies files by relative path and SHA-256 content
+hash. Identical files and unique files are initially included. Conflicting screen
+or image paths require an explicit source choice or exclusion. Select the shared
+startup screen, review the counts, then apply to both servers. The merge selects
+whole files; it does not merge objects inside screens or rewrite tag references.
+Files above 40 MB are rejected before replacement. HMI connection addresses and
+other node-specific settings are preserved.
+
+The native peer service records the preparation and commit decision in quorum.
+Both HMI services stage and verify every selected file before either collection
+is installed. Editor mutations and automatic screen copying pause during the
+operation. If preparation is interrupted, reopen setup and cancel it; live files
+have not been replaced. After commitment, reopen setup and use **Finish Applying**
+to complete the same collection. Standby installation precedes active installation.
+This is a recoverable coordinated replacement, not an instantaneous atomic swap
+across two machines.
+
+Original screens and the prior HMI configuration remain under
+`<HMI files root>/.redundancy-merge/<operation>/`; original images remain in the
+hidden `.img.before-<operation>` sibling of the HMI image directory. These recovery
+copies are intentionally retained. Cancelled staging data is removed. The initial
+merge includes images and startup selection; ongoing automatic synchronization
+continues to cover screen files, as before.

@@ -1255,8 +1255,18 @@ install_hmi() {
     fi
   fi
 
+  # Preserve a prepared image collection and its original recovery copy. If an
+  # interrupted rename left img absent, do not recreate it from repository assets.
+  local -a hmi_merge_excludes=()
+  if compgen -G "$PREFIX/hmi/public/.img.merge-*" >/dev/null; then
+    hmi_merge_excludes+=(--exclude 'public/img')
+  fi
   if have_cmd rsync; then
     rsync -a --delete \
+      "${hmi_merge_excludes[@]}" \
+      --exclude '.redundancy-merge/' \
+      --exclude 'public/.img.merge-*' \
+      --exclude 'public/.img.before-*' \
       --exclude 'node_modules' \
       --exclude 'screens/*.jsonc' \
       --exclude 'screens/*.jsonc.example' \
@@ -1269,6 +1279,7 @@ install_hmi() {
     (
       cd "$ROOT_DIR/opcbridge-hmi" || exit 1
       tar -cf - \
+        "${hmi_merge_excludes[@]}" \
         --exclude='node_modules' \
         --exclude='screens/*.jsonc' \
         --exclude='screens/*.jsonc.example' \

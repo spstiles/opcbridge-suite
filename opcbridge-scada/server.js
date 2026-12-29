@@ -4032,6 +4032,31 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if ((req.method === 'GET' && url.pathname === '/api/redundancy/hmi-preview') ||
+      (req.method === 'POST' && url.pathname === '/api/redundancy/hmi-apply')) {
+    try {
+      const auth = await fetchOpcbridgeAuthStatus(req, cfg);
+      if (!authStatusHasPerm(auth, 'opcbridge.edit_config') || !authStatusHasPerm(auth, 'hmi.edit_screens')) {
+        sendJson(res, 403, { error: 'Workspace and HMI editing permissions are required.' }); return;
+      }
+      const cookie = String(req.headers.cookie || '').split(';').map(value => value.trim())
+        .find(value => /^OPCBRIDGE_ADMIN_TOKEN=r1-[0-9a-f]{64}$/.test(value));
+      if (!cookie) { sendJson(res, 403, { error: 'Sign in through the shared IP before setting up redundant HMI screens.' }); return; }
+      let body = null;
+      if (req.method === 'POST') {
+        if (String(req.headers['content-type'] || '').split(';')[0].trim() !== 'application/json') {
+          sendJson(res, 415, { error: 'HMI setup requires JSON.' }); return;
+        }
+        body = JSON.parse((await readBody(req, 1024 * 1024)).toString('utf8'));
+        if (!body.resume && !body.cancel) body.id = crypto.randomUUID();
+      }
+      const result = await remoteUserDirectoryJson({ origin: 'http://127.0.0.1:2382', prefix: '' }, req.method,
+        req.method === 'GET' ? '/hmi-merge-preview' : '/hmi-merge-apply', body, cookie, {}, req.method === 'GET' ? 30000 : 600000);
+      sendJson(res, result.status || 502, result.json || { error: result.error || 'HMI setup service unavailable.' });
+    } catch (error) { sendJson(res, 502, { error: error.message }); }
+    return;
+  }
+
   if ((req.method === 'POST' && ['/api/redundancy/workspace-apply',
     '/api/redundancy/workspace-prepare', '/api/redundancy/workspace-plan',
     '/api/redundancy/workspace-save-apply'].includes(url.pathname)) ||
@@ -4368,7 +4393,8 @@ const server = http.createServer(async (req, res) => {
           const summary = sync.json;
           if (sync.status === 200) {
             quorum_members = summary?.quorum_members ?? null;
-            standby_reachable = summary?.standby_reachable ?? null;
+            standby_reachable = summary?.quorum_ok && summary.active_node === status.active_node
+              ? summary.standby_reachable ?? null : null;
           }
           if (sync.status === 200 && summary?.quorum_ok && summary.active_node === status.active_node) {
             if (['matches', 'differs'].includes(summary.workspace_applied_state)) {

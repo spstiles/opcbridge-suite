@@ -4,8 +4,8 @@ namespace opcbridge::redundancy {
 inline constexpr auto activeRoleKey = "/opcbridge/lab/role/active";
 class NativeEtcd {
 public:
-    explicit NativeEtcd(fs::path directory, std::function<Json()> reader = {})
-        : directory_(std::move(directory)), reader_(std::move(reader)) {}
+    explicit NativeEtcd(fs::path directory, std::function<Json()> reader = {}, Transaction transaction = {})
+        : directory_(std::move(directory)), reader_(std::move(reader)), transaction_(std::move(transaction)) {}
     Json request(const std::vector<std::string> &arguments, const std::string &input = {}) const
     {
         std::vector<std::string> commandLine{"etcdctl", "--endpoints=https://127.0.0.1:2379",
@@ -26,6 +26,7 @@ public:
     }
     bool transaction(const std::vector<std::string> &compares, const std::vector<std::string> &writes) const
     {
+        if (transaction_) return transaction_(compares, writes);
         std::string input;
         for (const auto &entry : compares) input += entry + "\n";
         input += "\n";
@@ -36,6 +37,7 @@ public:
 private:
     fs::path directory_;
     std::function<Json()> reader_;
+    Transaction transaction_;
 };
 struct ActiveRole {
     std::string owner;

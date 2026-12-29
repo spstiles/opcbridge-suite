@@ -367,6 +367,11 @@ const createApp = () => {
     file:String(process.env.OPCBRIDGE_HMI_TREND_CACHE_PATH||path.join(FILES_ROOT,".trend-cache","cache.json"))});
   app.locals.trendCache=trendCache;
 
+  const hmiMerge = require("./redundancy-merge").createHmiMerge({
+    root: FILES_ROOT, images: IMAGES_DIR, configPath: CONFIG_PATH, configExamplePath: CONFIG_EXAMPLE_PATH
+  });
+  app.use("/api/redundancy-merge", hmiMerge.router);
+  app.use(hmiMerge.guard);
   app.use(express.json({ limit: `${JSON_BODY_LIMIT_MB}mb` }));
   app.use((req, res, next) => {
     res.setHeader("X-OPCBRIDGE-HMI-Instance", instanceId);

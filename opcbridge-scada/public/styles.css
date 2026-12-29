@@ -2218,3 +2218,8 @@ body.app-viewport #tab-configure.is-active { display: flex; flex-direction: colu
 .redundancy-step-result[data-state="success"] { border-left-color: var(--ok); }
 .redundancy-step-result[data-state="warning"] { border-left-color: var(--warn); }
 .redundancy-step-result[data-state="error"] { border-left-color: var(--bad); }
+
+.hmi-merge-list { min-height: 8rem; max-height: 48vh; overflow: auto; border: 1px solid var(--border); border-radius: 4px; padding: 6px; }
+.hmi-merge-row { display: flex; align-items: center; gap: 6px; padding: 6px 2px; border-bottom: 1px solid var(--border); font-size: var(--font-small); }
+.hmi-merge-row > span { flex: 1; overflow-wrap: anywhere; min-width: 0; }
+.hmi-merge-row select { max-width: 12rem; }

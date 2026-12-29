@@ -20,8 +20,8 @@ inline bool quorumMemberAvailable(const fs::path &directory, const std::string &
 }
 class PeerService {
 public:
-    PeerService(fs::path directory, fs::path controlSocket, int hmiPort = 3000, int corePort = 8080, std::function<Json()> records = {})
-        : directory_(std::move(directory)), controlSocket_(std::move(controlSocket)), etcd_(directory_, std::move(records)), hmiPort_(hmiPort), corePort_(corePort)
+    PeerService(fs::path directory, fs::path controlSocket, int hmiPort = 3000, int corePort = 8080, std::function<Json()> records = {}, Transaction transaction = {})
+        : directory_(std::move(directory)), controlSocket_(std::move(controlSocket)), etcd_(directory_, std::move(records), std::move(transaction)), hmiPort_(hmiPort), corePort_(corePort)
     {
         const auto config = readJson(directory_ / "etcd.json");
         member_ = config.at("name");
@@ -45,7 +45,7 @@ public:
         SSL_CTX_set_min_proto_version(remote_->ssl_context(), TLS1_2_VERSION);
         SSL_CTX_set_verify(remote_->ssl_context(), SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, nullptr);
         const auto configure = [&](httplib::Server &server, bool remote) {
-            server.set_read_timeout(110); server.set_write_timeout(110); server.set_payload_max_length(16 * 1024 * 1024);
+            server.set_read_timeout(110); server.set_write_timeout(110); server.set_payload_max_length(56 * 1024 * 1024);
             server.new_task_queue = [] { return new httplib::ThreadPool(8, 32); };
             const auto handler = [&, remote](const auto &request, auto &response) { handle(remote, request, response); };
             server.Get("/.*", handler); server.Post("/.*", handler);
@@ -149,7 +149,7 @@ private:
         if (!local.is_string() || !remote.is_string() || !std::regex_match(local.get<std::string>(), digest) || !std::regex_match(remote.get<std::string>(), digest)) return "unknown";
         return local == remote ? "matches" : "differs";
     }
-    void authorizeWorkspace(const httplib::Request &request) const
+    void authorizeWorkspace(const httplib::Request &request, const std::string &permission = "opcbridge.edit_config") const
     {
         const auto cookie = request.get_header_value("Cookie");
         if (!std::regex_match(cookie, std::regex("OPCBRIDGE_ADMIN_TOKEN=r1-[0-9a-f]{64}")))
@@ -157,10 +157,10 @@ private:
         const auto result = requireSuccess(loopbackRequest(corePort_, "GET", "/auth/status", nullptr, {{"Cookie", cookie}}, 5));
         const auto user = result.value("user", Json(nullptr));
         if (!result.value("user_logged_in", false) || !user.is_object() || !user.contains("permissions"))
-            throw ServiceError(403, "Workspace editing permission is required.");
+            throw ServiceError(403, permission == "hmi.edit_screens" ? "HMI editing permission is required." : "Workspace editing permission is required.");
         const auto &permissions = user.at("permissions");
-        if (std::find(permissions.begin(), permissions.end(), Json("opcbridge.edit_config")) == permissions.end())
-            throw ServiceError(403, "Workspace editing permission is required.");
+        if (std::find(permissions.begin(), permissions.end(), Json(permission)) == permissions.end())
+            throw ServiceError(403, permission == "hmi.edit_screens" ? "HMI editing permission is required." : "Workspace editing permission is required.");
     }
     Json plan(const Json &intent = nullptr, const std::string &action = "prepare") const
     {
@@ -217,6 +217,152 @@ private:
         else throw std::invalid_argument("The import targets a different peer.");
         jsonReply(response, result.body, result.status);
     }
+    static constexpr auto hmiPlanKey = "/opcbridge/lab/role/hmi-plan";
+    Json hmiPlan() const
+    {
+        const auto rows = etcd_.records();
+        return readWorkspacePlan(rows.value(hmiPlanKey, Json::object()));
+    }
+    void storeHmiPlan(const Json &next, const ActiveRole &role)
+    {
+        const auto rows = etcd_.records();
+        if (currentRole(etcd_) != role || role.owner != member_) throw std::runtime_error("The active server changed. Reopen HMI setup.");
+        const auto previous = rows.value(hmiPlanKey, Json::object());
+        if (!etcd_.transaction({"mod(\"" + std::string(activeRoleKey) + "\") = \"" + std::to_string(role.revision) + "\"",
+                "mod(\"" + std::string(hmiPlanKey) + "\") = \"" + std::to_string(recordRevision(previous)) + "\""},
+                {"put " + std::string(hmiPlanKey) + " " + base64Encode(next.dump())}))
+            throw std::runtime_error("The HMI setup or active server changed. Reopen setup.");
+    }
+    bool hmiMergePending() const
+    {
+        const auto current = hmiPlan();
+        if (!current.is_null() && current.value("phase", "") == "applied") hmiLocal("release", {{"id", current.at("id")}});
+        return !current.is_null() && (current.value("phase", "") == "preparing" || current.value("phase", "") == "committed");
+    }
+    Json hmiLocal(const std::string &action, const Json &body = nullptr) const
+    {
+        if (action == "catalog") requireSuccess(loopbackRequest(hmiPort_, "GET", "/api/screens"));
+        const auto token = readText(controlSocket_.parent_path() / "accounts-token");
+        httplib::Client client("127.0.0.1", hmiPort_);
+        return requireSuccess(httpRequest(client, body.is_null() ? "GET" : "POST", "/api/redundancy-merge/" + action,
+            body, {{"X-OPCBridge-Redundancy-Token", token}}, 40, 56 * 1024 * 1024));
+    }
+    Json hmiRemote(const std::string &path, const Json &body, const std::string &cookie) const
+    {
+        httplib::SSLClient client(hosts_.at(other_), peerPort_, (directory_ / "member.crt").string(), (directory_ / "member.key").string());
+        client.set_ca_cert_path((directory_ / "ca.crt").string());
+        const auto expected = other_;
+        client.set_server_certificate_verifier([expected](SSL *connection) {
+            std::unique_ptr<X509, decltype(&X509_free)> certificate(SSL_get1_peer_certificate(connection), X509_free);
+            return certificateCommonName(certificate.get()) == expected ? httplib::NoDecisionMade : httplib::CertificateRejected;
+        });
+        return requireSuccess(httpRequest(client, body.is_null() ? "GET" : "POST", path, body,
+            {{"Cookie", cookie}}, 50, 56 * 1024 * 1024));
+    }
+    void authorizeHmi(const httplib::Request &request) const
+    {
+        authorizeWorkspace(request);
+        authorizeWorkspace(request, "hmi.edit_screens");
+    }
+    void hmiMergeRequest(bool remote, const httplib::Request &request, httplib::Response &response)
+    {
+        authorizeHmi(request);
+        const auto cookie = request.get_header_value("Cookie");
+        const auto role = currentRole(etcd_);
+        if (!remote && role.owner != member_) throw std::runtime_error("Open HMI setup through SCADA at the shared IP.");
+        if (remote && role.owner != other_) throw std::runtime_error("HMI setup must be coordinated by the active server.");
+        std::lock_guard<std::mutex> lock(screenMutex_);
+        if (currentRole(etcd_) != role) throw std::runtime_error("The active server changed. Reopen HMI setup.");
+        if (request.path == "/hmi-merge-catalog") { jsonReply(response, hmiLocal("catalog")); return; }
+        if (request.path == "/hmi-merge-preview" && !remote) {
+            Json names = Json::object();
+            if (fs::exists(directory_.parent_path() / "member-names.json")) names = readJson(directory_.parent_path() / "member-names.json");
+            const auto pending = hmiPlan();
+            const bool interrupted = !pending.is_null() && (pending.value("phase", "") == "preparing" || pending.value("phase", "") == "committed");
+            if (!pending.is_null() && pending.value("phase", "") == "applied") {
+                hmiLocal("release", {{"id", pending.at("id")}});
+                hmiRemote("/hmi-merge-step", {{"id", pending.at("id")}, {"action", "release"}}, cookie);
+            }
+            const Json catalogs = interrupted ? Json::object() : Json{{member_, hmiLocal("catalog")}, {other_, hmiRemote("/hmi-merge-catalog", nullptr, cookie)}};
+            jsonReply(response, {{"ok", true}, {"local_peer", member_}, {"other_peer", other_}, {"node_names", names},
+                {"catalogs", catalogs}, {"plan", pending}}); return;
+        }
+        const auto body = Json::parse(request.body);
+        if (request.path == "/hmi-merge-step" && remote) {
+            const auto current = hmiPlan();
+            if (current.is_null() || body.at("id") != current.at("id")) throw std::runtime_error("The HMI setup operation changed.");
+            const auto action = body.at("action").get<std::string>();
+            const auto phase = current.value("phase", "");
+            if (action == "file") {
+                if (phase != "preparing") throw std::runtime_error("HMI preparation is no longer active.");
+                jsonReply(response, hmiLocal("file?path=" + urlEncode(body.at("path")) + "&digest=" + urlEncode(body.at("digest")))); return;
+            }
+            const std::set<std::string> preparing{"prepare", "stage", "seal", "cancel"}, committed{"install", "finish"};
+            if (!((phase == "preparing" && preparing.count(action)) || (phase == "committed" && committed.count(action)) || (phase == "applied" && action == "release")))
+                throw std::runtime_error("That HMI setup step is not permitted now.");
+            if (action == "prepare" && (body.at("manifest") != current.at("manifest") || body.at("expected") != current.at("expected").at(member_)))
+                throw std::invalid_argument("The HMI collection changed.");
+            jsonReply(response, hmiLocal(action, body)); return;
+        }
+        if (request.path != "/hmi-merge-apply" || remote) throw std::invalid_argument("Unsupported HMI setup request.");
+        const auto step = [&](const std::string &target, const std::string &action, Json payload) {
+            payload["action"] = action;
+            return target == member_ ? hmiLocal(action, payload) : hmiRemote("/hmi-merge-step", payload, cookie);
+        };
+        auto current = hmiPlan();
+        if (body.value("cancel", false)) {
+            if (current.is_null() || current.value("phase", "") != "preparing") throw std::runtime_error("Only an uncommitted HMI preparation can be cancelled.");
+            for (const auto &target : {member_, other_}) {
+                step(target, "cancel", {{"id", current.at("id")}});
+            }
+            current["phase"] = "cancelled"; storeHmiPlan(current, role);
+            jsonReply(response, {{"ok", true}, {"phase", "cancelled"}}); return;
+        }
+        if (current.is_null() || current.value("phase", "") != "committed") {
+            if (!current.is_null() && current.value("phase", "") == "preparing") throw std::runtime_error("Cancel the interrupted HMI preparation before starting again.");
+            if (body.value("resume", false)) throw std::runtime_error("There is no committed HMI setup to resume.");
+            const auto id = body.at("id").get<std::string>();
+            if (!std::regex_match(id, std::regex("[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}"))) throw std::invalid_argument("Invalid HMI setup operation.");
+            const auto choices = body.at("choices"), expected = body.at("expected");
+            if (!choices.is_object() || choices.empty() || choices.size() > 20000) throw std::invalid_argument("Choose at least one HMI screen.");
+            Json catalogs{{member_, hmiLocal("catalog")}, {other_, hmiRemote("/hmi-merge-catalog", nullptr, cookie)}};
+            Json manifest{{"files", Json::object()}, {"startup", body.at("startup")}};
+            for (const auto &target : {member_, other_}) if (catalogs.at(target).at("revision") != expected.at(target)) throw std::runtime_error("HMI files changed after preview. Reopen setup.");
+            bool hasScreen = false;
+            for (const auto &choice : choices.items()) {
+                if (!choice.value().is_string()) throw std::invalid_argument("Choose a source for every HMI conflict.");
+                const auto source = choice.value().get<std::string>();
+                if (source != member_ && source != other_) throw std::invalid_argument("Invalid HMI source.");
+                if (!catalogs.at(source).at("files").contains(choice.key())) throw std::invalid_argument("The source HMI file is missing.");
+                manifest["files"][choice.key()] = catalogs.at(source).at("files").at(choice.key());
+                if (choice.key().rfind("screens/", 0) == 0) hasScreen = true;
+            }
+            if (!hasScreen) throw std::invalid_argument("Choose at least one screen.");
+            current = {{"id", id}, {"phase", "preparing"}, {"manifest", manifest}, {"expected", expected}};
+            if (current.dump().size() > 512 * 1024) throw std::invalid_argument("HMI setup collection is too large.");
+            storeHmiPlan(current, role); // Both screen-sync loops now stop at their next quorum read.
+            for (const auto &target : {member_, other_}) step(target, "prepare", {{"id", id}, {"expected", expected.at(target)}, {"manifest", manifest}});
+            for (const auto &choice : choices.items()) {
+                const auto digest = manifest.at("files").at(choice.key()).get<std::string>();
+                const auto source = choice.value().get<std::string>();
+                const auto file = source == member_ ? hmiLocal("file?path=" + urlEncode(choice.key()) + "&digest=" + digest)
+                    : hmiRemote("/hmi-merge-step", {{"id", id}, {"action", "file"}, {"path", choice.key()}, {"digest", digest}}, cookie);
+                for (const auto &target : {member_, other_}) step(target, "stage", {{"id", id}, {"path", choice.key()}, {"digest", digest}, {"data", file.at("data")}});
+            }
+            for (const auto &target : {member_, other_}) step(target, "seal", {{"id", id}});
+            current["phase"] = "committed"; storeHmiPlan(current, role);
+        }
+        const auto id = current.at("id");
+        Json revisions = Json::array();
+        for (const auto &target : {other_, member_}) revisions.push_back(step(target, "install", {{"id", id}}).at("revision"));
+        if (revisions.at(0) != revisions.at(1)) throw std::runtime_error("The HMI collections did not verify on both servers.");
+        // Clear per-screen conflict baselines only after both collections have verified.
+        for (const auto &entry : current.at("manifest").at("files").items()) if (entry.key().rfind("screens/", 0) == 0) remember(entry.key().substr(8), entry.value());
+        for (const auto &target : {member_, other_}) step(target, "finish", {{"id", id}});
+        current["phase"] = "applied"; storeHmiPlan(current, role);
+        for (const auto &target : {member_, other_}) step(target, "release", {{"id", id}});
+        jsonReply(response, {{"ok", true}, {"phase", "applied"}});
+    }
     std::pair<std::string, std::string> screenRevision(const httplib::Request &request) const
     {
         const auto path = request.get_param_value("path"), digest = request.get_param_value("revision");
@@ -230,6 +376,14 @@ private:
                 std::unique_ptr<X509, decltype(&X509_free)> certificate(request.ssl ? SSL_get1_peer_certificate(const_cast<SSL *>(request.ssl)) : nullptr, X509_free);
                 if (certificateCommonName(certificate.get()) != other_) { jsonReply(response, {{"ok", false}}, 403); return; }
             }
+            if (request.path.rfind("/hmi-merge-", 0) == 0) {
+                if ((request.method == "GET" && (request.path == "/hmi-merge-preview" || request.path == "/hmi-merge-catalog")) ||
+                    (request.method == "POST" && (request.path == "/hmi-merge-apply" || request.path == "/hmi-merge-step"))) {
+                    hmiMergeRequest(remote, request, response); return;
+                }
+                throw std::invalid_argument("Unsupported HMI setup action.");
+            }
+            if (request.body.size() > 16 * 1024 * 1024) throw std::invalid_argument("Peer request exceeds the size limit.");
             if (request.method == "POST") {
                 const std::set<std::string> setupPaths{"/accounts-action", "/activation-check", "/activation-guard", "/activation-start"};
                 if (remote && setupPaths.count(request.path)) {
@@ -334,7 +488,11 @@ private:
         while (!stopping_) {
             ActiveRole role; bool quorum = false;
             try {
+                std::lock_guard<std::mutex> screenLock(screenMutex_);
                 role = currentRole(etcd_); quorum = true;
+                if (hmiMergePending()) {
+                    publish(makeSummary(true, role, summary().value("standby_reachable", false), "pending", lastSync));
+                } else
                 if (role.owner == other_) {
                     const auto payload = requireSuccess(peer("GET", "/api/screens"));
                     if (payload.at("revision") != role.revision) throw std::runtime_error("Active role changed.");
@@ -378,7 +536,7 @@ private:
     std::string member_, other_, cluster_;
     Json hosts_, revisions_ = Json::object(), summary_, memberHealth_ = nullptr;
     std::chrono::steady_clock::time_point membersSampled_{};
-    mutable std::mutex revisionsMutex_, summaryMutex_, lifecycleMutex_;
+    mutable std::mutex revisionsMutex_, summaryMutex_, lifecycleMutex_, screenMutex_;
     std::chrono::steady_clock::time_point sampled_ = std::chrono::steady_clock::now();
     std::atomic<bool> stopping_{false};
     std::unique_ptr<httplib::Server> local_;
