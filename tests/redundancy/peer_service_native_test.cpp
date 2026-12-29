@@ -67,15 +67,6 @@ void eventually(const std::function<bool()> &condition)
 
 int main()
 {
-    const Json healthHosts{{"peer1", "192.0.2.1"}, {"peer2", "192.0.2.2"}, {"witness", "192.0.2.3"}};
-    const auto partialHealth = quorumMemberHealth(healthHosts, {{"witness", "lmde3"}}, Json::array({
-        {{"endpoint", "https://192.0.2.1:2379"}, {"health", true}},
-        {{"endpoint", "https://192.0.2.3:2379"}, {"health", false}}}));
-    check(partialHealth[0]["healthy"] == true);
-    check(partialHealth[1]["healthy"].is_null());
-    check(partialHealth[2]["healthy"] == false && partialHealth[2]["hostname"] == "lmde3");
-    rejected([&] { quorumMemberHealth(healthHosts, Json::object(), Json::object()); });
-
     fs::path temporary;
     std::unique_ptr<PeerService> first, second;
     std::thread firstThread, secondThread, controlThread;
@@ -99,6 +90,28 @@ int main()
         initializeNativeCluster(temporary / "cluster", {"192.0.2.1", "192.0.2.2", "192.0.2.3"});
         const auto cluster = temporary / "cluster";
         const auto secondBundle = cluster / "peer2";
+        {
+            httplib::SSLServer quorumPeer((secondBundle / "member.crt").c_str(), (secondBundle / "member.key").c_str(), (secondBundle / "ca.crt").c_str());
+            SSL_CTX_set_verify(quorumPeer.ssl_context(), SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, nullptr);
+            std::atomic<bool> validVersion{true};
+            quorumPeer.Get("/version", [&](const auto &, auto &response) { jsonReply(response, validVersion ? Json{{"etcdserver", "3.5.17"}, {"etcdcluster", "3.5.0"}} : Json::object()); });
+            const int peerPort = quorumPeer.bind_to_any_port("127.0.0.1");
+            check(peerPort > 0);
+            std::thread versionThread([&] { quorumPeer.listen_after_bind(); });
+            bool available = false, wrongIdentityRejected = false, invalidVersionRejected = false;
+            try {
+                available = quorumMemberAvailable(cluster / "peer1", "127.0.0.1", "peer2", peerPort);
+                try { quorumMemberAvailable(cluster / "peer1", "127.0.0.1", "witness", peerPort); }
+                catch (const std::exception &) { wrongIdentityRejected = true; }
+                validVersion = false;
+                invalidVersionRejected = !quorumMemberAvailable(cluster / "peer1", "127.0.0.1", "peer2", peerPort);
+            } catch (...) { quorumPeer.stop(); versionThread.join(); throw; }
+            quorumPeer.stop(); versionThread.join();
+            check(available);
+            check(wrongIdentityRejected);
+            check(invalidVersionRejected);
+            rejected([&] { quorumMemberAvailable(cluster / "peer1", "127.0.0.1", "peer2", peerPort); });
+        }
         // Reissue only the test peer's certificate for its second loopback address.
         checkedCommand({"openssl", "req", "-new", "-key", "member.key", "-subj", "/CN=peer2", "-out", "member.csr"}, secondBundle);
         writeAtomic(secondBundle / "extensions", "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth,clientAuth\nsubjectAltName=IP:127.0.0.2\n");

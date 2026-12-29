@@ -4,17 +4,19 @@
 #include <atomic>
 
 namespace opcbridge::redundancy {
-inline Json quorumMemberHealth(const Json &hosts, const Json &names, const Json &rows)
+inline bool quorumMemberAvailable(const fs::path &directory, const std::string &address,
+                                  const std::string &member, int port = 2380)
 {
-    if (!rows.is_array()) throw std::invalid_argument("Invalid member health response.");
-    Json health = Json::array();
-    for (const auto &host : hosts.items()) {
-        const auto endpoint = "https://" + host.value().get<std::string>() + ":2379";
-        Json healthy = nullptr;
-        for (const auto &row : rows) if (row.value("endpoint", "") == endpoint && row.contains("health") && row["health"].is_boolean()) healthy = row["health"];
-        health.push_back({{"member", host.key()}, {"hostname", names.value(host.key(), host.key() == "witness" ? std::string("Witness") : host.value().get<std::string>())}, {"healthy", healthy}});
-    }
-    return health;
+    httplib::SSLClient client(address, port, (directory / "member.crt").string(), (directory / "member.key").string());
+    client.set_ca_cert_path((directory / "ca.crt").string());
+    client.set_server_certificate_verifier([member](SSL *connection) {
+        std::unique_ptr<X509, decltype(&X509_free)> certificate(SSL_get1_peer_certificate(connection), X509_free);
+        return certificateCommonName(certificate.get()) == member ? httplib::NoDecisionMade : httplib::CertificateRejected;
+    });
+    // The client API is loopback-only. Probe etcd's read-only peer version endpoint.
+    const auto response = httpRequest(client, "GET", "/version", nullptr, {}, 2, 4096);
+    return response.status == 200 && response.body.contains("etcdserver") &&
+        response.body["etcdserver"].is_string() && !response.body["etcdserver"].get<std::string>().empty();
 }
 class PeerService {
 public:
@@ -307,20 +309,16 @@ private:
         while (!stopping_) {
             Json health = nullptr;
             try {
-                std::string endpoints;
-                for (const auto &host : hosts_.items()) {
-                    if (!endpoints.empty()) endpoints += ",";
-                    endpoints += "https://" + host.value().get<std::string>() + ":2379";
-                }
-                const auto response = command({"etcdctl", "--endpoints=" + endpoints,
-                    "--cacert=" + (directory_ / "ca.crt").string(), "--cert=" + (directory_ / "member.crt").string(),
-                    "--key=" + (directory_ / "member.key").string(), "--dial-timeout=1s", "--command-timeout=2s",
-                    "--write-out=json", "endpoint", "health"}, {}, {}, std::chrono::seconds(8));
-                // etcdctl returns a failure exit code when one member is down; retain its per-endpoint results.
-                const auto rows = Json::parse(response.output);
                 Json names = Json::object();
                 try { names = readJson("/etc/opcbridge-quorum/member-names.json"); } catch (const std::exception &) {}
-                health = quorumMemberHealth(hosts_, names, rows);
+                health = Json::array();
+                for (const auto &host : hosts_.items()) {
+                    bool available = false;
+                    try { available = quorumMemberAvailable(directory_, host.value(), host.key()); } catch (const std::exception &) {}
+                    health.push_back({{"member", host.key()},
+                        {"hostname", names.value(host.key(), host.key() == "witness" ? std::string("Witness") : host.value().get<std::string>())},
+                        {"healthy", available}});
+                }
             } catch (const std::exception &) {}
             {
                 std::lock_guard<std::mutex> lock(summaryMutex_);
