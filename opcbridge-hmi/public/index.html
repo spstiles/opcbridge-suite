@@ -1051,6 +1051,17 @@
             </div>
           </div>
 
+          <div id="imageProps" class="properties-form is-hidden">
+            <div class="prop-group-title">Image</div>
+            <div class="prop-row"><label for="imageSource">Image file</label><input id="imageSource" type="text" readonly /></div>
+            <button id="imageChangeBtn" class="panel-btn" type="button">Change image…</button>
+            <div class="prop-row"><label for="image-x">X</label><input id="image-x" type="number" step="1" /></div>
+            <div class="prop-row"><label for="image-y">Y</label><input id="image-y" type="number" step="1" /></div>
+            <div class="prop-row"><label for="image-w">Width</label><input id="image-w" type="number" step="1" min="1" /></div>
+            <div class="prop-row"><label for="image-h">Height</label><input id="image-h" type="number" step="1" min="1" /></div>
+            <div class="prop-row"><label for="image-rotation">Rotation</label><input id="image-rotation" type="number" step="1" /></div>
+            <div class="prop-row"><label for="imageFit">Fit</label><select id="imageFit"><option value="xMidYMid meet">Keep aspect ratio</option><option value="none">Stretch</option></select></div>
+          </div>
 		          <div id="rectProps" class="properties-form is-hidden">
 		            <div id="rectPropsTitle" class="prop-group-title">Rectangle</div>
 	            <div class="prop-row">
@@ -2459,7 +2470,7 @@
         <button id="imageToolCloseBtn" class="panel-btn" type="button">Cancel</button>
       </div>
       <div class="settings-body">
-        <p>Choose an image, then click the screen to place it. Upload and manage images in File Manager.</p>
+        <p>Choose an image. Upload and manage images in File Manager.</p>
         <div id="imageToolList" class="image-tool-list" aria-live="polite"></div>
       </div>
     </div>

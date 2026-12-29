@@ -68,7 +68,6 @@ const leftCircleCenterBtn = document.getElementById("leftCircleCenterBtn");
 const leftEllipseToolBtn = document.getElementById("leftEllipseToolBtn");
 const leftArcToolBtn = document.getElementById("leftArcToolBtn");
 const leftImageToolBtn = document.getElementById("leftImageToolBtn");
-let pendingImageFile = "";
 const leftTextToolBtn = document.getElementById("leftTextToolBtn");
 const leftButtonToolBtn = document.getElementById("leftButtonToolBtn");
 const leftAlarmsPanelToolBtn = document.getElementById("leftAlarmsPanelToolBtn");
@@ -4096,6 +4095,7 @@ const screenBgImageSelect = document.getElementById("screenBgImage");
 const screenBgImageClearBtn = document.getElementById("screenBgImageClear");
 const screenAliasDefinitions = document.getElementById("screenAliasDefinitions");
 const screenAliasAddBtn = document.getElementById("screenAliasAddBtn");
+const imageProps = document.getElementById("imageProps");
 const screenProps = document.getElementById("screenProps");
 const selectedReferenceHealthProps = document.getElementById("selectedReferenceHealthProps");
 const textProps = document.getElementById("textProps");
@@ -9150,7 +9150,7 @@ const updateToolHint = () => {
   toolHint.classList.toggle("is-hidden", !show);
   if (!show) return;
   if (currentTool === "image") {
-    toolHint.textContent = "Image: click the screen to place it; Escape to cancel.";
+    toolHint.textContent = "Image: draw a rectangle, then choose an image; Escape to cancel.";
     return;
   }
   if (currentTool === "arc") {
@@ -19264,6 +19264,7 @@ const updatePropertiesPanel = () => {
   if (editorPaneTitle) {
     editorPaneTitle.textContent = isMulti ? "Multiple Properties" : getPropertiesPaneTitle(obj);
   }
+  const showImage = Boolean(obj && obj.type === "image");
   const showText = Boolean(obj && obj.type === "text");
   const showButton = Boolean(obj && obj.type === "button");
   const showGroup = Boolean(obj && obj.type === "group");
@@ -19292,7 +19293,9 @@ const updatePropertiesPanel = () => {
   const hasDropShadow = Boolean(supportsShadow && obj.dropShadow);
   const showClick = hasClickTab(obj);
   if (!showClick && currentObjectDynamicTab === "click") currentObjectDynamicTab = "properties";
-  if (screenProps) screenProps.classList.toggle("is-hidden", isMulti || showText || showButton || showGroup || showViewport || showRect || showEllipse || showCircle || showLine || showCurve || showPolyline || showSpline || showPolygon || showBar || showNumberInput || showIndicator);
+  if (screenProps) screenProps.classList.toggle("is-hidden", isMulti || Boolean(obj));
+  imageProps?.classList.toggle("is-hidden", !showImage || currentObjectDynamicTab !== "properties");
+  if (showImage) refreshImageProperties(obj);
   if (textProps) textProps.classList.toggle("is-hidden", !showText);
   if (buttonProps) buttonProps.classList.toggle("is-hidden", !showButton);
   if (groupProps) groupProps.classList.toggle("is-hidden", !showGroup);
@@ -33601,8 +33604,11 @@ const setTool = (nextTool) => {
     finishEllipseDraft();
     isDrawingEllipse = false;
   }
+  if (currentTool === "image" && nextTool !== "image" && isDrawingRect) {
+    finishRectDraft();
+    isDrawingRect = false;
+  }
   currentTool = nextTool;
-  if (nextTool !== "image") pendingImageFile = "";
   leftImageToolBtn?.classList.toggle("is-active", currentTool === "image");
   leftArcToolBtn?.classList.toggle("is-active", currentTool === "arc");
   if (textToolBtn) {
@@ -33706,7 +33712,11 @@ const setTool = (nextTool) => {
 		    if (!isEditMode) return;
         if (!activeLayerEditable()) return;
 		    if (event.button === 2) return;
-        if (currentTool === "image") return;
+        if (currentTool === "image") {
+          const point = getScreenPoint(event);
+          if (point) { isDrawingRect = true; startRectDraft(point); event.preventDefault(); }
+          return;
+        }
         // If the user clicked the canvas, we should treat it as a selection gesture and
         // allow the properties panel to refresh for whatever they click next.
         blurActiveFormControl();
@@ -34813,6 +34823,16 @@ const setTool = (nextTool) => {
 	      const h = Math.max(MIN_RESIZE_SIZE, Math.abs(localPoint.y - localStart.y));
 	      finishRectDraft();
 	      isDrawingRect = false;
+          if (currentTool === "image") {
+            const screen = currentScreenObj;
+            const objects = ensureActiveObjects();
+            setTool("select");
+            openImageTool(file => {
+              if (screen !== currentScreenObj || objects !== getActiveObjects()) return;
+              insertImageInBounds(file, { x, y, w, h });
+            });
+            return;
+          }
 	      if (!currentScreenObj) return;
 	      const activeObjects = ensureActiveObjects();
 	      if (!activeObjects) return;
@@ -35737,18 +35757,37 @@ if (leftEllipseToolBtn) {
   });
 }
 
-// Image insertion selects existing File Manager assets; uploads stay in File Manager.
+// Image insertion and replacement select existing File Manager assets.
 const imageToolOverlay = document.getElementById("imageToolOverlay");
 const imageToolList = document.getElementById("imageToolList");
 const imageToolCloseBtn = document.getElementById("imageToolCloseBtn");
+let imagePickerRequest = 0;
+let imagePickerChoose = null;
 const closeImageTool = () => {
+  imagePickerRequest++;
+  imagePickerChoose = null;
   imageToolOverlay?.classList.add("is-hidden");
   imageToolOverlay?.setAttribute("aria-hidden", "true");
   leftImageToolBtn?.focus();
 };
-const openImageTool = async () => {
+const insertImageInBounds = (file, bounds) => {
+  if (!isEditMode || !canEdit() || !currentScreenObj || !activeLayerEditable()) return false;
+  const objects = ensureActiveObjects();
+  if (!objects) return false;
+  recordHistory();
+  objects.push({ type: "image", src: file, x: snapValue(Math.round(bounds.x)), y: snapValue(Math.round(bounds.y)), w: Math.max(MIN_RESIZE_SIZE, snapValue(Math.round(bounds.w))), h: Math.max(MIN_RESIZE_SIZE, snapValue(Math.round(bounds.h))) });
+  selectedIndices = [objects.length - 1];
+  currentObjectDynamicTab = "properties";
+  renderScreen();
+  syncEditorFromScreen();
+  setDirty(true);
+  setEditorTab("properties");
+  return true;
+};
+const openImageTool = async (onChoose) => {
   if (!isEditMode || !canEdit() || !currentScreenObj || poseEditSession || !activeLayerEditable()) return;
-  setTool("select");
+  const request = ++imagePickerRequest;
+  imagePickerChoose = onChoose;
   imageToolList.textContent = "Loading images…";
   imageToolOverlay.classList.remove("is-hidden");
   imageToolOverlay.setAttribute("aria-hidden", "false");
@@ -35757,6 +35796,7 @@ const openImageTool = async () => {
     const response = await fetch("/api/img-files", { cache: "no-store" });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const data = await response.json();
+    if (request !== imagePickerRequest) return;
     imageToolList.textContent = "";
     const files = Array.isArray(data.files) ? data.files.filter(file => typeof file === "string" && file.trim()) : [];
     if (!files.length) imageToolList.textContent = "No images available. Add images through File Manager.";
@@ -35772,20 +35812,48 @@ const openImageTool = async () => {
       label.textContent = file;
       button.append(thumbnail, label);
       button.addEventListener("click", () => {
-        if (!isEditMode || !canEdit() || !currentScreenObj || poseEditSession || !activeLayerEditable()) return;
+        if (request !== imagePickerRequest || !isEditMode || !canEdit() || !currentScreenObj || poseEditSession || !activeLayerEditable()) return;
+        const choose = imagePickerChoose;
         closeImageTool();
-        pendingImageFile = file;
-        setTool("image");
+        choose?.(file);
       });
       imageToolList.appendChild(button);
     });
   } catch (error) {
-    imageToolList.textContent = `Could not load images: ${error.message}. Close and reopen to retry.`;
+    if (request === imagePickerRequest) imageToolList.textContent = `Could not load images: ${error.message}. Close and reopen to retry.`;
   }
 };
+const updateImageProperty = (patch, expected = null) => {
+  if (!isEditMode || !canEdit() || selectedIndices.length !== 1) return;
+  const obj = getActiveObjects()?.[selectedIndices[0]];
+  if (obj?.type !== "image" || (expected && obj !== expected) || !objectOnEditableLayer(obj)) return;
+  recordHistory();
+  Object.assign(obj, patch);
+  renderScreen();
+  syncEditorFromScreen();
+  setDirty(true);
+};
+function refreshImageProperties(obj) {
+  setInputValueSafe(document.getElementById("imageSource"), String(obj.src || ""));
+  for (const key of ["x", "y", "w", "h", "rotation"]) {
+    setInputValueSafe(document.getElementById(`image-${key}`), String(obj[key] ?? (["w", "h"].includes(key) ? 120 : 0)));
+  }
+  setInputValueSafe(document.getElementById("imageFit"), obj.preserveAspectRatio === "none" ? "none" : "xMidYMid meet");
+};
+for (const key of ["x", "y", "w", "h", "rotation"]) {
+  document.getElementById(`image-${key}`)?.addEventListener("change", event => {
+    const value = Number(event.target.value);
+    if (Number.isFinite(value) && (!["w", "h"].includes(key) || value > 0)) updateImageProperty({ [key]: value });
+  });
+}
+document.getElementById("imageFit")?.addEventListener("change", event => updateImageProperty({ preserveAspectRatio: event.target.value }));
+document.getElementById("imageChangeBtn")?.addEventListener("click", () => {
+  const obj = selectedIndices.length === 1 ? getActiveObjects()?.[selectedIndices[0]] : null;
+  if (obj?.type === "image") openImageTool(file => updateImageProperty({ src: file }, obj));
+});
 leftImageToolBtn?.addEventListener("click", () => {
-  if (currentTool === "image") setTool("select");
-  else openImageTool();
+  if (!isEditMode || !canEdit() || !currentScreenObj || !activeLayerEditable()) return;
+  setTool(currentTool === "image" ? "select" : "image");
 });
 imageToolCloseBtn?.addEventListener("click", closeImageTool);
 imageToolOverlay?.addEventListener("click", event => {
@@ -35794,7 +35862,6 @@ imageToolOverlay?.addEventListener("click", event => {
 window.addEventListener("keydown", event => {
   if (event.key !== "Escape") return;
   if (imageToolOverlay && !imageToolOverlay.classList.contains("is-hidden")) closeImageTool();
-  if (currentTool === "image") setTool("select");
 });
 
 if (leftTextToolBtn) {
@@ -36213,10 +36280,6 @@ if (hmiSvg) {
     const x = Math.round(localPoint.x);
     const y = Math.round(localPoint.y);
 
-    if (currentTool === "image") {
-      if (canEdit() && activeLayerEditable() && pendingImageFile && insertLibraryItemAt(`image:${pendingImageFile}`, point)) setTool("select");
-      return;
-    }
     if (currentTool !== "text") return;
     const nextText = {
       type: "text",
