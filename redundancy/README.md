@@ -154,9 +154,8 @@ Confirmation** on that action. Bind indicators/text to readiness, active server,
 and result tags. The successful write means **request accepted**, not that the
 switchover has already completed. Read the result tags for completion.
 
-The command requires an interactive login with **Write tags** and **Request
-redundancy switchover** (`redundancy.switchover`) permissions. Existing server
-managers with Write tags also qualify. A configured PLC write token alone cannot
+The command requires an interactive login with the existing **Write tags**
+permission, like other HMI operations. A configured PLC write token alone cannot
 request a switchover. Only the HTTP/HMI command path is writable; the corresponding
 OPC UA system node remains read-only, as do all other system tags.
 

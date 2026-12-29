@@ -3544,7 +3544,6 @@ static const std::vector<std::string> &all_permission_ids() {
         "scada.access",
         "hmi.edit_screens",
         "opcbridge.write_tags",
-        "redundancy.switchover",
         "opcua.read",
         "opcua.write",
         "opcbridge.edit_config",
@@ -17555,7 +17554,6 @@ const USERS_PERMISSION_DEFS = [
     { id: "scada.access", label: "Access SCADA portal and Overview" },
     { id: "hmi.edit_screens", label: "HMI screen editing" },
     { id: "opcbridge.write_tags", label: "Write tags" },
-    { id: "redundancy.switchover", label: "Request redundancy switchover" },
     { id: "opcua.read", label: "OPC UA read access" },
     { id: "opcua.write", label: "OPC UA write access" },
     { id: "opcbridge.edit_config", label: "Edit OPCBridge config" },
@@ -24873,9 +24871,8 @@ window.addEventListener("load", startAutoRefresh);
                     const auto commandName = body.value("name", std::string{});
                     if (commandConnection == "_system" && opcbridge::redundancyCommandWritable(commandName)) {
                         AdminSessionInfo session;
-                        if (!is_user_logged_in(req, session) || !session_has_permission(session, "opcbridge.write_tags") ||
-                            (!session_has_permission(session, "redundancy.switchover") && !session_has_permission(session, "suite.manage_server"))) {
-                            res.status = 403; res.set_content(json{{"ok", false}, {"error", "Sign in with Write tags and Request redundancy switchover permission."}}.dump(), "application/json"); return;
+                        if (!is_user_logged_in(req, session) || !session_has_permission(session, "opcbridge.write_tags")) {
+                            res.status = 403; res.set_content(json{{"ok", false}, {"error", "Sign in with Write tags permission."}}.dump(), "application/json"); return;
                         }
                         if (!redundancyIo.enabled() || !plc_io_authorized()) {
                             res.status = 409; res.set_content(json{{"ok", false}, {"error", "Only a confirmed active server can request a switchover."}}.dump(), "application/json"); return;

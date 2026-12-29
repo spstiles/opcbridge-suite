@@ -3586,7 +3586,11 @@ async function proxy(req, res, target, prefixName) {
         try {
           const parsed = JSON.parse(bodyBuf.toString('utf8') || '{}');
           if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-            if (!parsed.token && WRITE_TOKEN) parsed.token = WRITE_TOKEN;
+            // System commands must use the logged-in operator, never the proxy's service identity.
+            if (prefixName === 'opcbridge' && upstreamPathname === '/write' && parsed.connection_id === '_system') {
+              delete headers['X-Admin-Token'];
+              delete parsed.token;
+            } else if (!parsed.token && WRITE_TOKEN) parsed.token = WRITE_TOKEN;
             bodyBuf = Buffer.from(JSON.stringify(parsed));
             headers['Content-Type'] = 'application/json';
           }

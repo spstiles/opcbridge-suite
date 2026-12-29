@@ -1497,7 +1497,6 @@ function isMemoryTagConfig(tag) {
 const ROLE_PERMISSION_DEFS = [
   { id: 'scada.access', label: 'Access SCADA portal and Overview' },
   { id: 'hmi.edit_screens', label: 'Edit screens (HMI editor)' },
-  { id: 'redundancy.switchover', label: 'Request redundancy switchover' },
   { id: 'opcbridge.write_tags', label: 'Write tags (runtime)' },
   { id: 'opcua.read', label: 'OPC UA read access' },
   { id: 'opcua.write', label: 'OPC UA write access' },
@@ -28299,7 +28298,9 @@ async function writeLiveTag(connectionId, tagName, connectionName, instance) {
     const headers = instance ? { [LIVE_TAGS_INSTANCE_HEADER]: instance } : {};
     const result = await apiPostJson('/api/opcbridge/write', { connection_id: connectionId, name: tagName, value }, { headers });
     if (!result?.ok) throw new Error(result?.error || 'OPCBridge did not confirm the write.');
-    status.textContent = `Write successful for ${target}.`;
+    status.textContent = connectionId === '_system' && result.message
+      ? `${target}: ${result.message}`
+      : `Write successful for ${target}.`;
     void loadVisibleLiveTags().then(renderLiveTags).catch(() => {});
   } catch (err) {
     const detail = liveTagWriteError(err.message, connectionId, connectionName);

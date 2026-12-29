@@ -298,8 +298,8 @@ private:
         const auto permissions = user.value("permissions", Json::array());
         const auto has = [&](const std::string &permission) { return std::find(permissions.begin(), permissions.end(), Json(permission)) != permissions.end(); };
         if (!auth.value("user_logged_in", false) || user.value("username", "") == "service" ||
-            !has("opcbridge.write_tags") || (!has("redundancy.switchover") && !has("suite.manage_server")))
-            throw ServiceError(403, "Sign in with Write tags and Request redundancy switchover permission.");
+            !has("opcbridge.write_tags"))
+            throw ServiceError(403, "Sign in with Write tags permission.");
         const auto role = currentRole(etcd_);
         if (role.owner != member_) throw ServiceError(409, "Only the confirmed active server can request a switchover.");
         refreshSwitchResult(role);

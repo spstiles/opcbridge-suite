@@ -16,7 +16,7 @@ struct LocalApplication {
     std::map<std::string, std::string> images;
     std::string startup;
     Json mergeJobs = Json::object();
-    std::atomic<bool> failMergeInstall{false}, failMergeSeal{false}, allowSwitchover{true};
+    std::atomic<bool> failMergeInstall{false}, failMergeSeal{false}, allowWrites{true}, operatorOnly{false};
     Json mergeCatalog() const {
         Json files = Json::object();
         for (const auto &entry : screens) files["screens/" + entry.first] = sha256(entry.second);
@@ -49,8 +49,8 @@ struct LocalApplication {
         });
         server.Get("/auth/status", [&](const auto &request, auto &response) {
             const bool valid = request.get_header_value("Cookie") == "OPCBRIDGE_ADMIN_TOKEN=r1-" + std::string(64, 'b');
-            auto permissions = valid ? Json::array({"opcbridge.edit_config", "hmi.edit_screens", "opcbridge.write_tags"}) : Json::array();
-            if (valid && allowSwitchover) permissions.push_back("redundancy.switchover");
+            auto permissions = valid && !operatorOnly ? Json::array({"opcbridge.edit_config", "hmi.edit_screens"}) : Json::array();
+            if (valid && allowWrites) permissions.push_back("opcbridge.write_tags");
             jsonReply(response, {{"ok", true}, {"user_logged_in", valid}, {"user", {{"username", "admin"}, {"permissions", permissions}}}});
         });
         server.Post("/redundancy/workspace-prepare", [&](const auto &request, auto &response) {
@@ -291,9 +291,10 @@ int main()
         };
         roleStatus("peer1", "peer1"); roleStatus("peer2", "peer1");
         check(loopbackRequest(first->statusPort(), "POST", "/switchover-request", Json::object()).status == 403);
-        applicationA->allowSwitchover = false;
+        applicationA->operatorOnly = true;
+        applicationA->allowWrites = false;
         check(mergeCall("POST", "/switchover-request", Json::object()).status == 403);
-        applicationA->allowSwitchover = true;
+        applicationA->allowWrites = true;
         applicationB->set("Unsynced.screen", "must reject");
         const auto denied = mergeCall("POST", "/switchover-request", Json::object());
         check(denied.status == 409 && denied.body.at("error").get<std::string>().find("HMI") != std::string::npos);

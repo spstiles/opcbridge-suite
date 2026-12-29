@@ -33,6 +33,7 @@ test('permitting the snapshot does not open other workspace or arbitrary proxy p
 
 test('tag write proxy checks session permission before sending privileged writes', async () => {
   let authStatus;
+  let requestBody = { connection_id: 'lab', name: 'LabValue[0]', value: '42' };
   const responses = [];
   const writes = [];
   const responseHeaders = {};
@@ -49,7 +50,7 @@ test('tag write proxy checks session permission before sending privileged writes
       return authStatus;
     },
     sendJson: (_res, status) => responses.push(status),
-    readBody: async () => Buffer.from('{"connection_id":"lab","name":"LabValue[0]","value":"42"}'),
+    readBody: async () => Buffer.from(JSON.stringify(requestBody)),
     http: {
       request: (options) => ({
         on() {},
@@ -100,10 +101,18 @@ test('tag write proxy checks session permission before sending privileged writes
     connection_id: 'lab', name: 'LabValue[0]', value: '42', token: 'internal-write'
   });
 
+  requestBody = { connection_id: '_system', name: 'System/Redundancy/RequestSwitchover', value: '1', token: 'must-not-override-operator' };
+  await proxyCtx.proxy(req, res, target, 'opcbridge');
+  assert.equal(writes[1].options.headers.Cookie, 'session=test');
+  assert.equal(writes[1].options.headers['X-Admin-Token'], undefined);
+  assert.equal(writes[1].body.token, undefined);
+  assert.equal(writes[1].body.name, 'System/Redundancy/RequestSwitchover');
+  assert.equal(writes[1].body.value, '1');
+
   await proxyCtx.proxy({
     ...req, url: '/api/opcbridge/auth/login',
     headers: { ...req.headers, host: '192.0.2.50:3010', 'x-opcbridge-login-host': 'untrusted' }
   }, res, target, 'opcbridge');
-  assert.equal(writes[1].options.headers['X-OPCBridge-Login-Host'], '192.0.2.50:3010');
-  assert.equal(writes[1].options.headers['X-Admin-Token'], undefined);
+  assert.equal(writes[2].options.headers['X-OPCBridge-Login-Host'], '192.0.2.50:3010');
+  assert.equal(writes[2].options.headers['X-Admin-Token'], undefined);
 });
