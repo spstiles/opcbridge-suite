@@ -29125,6 +29125,29 @@ async function resumeRedundantWorkspaceSetup(address) {
   await openRedundantWorkspaceSetup();
 }
 
+function redundancyHealthIndicator(roleState) {
+  if (!roleState.configured) return null;
+  if (!roleState.status) return { severity: 'warn', text: 'Redundancy status unavailable' };
+  if (!roleState.status.quorum_ok) return { severity: 'bad', text: 'Redundancy compromised — quorum unconfirmed' };
+  if (!roleState.status.active_node) return { severity: 'bad', text: 'Redundancy compromised — no confirmed active server' };
+  const members = roleState.quorum_members;
+  const failed = Array.isArray(members) ? members.filter(member => member.healthy === false) : [];
+  if (failed.length) return { severity: 'warn', text: `Redundancy compromised — ${failed.map(member => member.hostname || (member.member === 'witness' ? 'Witness' : 'Server')).join(', ')} unavailable. Quorum remains confirmed.` };
+  if (roleState.standby_reachable === false) return { severity: 'warn', text: 'Redundancy compromised — other server unavailable' };
+  if (!Array.isArray(members) || members.length !== 3 || members.some(member => member.healthy !== true)) return { severity: 'warn', text: 'Redundancy protection unverified — member health unavailable' };
+  if (roleState.workspace === 'differs' || roleState.screen_sync === 'conflict') return { severity: 'warn', text: 'Redundancy compromised — peer configurations differ' };
+  return { severity: 'ok', text: 'Redundancy healthy — all three members available' };
+}
+
+function renderRedundancyHealth(roleState) {
+  const indicator = document.getElementById('overviewRedundancyHealth');
+  if (!indicator) return;
+  const health = redundancyHealthIndicator(roleState);
+  indicator.hidden = !health;
+  indicator.className = health ? `badge ${health.severity}` : '';
+  indicator.textContent = health?.text || '';
+}
+
 async function refreshRedundancyStatus() {
   const element = els.overviewRedundancyStatus;
   const cardStatus = els.configureRedundancyStatus;
@@ -29136,6 +29159,7 @@ async function refreshRedundancyStatus() {
         ? apiGet('/api/redundancy/enrollment', { timeoutMs: 6000 }).catch(() => null)
         : Promise.resolve(null)
     ]);
+    renderRedundancyHealth(roleState);
     const { configured, status, services, workspace, screen_sync, shared_address } = roleState;
     element.hidden = !configured;
     differences.hidden = !configured || !canAccessConfigureTab() ||
@@ -29209,6 +29233,7 @@ async function refreshRedundancyStatus() {
     if (active && accountAccessReady && canEditConfig()) void resumeRedundantWorkspaceSetup(sharedAddress);
   } catch {
     differences.hidden = true;
+    renderRedundancyHealth({ configured: !element.hidden, status: null });
     cardStatus.textContent = 'Redundancy status unavailable.';
     if (!element.hidden) element.textContent = 'Redundancy status unavailable.';
   }

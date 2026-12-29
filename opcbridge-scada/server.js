@@ -4344,6 +4344,8 @@ const server = http.createServer(async (req, res) => {
     let via_shared_address = null;
     let workspace = 'unknown';
     let screen_sync = 'unknown';
+    let quorum_members = null;
+    let standby_reachable = null;
     const services = {};
     try {
       const record = JSON.parse(await fs.promises.readFile('/run/opcbridge-redundancy-role/status.json', 'utf8'));
@@ -4359,11 +4361,15 @@ const server = http.createServer(async (req, res) => {
       }
     } catch {}
     if (configured) {
-      if (status?.quorum_ok && status.active_node) {
+      if (status) {
         try {
           const sync = await fetchUpstreamJson({ headers: {} }, { host: '127.0.0.1', port: 2382 },
             '/summary', { timeoutMs: 750 });
           const summary = sync.json;
+          if (sync.status === 200) {
+            quorum_members = summary?.quorum_members ?? null;
+            standby_reachable = summary?.standby_reachable ?? null;
+          }
           if (sync.status === 200 && summary?.quorum_ok && summary.active_node === status.active_node) {
             if (['matches', 'differs'].includes(summary.workspace_applied_state)) {
               workspace = summary.workspace_applied_state;
@@ -4389,7 +4395,7 @@ const server = http.createServer(async (req, res) => {
         }
       }
     }
-    sendJson(res, 200, { configured, shared_address, via_shared_address, status, services, workspace, screen_sync });
+    sendJson(res, 200, { configured, shared_address, via_shared_address, status, services, workspace, screen_sync, quorum_members, standby_reachable });
     return;
   }
 

@@ -67,6 +67,15 @@ void eventually(const std::function<bool()> &condition)
 
 int main()
 {
+    const Json healthHosts{{"peer1", "192.0.2.1"}, {"peer2", "192.0.2.2"}, {"witness", "192.0.2.3"}};
+    const auto partialHealth = quorumMemberHealth(healthHosts, {{"witness", "lmde3"}}, Json::array({
+        {{"endpoint", "https://192.0.2.1:2379"}, {"health", true}},
+        {{"endpoint", "https://192.0.2.3:2379"}, {"health", false}}}));
+    check(partialHealth[0]["healthy"] == true);
+    check(partialHealth[1]["healthy"].is_null());
+    check(partialHealth[2]["healthy"] == false && partialHealth[2]["hostname"] == "lmde3");
+    rejected([&] { quorumMemberHealth(healthHosts, Json::object(), Json::object()); });
+
     fs::path temporary;
     std::unique_ptr<PeerService> first, second;
     std::thread firstThread, secondThread, controlThread;

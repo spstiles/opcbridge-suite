@@ -102,7 +102,7 @@ test('internal account actions reject network requests and wrong local capabilit
 
 test('card refresh keeps Workspace merging unavailable until shared account verification completes', async () => {
   const app = fs.readFileSync(`${__dirname}/../public/app.js`, 'utf8');
-  const from = app.indexOf('async function refreshRedundancyStatus()');
+  const from = app.indexOf('function redundancyHealthIndicator(');
   const to = app.indexOf('\nfunction wireRedundancyAddressSetup()', from);
   for (const verified of [false, true]) {
     const els = Object.fromEntries(['overviewRedundancyStatus', 'configureRedundancyStatus',
@@ -110,7 +110,7 @@ test('card refresh keeps Workspace merging unavailable until shared account veri
       'configureRedundancyStart', 'configureRedundancyAddresses', 'configureRedundancyWitnessNote']
       .map(name => [name, { hidden: true }]));
     const context = vm.createContext({
-      els, canEditConfig: () => true, canAccessConfigureTab: () => true,
+      els, document: { getElementById: () => null }, canEditConfig: () => true, canAccessConfigureTab: () => true,
       apiGet: async route => route.endsWith('/enrollment')
         ? { enrolled: true, accounts: { shared_login_verified: verified } }
         : { configured: true, status: { quorum_ok: true, active_hostname: 'lmde1', detail: 'active' } }
@@ -279,7 +279,7 @@ test('activation offers shared SCADA and Workspace setup directly below its resu
 
 test('next-step actions appear only after confirmed activation and retain account prerequisites', async () => {
   const app = fs.readFileSync(`${__dirname}/../public/app.js`, 'utf8');
-  const from = app.indexOf('async function refreshRedundancyStatus()');
+  const from = app.indexOf('function redundancyHealthIndicator(');
   const to = app.indexOf('\nfunction wireRedundancyAddressSetup()', from);
   for (const [active, verified] of [[false, false], [true, false], [true, true]]) {
     const els = Object.fromEntries(['overviewRedundancyStatus', 'configureRedundancyStatus',
@@ -288,7 +288,7 @@ test('next-step actions appear only after confirmed activation and retain accoun
       'redundancyNextSteps', 'redundancySharedScadaLink', 'configureWorkspaceSetupNext']
       .map(name => [name, { hidden: true }]));
     const context = vm.createContext({
-      els, canEditConfig: () => true, canAccessConfigureTab: () => true,
+      els, document: { getElementById: () => null }, canEditConfig: () => true, canAccessConfigureTab: () => true,
       sharedScadaUrl: () => 'http://192.0.2.50:3010/', resumeRedundantWorkspaceSetup: async () => {},
       apiGet: async route => route.endsWith('/enrollment')
         ? { enrolled: true, accounts: { shared_login_verified: verified } }

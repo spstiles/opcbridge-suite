@@ -4,6 +4,18 @@
 #include <atomic>
 
 namespace opcbridge::redundancy {
+inline Json quorumMemberHealth(const Json &hosts, const Json &names, const Json &rows)
+{
+    if (!rows.is_array()) throw std::invalid_argument("Invalid member health response.");
+    Json health = Json::array();
+    for (const auto &host : hosts.items()) {
+        const auto endpoint = "https://" + host.value().get<std::string>() + ":2379";
+        Json healthy = nullptr;
+        for (const auto &row : rows) if (row.value("endpoint", "") == endpoint && row.contains("health") && row["health"].is_boolean()) healthy = row["health"];
+        health.push_back({{"member", host.key()}, {"hostname", names.value(host.key(), host.key() == "witness" ? std::string("Witness") : host.value().get<std::string>())}, {"healthy", healthy}});
+    }
+    return health;
+}
 class PeerService {
 public:
     PeerService(fs::path directory, fs::path controlSocket, int hmiPort = 3000, int corePort = 8080, std::function<Json()> records = {})
@@ -49,8 +61,9 @@ public:
         if (!remote_ || !local_) throw std::runtime_error("Peer service is not bound.");
         std::thread localThread([&] { local_->listen_after_bind(); });
         std::thread syncThread([&] { synchronize(); });
+        std::thread healthThread([&] { monitorMembers(); });
         remote_->listen_after_bind();
-        stop(); localThread.join(); syncThread.join();
+        stop(); localThread.join(); syncThread.join(); healthThread.join();
     }
     void stop()
     {
@@ -124,7 +137,9 @@ private:
     Json summary() const
     {
         std::lock_guard<std::mutex> lock(summaryMutex_);
-        return std::chrono::steady_clock::now() - sampled_ > std::chrono::seconds(15) ? makeSummary() : summary_;
+        auto result = std::chrono::steady_clock::now() - sampled_ > std::chrono::seconds(15) ? makeSummary() : summary_;
+        result["quorum_members"] = std::chrono::steady_clock::now() - membersSampled_ < std::chrono::seconds(25) ? memberHealth_ : Json(nullptr);
+        return result;
     }
     static std::string workspaceState(const Json &local, const Json &remote)
     {
@@ -287,6 +302,33 @@ private:
         catch (const std::exception &error) { jsonReply(response, {{"ok", false}, {"error", error.what()}}, 409); }
     }
 
+    void monitorMembers()
+    {
+        while (!stopping_) {
+            Json health = nullptr;
+            try {
+                std::string endpoints;
+                for (const auto &host : hosts_.items()) {
+                    if (!endpoints.empty()) endpoints += ",";
+                    endpoints += "https://" + host.value().get<std::string>() + ":2379";
+                }
+                const auto response = command({"etcdctl", "--endpoints=" + endpoints,
+                    "--cacert=" + (directory_ / "ca.crt").string(), "--cert=" + (directory_ / "member.crt").string(),
+                    "--key=" + (directory_ / "member.key").string(), "--dial-timeout=1s", "--command-timeout=2s",
+                    "--write-out=json", "endpoint", "health"}, {}, {}, std::chrono::seconds(8));
+                // etcdctl returns a failure exit code when one member is down; retain its per-endpoint results.
+                const auto rows = Json::parse(response.output);
+                Json names = Json::object();
+                try { names = readJson("/etc/opcbridge-quorum/member-names.json"); } catch (const std::exception &) {}
+                health = quorumMemberHealth(hosts_, names, rows);
+            } catch (const std::exception &) {}
+            {
+                std::lock_guard<std::mutex> lock(summaryMutex_);
+                memberHealth_ = health; membersSampled_ = std::chrono::steady_clock::now();
+            }
+            for (int i = 0; i < 100 && !stopping_; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+    }
     void synchronize()
     {
         std::int64_t lastSync = 0;
@@ -336,7 +378,8 @@ private:
     int hmiPort_, corePort_;
     int remotePort_ = -1, statusPort_ = -1, peerPort_ = 2381;
     std::string member_, other_, cluster_;
-    Json hosts_, revisions_ = Json::object(), summary_;
+    Json hosts_, revisions_ = Json::object(), summary_, memberHealth_ = nullptr;
+    std::chrono::steady_clock::time_point membersSampled_{};
     mutable std::mutex revisionsMutex_, summaryMutex_, lifecycleMutex_;
     std::chrono::steady_clock::time_point sampled_ = std::chrono::steady_clock::now();
     std::atomic<bool> stopping_{false};
