@@ -7,6 +7,7 @@ Goals:
 - Talk to opcbridge and optional modules only via their public APIs.
 */
 
+const { editAccess, editError } = require('./redundancy-edit-access');
 const http = require('http');
 const https = require('https');
 const net = require('net');
@@ -3603,6 +3604,20 @@ async function proxy(req, res, target, prefixName) {
     headers['Content-Length'] = String(bodyBuf.length);
   }
 
+  if (prefixName === 'opcbridge' && !['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
+    const access = editAccess(req);
+    let workspaceMutation = /^\/(?:workspace|reload)(?:\/|$)/.test(upstreamPathname) ||
+      /^\/config\/(?:tags|connections|bundle)(?:\/|$)/.test(upstreamPathname);
+    if (/^\/config\/(?:file|delete|rename)(?:\/|$)/.test(upstreamPathname)) {
+      try {
+        const body = JSON.parse(bodyBuf?.toString('utf8') || '{}');
+        workspaceMutation ||= [body.path, body.from, body.to, body.source, body.destination, url.searchParams.get('path')].some(value =>
+          /^(?:connections|tags)\//.test(path.posix.normalize(String(value || '').replace(/\\/g, '/'))));
+      } catch { workspaceMutation = true; }
+    }
+    if (!access.allowed && workspaceMutation) { sendJson(res, 403, editError(access)); return; }
+  }
+
   const opts = {
     host,
     port,
@@ -3664,6 +3679,12 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (!requireUiAuth(req, res)) return;
+  const sharedEditAccess = editAccess(req);
+  if (!sharedEditAccess.allowed && req.method !== 'GET' && req.method !== 'HEAD' &&
+      /^\/api\/redundancy\/workspace-(?:apply|prepare|save-apply)$/.test(url.pathname)) {
+    sendJson(res, 403, editError(sharedEditAccess)); return;
+  }
+
 
   async function requireViewLogsPerm() {
     let status = null;
@@ -4425,13 +4446,14 @@ const server = http.createServer(async (req, res) => {
         }
       }
     }
-    sendJson(res, 200, { configured, shared_address, via_shared_address, status, services, workspace, screen_sync, quorum_members, standby_reachable });
+    sendJson(res, 200, { edit_access: editAccess(req), configured, shared_address, via_shared_address, status, services, workspace, screen_sync, quorum_members, standby_reachable });
     return;
   }
 
   if (url.pathname === '/api/config') {
     sendJson(res, 200, {
       ok: true,
+      edit_access: editAccess(req),
       service: 'opcbridge-scada',
       suite_version: SUITE_VERSION,
       component_version: COMPONENT_VERSION,

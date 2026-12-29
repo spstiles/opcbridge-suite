@@ -67,6 +67,7 @@ const leftCircleDiameterBtn = document.getElementById("leftCircleDiameterBtn");
 const leftCircleCenterBtn = document.getElementById("leftCircleCenterBtn");
 const leftEllipseToolBtn = document.getElementById("leftEllipseToolBtn");
 const leftArcToolBtn = document.getElementById("leftArcToolBtn");
+let redundancyEditAccess = null;
 const leftImageToolBtn = document.getElementById("leftImageToolBtn");
 const leftTextToolBtn = document.getElementById("leftTextToolBtn");
 const leftButtonToolBtn = document.getElementById("leftButtonToolBtn");
@@ -3034,15 +3035,15 @@ const updateScreenFileFooterButtons = () => {
     );
   if (screenFileDownloadBtn) screenFileDownloadBtn.disabled = !canDownload;
   const canOpen = !multiple && isScreens && screenFileSelected?.kind === "file" && Boolean(screenFileSelected?.path);
-  const canManageFile = screenFileSelected?.kind === "file";
+  const canManageFile = screenFileSelected?.kind === "file" && redundancyEditAccess?.allowed !== false;
   if (screenFilePrimaryBtn) screenFilePrimaryBtn.disabled = screenFileMode !== "saveAs" ? !canOpen : !isScreens;
   if (screenFileOpenBtn) screenFileOpenBtn.disabled = !canOpen;
-  if (screenFileUploadBtn) screenFileUploadBtn.disabled = screenFileMode !== "manager";
+  if (screenFileUploadBtn) screenFileUploadBtn.disabled = screenFileMode !== "manager" || redundancyEditAccess?.allowed === false;
   if (screenFileRenameBtn) screenFileRenameBtn.disabled = multiple || !canManageFile;
   if (screenFileDuplicateBtn) screenFileDuplicateBtn.disabled = multiple || !canManageFile;
   if (screenFileDeleteBtn) screenFileDeleteBtn.disabled = !canManageFile;
-  if (screenFileNewBtn) screenFileNewBtn.disabled = !isScreens;
-  if (screenFileNewFolderBtn) screenFileNewFolderBtn.disabled = !isScreens;
+  if (screenFileNewBtn) screenFileNewBtn.disabled = !isScreens || redundancyEditAccess?.allowed === false;
+  if (screenFileNewFolderBtn) screenFileNewFolderBtn.disabled = !isScreens || redundancyEditAccess?.allowed === false;
   if (screenFileBackBtn) screenFileBackBtn.disabled = !(screenFileHistoryIndex > 0);
   if (screenFileForwardBtn) screenFileForwardBtn.disabled = !(screenFileHistoryIndex >= 0 && screenFileHistoryIndex < screenFileHistory.length - 1);
   if (screenFileUpBtn) screenFileUpBtn.disabled = !isScreens || !normalizeDirForUi(screenFileDir);
@@ -6520,7 +6521,7 @@ const hasPerm = (permId) => {
 const canWrite = () => hasPerm("opcbridge.write_tags");
 // Keep an existing edit session available to protect unsaved work, but cached
 // permissions alone must never authorize entering a new edit session.
-const canEdit = () => hasPerm("hmi.edit_screens") && (isEditMode || hasServerAuthSession());
+const canEdit = () => redundancyEditAccess?.allowed !== false && hasPerm("hmi.edit_screens") && (isEditMode || hasServerAuthSession());
 const canAdmin = () => hasPerm("auth.manage_users");
 const hasServerAuthSession = () => Boolean(authSession && authSession.serverValid !== false);
 
@@ -14330,7 +14331,9 @@ const loadClientConfig = async () => {
     const response = await fetch("/api/config", { cache: "no-store" });
     observeHmiServerInstance(response);
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const { config: parsed } = await response.json();
+    const { config: parsed, edit_access } = await response.json();
+    redundancyEditAccess = edit_access || null;
+    if (redundancyEditAccess?.allowed === false && isEditMode) setMode(false);
     if (parsed?.opcbridge) {
       opcbridgeConfig = {
         ...opcbridgeConfig,
@@ -22190,6 +22193,10 @@ function bindScreenManager() {
     });
   }
 
+  document.getElementById("screenFileCloseBtn")?.addEventListener("click", () => {
+    hideScreenFileDialog();
+  });
+
   // Close screen manager dialog when clicking outside
   if (openFileOverlay) {
     openFileOverlay.addEventListener("click", (e) => {
@@ -22203,6 +22210,10 @@ function bindScreenManager() {
 const setMode = (next) => {
   const transitionRevision = ++modeTransitionRevision;
   if (isTouchRuntimeEndpoint) next = false;
+  if (next && redundancyEditAccess?.allowed === false) {
+    if (editorStatus) editorStatus.textContent = `Edit screens through the shared IP ${redundancyEditAccess.shared_address || "(unavailable)"}.`;
+    return;
+  }
   if (next && !isEditMode && !canEdit()) {
     pendingEditModeAfterLogin = true;
     openAuth();

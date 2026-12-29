@@ -1624,7 +1624,7 @@ function canAccessLogsTab() {
 }
 
 function canAccessWorkspaceTab() {
-  return hasPerm('opcbridge.edit_config');
+  return hasPerm('opcbridge.edit_config') && state.redundancyEditAccess?.allowed !== false;
 }
 
 function canAccessAlarmsEventsTab() {
@@ -15950,7 +15950,12 @@ function refreshApiQuickRef() {
 
 function refreshTopLinks() {
   const opcUrl = opcbridgeUrlFromForm();
-  const hmiUrl = hmiUrlFromForm();
+  let hmiUrl = hmiUrlFromForm();
+  if (state.redundancyEditAccess?.enabled && state.redundancyEditAccess.shared_address) {
+    const shared = new URL(hmiUrl);
+    shared.hostname = state.redundancyEditAccess.shared_address;
+    hmiUrl = shared.origin;
+  }
   if (els.topLinkOpcbridge) {
     els.topLinkOpcbridge.href = `${opcUrl}/`;
     els.topLinkOpcbridge.title = `${opcUrl}/`;
@@ -29163,6 +29168,9 @@ async function refreshRedundancyStatus() {
         ? apiGet('/api/redundancy/enrollment', { timeoutMs: 6000 }).catch(() => null)
         : Promise.resolve(null)
     ]);
+    state.redundancyEditAccess = roleState.edit_access;
+    updateWorkspaceTabVisibility();
+    refreshTopLinks();
     renderRedundancyHealth(roleState);
     const { configured, status, services, workspace, screen_sync, shared_address } = roleState;
     element.hidden = !configured;
@@ -29739,6 +29747,8 @@ async function refreshVisible() {
 async function loadBootstrapConfig() {
   const cfg = await apiGet('/api/config');
   state.cfg = cfg?.config;
+  state.redundancyEditAccess = cfg?.edit_access;
+  updateWorkspaceTabVisibility();
   state.auth = cfg?.auth;
   state.versions = {
     suite_version: String(cfg?.suite_version || ''),

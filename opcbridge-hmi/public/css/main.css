@@ -3979,6 +3979,13 @@ body.runtime-mode #editor-pane {
   max-width: 110px;
 }
 
+.prop-row #imageSource {
+  width: 100%;
+  max-width: none;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
 .prop-row input.automation-tag-input[type="text"] {
   width: 100%;
   max-width: none;

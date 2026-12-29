@@ -1,3 +1,4 @@
+const { editAccess, editError } = require('./redundancy-edit-access');
 const express = require("express");
 const path = require("path");
 const fs = require("fs");
@@ -372,6 +373,14 @@ const createApp = () => {
   });
   app.use("/api/redundancy-merge", hmiMerge.router);
   app.use(hmiMerge.guard);
+  app.use((req, res, next) => {
+    if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method) &&
+        /^\/api\/(?:screens|img-files|svg-files)(?:\/|$)/.test(req.path)) {
+      const access = editAccess(req);
+      if (!access.allowed) return res.status(403).json(editError(access));
+    }
+    next();
+  });
   app.use(express.json({ limit: `${JSON_BODY_LIMIT_MB}mb` }));
   app.use((req, res, next) => {
     res.setHeader("X-OPCBRIDGE-HMI-Instance", instanceId);
@@ -594,7 +603,7 @@ const createApp = () => {
   app.get("/api/config", async (req, res) => {
     try {
       const { raw, config } = await readConfig();
-      res.json({ raw, config });
+      res.json({ raw, config, edit_access: editAccess(req) });
     } catch (error) {
       res.status(500).json({ error: String(error) });
     }
@@ -607,6 +616,10 @@ const createApp = () => {
         return res.status(400).json({ error: "Body must include { config: object }." });
       }
       const { config: current } = await readConfig();
+      if (incoming.hmi && incoming.hmi.defaultScreen !== undefined && incoming.hmi.defaultScreen !== current.hmi?.defaultScreen) {
+        const access = editAccess(req);
+        if (!access.allowed) return res.status(403).json(editError(access));
+      }
       const next = {
         ...current,
         ...incoming,

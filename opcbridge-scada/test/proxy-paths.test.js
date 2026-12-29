@@ -41,6 +41,8 @@ test('tag write proxy checks session permission before sending privileged writes
   const proxyCtx = vm.createContext({
     URL,
     Buffer,
+    editAccess: () => ({ allowed: true }),
+
     crypto: { randomUUID: () => "current-node" },
     ADMIN_TOKEN: 'internal-admin',
     WRITE_TOKEN: 'internal-write',
@@ -115,4 +117,28 @@ test('tag write proxy checks session permission before sending privileged writes
   }, res, target, 'opcbridge');
   assert.equal(writes[2].options.headers['X-OPCBridge-Login-Host'], '192.0.2.50:3010');
   assert.equal(writes[2].options.headers['X-Admin-Token'], undefined);
+});
+
+test('direct-address Workspace mutations are rejected while local alarm settings still proxy', async () => {
+  let body = {}; const results = []; const forwarded = [];
+  const context = vm.createContext({ URL, Buffer, path: require('node:path'), crypto: { randomUUID: () => 'test' },
+    ADMIN_TOKEN: '', WRITE_TOKEN: '', editAccess: () => ({ allowed: false, shared_address: '192.168.217.140' }),
+    editError: require('../redundancy-edit-access').editError,
+    readBody: async () => Buffer.from(JSON.stringify(body)), sendJson: (_res, status) => results.push(status),
+    http: { request: options => ({ on() {}, end() { forwarded.push(options.path); } }) }
+  });
+  vm.runInContext(source.slice(start, source.indexOf('const server = http.createServer', start)), context);
+  const target = { scheme: 'http', host: 'localhost', port: 8080 };
+  for (const endpoint of ['/config/tags', '/config/tags/import_csv', '/config/bundle', '/reload']) {
+    await context.proxy({ url: '/api/opcbridge' + endpoint, method: 'POST', headers: {} }, {}, target, 'opcbridge');
+  }
+  for (const file of ['connections/test.json', 'tags/test.json', './tags/test.json', 'unused/../connections/test.json']) {
+    body = { path: file };
+    await context.proxy({ url: '/api/opcbridge/config/file', method: 'POST', headers: {} }, {}, target, 'opcbridge');
+  }
+  assert.equal(results.length, 8); assert.ok(results.every(status => status === 403));
+  assert.equal(forwarded.length, 0);
+  body = { path: 'alarms.json', content: '{}' };
+  await context.proxy({ url: '/api/opcbridge/config/file', method: 'POST', headers: {} }, {}, target, 'opcbridge');
+  assert.deepEqual(forwarded, ['/config/file']);
 });

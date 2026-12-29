@@ -19,6 +19,7 @@ function harness() {
   let details = Promise.resolve({});
   const state = { connFiles: [{ path: 'test.json' }], connObjCache: new Map(), workspaceConfigLoaded: false };
   const context = vm.createContext({
+    workspaceSaveScope: async () => "local",
     state, window: { setTimeout }, document: { getElementById: id => elements[id] },
     els: { statusLine: {} }, workspaceIsDirty: () => dirty,
     loadConnectionsList: async () => { calls.connections++; },
