@@ -124,8 +124,8 @@ Original screens and the prior HMI configuration remain under
 `<HMI files root>/.redundancy-merge/<operation>/`; original images remain in the
 hidden `.img.before-<operation>` sibling of the HMI image directory. These recovery
 copies are intentionally retained. Cancelled staging data is removed. The initial
-merge includes images and startup selection; ongoing automatic synchronization
-continues to cover screen files, as before.
+merge includes images and startup selection. Ongoing automatic synchronization
+also covers those resources and settings, as described below.
 
 ### HMI status and planned switchover
 
@@ -172,3 +172,42 @@ Readiness is cached for status displays and refreshed on a command. It confirms
 configuration and service readiness, not PLC connectivity from the standby;
 that can only be established when the standby becomes active and polls. This
 feature does not change the existing unplanned-failover lease or recovery timing.
+
+Core upgrades activate the new role-controller and session-broker executables by
+restarting those services if they are already running. Standalone installations,
+stopped redundancy services and `--no-start` are preserved. Update the standby
+before the active server. Planned-switch readiness requires both controllers to
+advertise support for the handoff protocol; an older running controller is
+reported as an update that has not been activated, rather than accepting a
+request it cannot acknowledge.
+
+
+### Ongoing HMI synchronization
+
+After setup, saved screen files, uploaded/edited image resources (including SVGs),
+and the startup screen selection follow the confirmed active server. Screen and
+image deletions are tracked, including across restart and failover. Other HMI
+configuration, such as each server's OPCBridge address, remains local.
+
+New or changed resources are copied before screens that use them; startup
+selection follows the screen copies. Obsolete files are deleted last. A standby
+startup selection that was changed independently is retained, and its selected
+screen is not automatically deleted underneath it. Conflicts require review
+through **Set up redundant HMI screens** or matching the intended contents on
+both peers. The existing `ScreenSyncState` and `LastSyncTimeMs` tags now cover the
+whole synchronized HMI collection. SCADA Health uses the same aggregate status.
+
+The HMI stores the last confirmed hashes, startup value and deletion tombstones in
+`<HMI files root>/.redundancy-sync.json`. A small journal in this file recovers
+interrupted file changes before the next comparison. Existing native screen hash
+history is imported once and its retired cache file is removed. The installer
+preserves the new history. Do not delete it to resolve a conflict; use the setup
+merge to make an explicit choice instead.
+
+Before each mutation the HMI verifies the current active-role revision with the
+local native peer service. Files changed by an independent standby edit are kept;
+normal editor saves finish before a sync reads or changes their files. A changing
+source is retried as pending synchronization. If authority is lost, no new
+mutations are admitted. Unchanged file hashes are cached by file identity, size,
+and high-resolution modification/change timestamps; file contents are not cached.
+The existing 40 MB per-file transfer limit still applies.

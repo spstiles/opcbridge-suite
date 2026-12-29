@@ -75,9 +75,12 @@ int main() {
             }
         }
         const std::int64_t now = 100000;
-        const auto snapshot = [&](const std::string &member) { return Json{{"role", {{"member", member}, {"updated_ms", now}, {"quorum_ok", true}, {"active_node", "peer1"}, {"detail", member == "peer1" ? "Active" : "Standby"}}}, {"workspace", {{"digest", std::string(64, 'a')}, {"ready_for_takeover", true}}}, {"hmi_revision", std::string(64, 'b')}}; };
+        const auto snapshot = [&](const std::string &member) { return Json{{"role", {{"member", member}, {"updated_ms", now}, {"quorum_ok", true}, {"switchover_protocol", 1}, {"active_node", "peer1"}, {"detail", member == "peer1" ? "Active" : "Standby"}}}, {"workspace", {{"digest", std::string(64, 'a')}, {"ready_for_takeover", true}}}, {"hmi_revision", std::string(64, 'b')}}; };
         const auto first = snapshot("peer1"); auto second = snapshot("peer2");
         check(sr::standbyReadinessReason(first, second, "peer1", now, false, false).empty());
+        second["role"].erase("switchover_protocol");
+        check(sr::standbyReadinessReason(first, second, "peer1", now, false, false).find("role controller update") != std::string::npos);
+        second = snapshot("peer2");
         second["hmi_revision"] = std::string(64, 'c'); check(!sr::standbyReadinessReason(first, second, "peer1", now, false, false).empty()); second = snapshot("peer2");
         second["workspace"]["ready_for_takeover"] = false; check(!sr::standbyReadinessReason(first, second, "peer1", now, false, false).empty()); second = snapshot("peer2");
         check(!sr::standbyReadinessReason(first, second, "peer1", now, true, false).empty());

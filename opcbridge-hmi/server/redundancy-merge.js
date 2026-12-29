@@ -10,7 +10,7 @@ const digestPattern = /^[a-f0-9]{64}$/;
 const safePath = value => typeof value === 'string' && value.length <= 1024 &&
   !value.includes('\\') && value.split('/').every(part => part && part !== '.' && part !== '..' && !part.startsWith('.') && !/[\x00-\x1f:]/.test(part));
 const revision = manifest => hash(JSON.stringify([Object.entries(manifest.files).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0), manifest.startup]));
-function createHmiMerge({ root, images, configPath, configExamplePath, tokenPath = '/run/opcbridge-enrollment/accounts-token' }) {
+function createHmiMerge({ root, images, configPath, configExamplePath, tokenPath = '/run/opcbridge-enrollment/accounts-token', verifySyncAuthority, syncAuthorityPort = 2382 }) {
   const directory = path.join(root, '.redundancy-merge');
   const activePath = path.join(directory, 'active.json');
   const roots = { screens: path.join(root, 'screens'), images };
@@ -44,8 +44,17 @@ function createHmiMerge({ root, images, configPath, configExamplePath, tokenPath
   const checkedRoot = dir => {
     if (fs.existsSync(dir) && (!fs.lstatSync(dir).isDirectory() || fs.lstatSync(dir).isSymbolicLink())) throw Error('HMI storage contains a linked directory.');
   };
+  const digestCache = new Map();
+  const digestFile = file => {
+    const stat = fs.statSync(file, { bigint: true });
+    if (stat.size > BigInt(MAX_FILE)) throw Error(`File exceeds the 40 MB HMI synchronization limit: ${path.basename(file)}`);
+    const identity = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+    if (digestCache.get(file)?.identity === identity) return digestCache.get(file).digest;
+    const digest = hash(fs.readFileSync(file)); digestCache.set(file, { identity, digest }); return digest;
+  };
   const inventory = () => {
     const files = {};
+    const seen = new Set();
     for (const [kind, base] of Object.entries(roots)) {
       checkedRoot(base);
       const walk = (dir, prefix = '') => {
@@ -60,12 +69,13 @@ function createHmiMerge({ root, images, configPath, configExamplePath, tokenPath
             if (kind === 'screens' && !/\.(screen|jsonc)$/i.test(rel)) throw Error(`Unsupported file in screen storage: ${rel}`);
             const size = fs.statSync(file).size;
             if (size > MAX_FILE) throw Error(`File exceeds the 40 MB HMI merge limit: ${rel}`);
-            files[`${kind}/${rel}`] = hash(fs.readFileSync(file));
+            files[`${kind}/${rel}`] = digestFile(file); seen.add(file);
           } else throw Error('HMI storage contains an unsupported file.');
         }
       };
       walk(base);
     }
+    for (const key of digestCache.keys()) if (!seen.has(key)) digestCache.delete(key);
     const manifest = { files, startup: String(config().hmi?.defaultScreen || '') };
     return { ...manifest, revision: revision(manifest) };
   };
@@ -79,6 +89,141 @@ function createHmiMerge({ root, images, configPath, configExamplePath, tokenPath
     }
     if (manifest.startup && !Object.keys(manifest.files).some(key => key.startsWith('screens/') &&
       key.slice(8).replace(/\.(screen|jsonc)$/i, '') === manifest.startup.replace(/\.(screen|jsonc)$/i, ''))) throw Error('Choose a startup screen included in the result.');
+  };
+  const syncError = (message, code) => Object.assign(Error(message), { code });
+  const statePath = path.join(root, '.redundancy-sync.json');
+  const validateKey = key => {
+    if (typeof key !== 'string') throw Error('Invalid HMI file path.');
+    const [kind, ...parts] = key.split('/');
+    if (!Object.hasOwn(roots, kind) || !safePath(parts.join('/')) || (kind === 'screens' && !/\.(screen|jsonc)$/i.test(key))) throw Error('Invalid HMI file path.');
+    return { kind, parts };
+  };
+  const targetFile = key => {
+    const { kind, parts } = validateKey(key);
+    let file = roots[kind]; checkedRoot(file);
+    for (const part of parts) {
+      file = path.join(file, part);
+      if (fs.existsSync(file) && fs.lstatSync(file).isSymbolicLink()) throw Error('Linked HMI paths cannot be synchronized.');
+    }
+    return file;
+  };
+  const localDigest = key => {
+    const file = targetFile(key);
+    if (!fs.existsSync(file)) return null;
+    if (!fs.statSync(file).isFile()) throw Error('The HMI path is not a file.');
+    return digestFile(file);
+  };
+  const saveState = state => atomic(statePath, JSON.stringify(state));
+  const loadState = () => {
+    const state = fs.existsSync(statePath) ? read(statePath) : { files: {}, startup_known: false, startup: '' };
+    if (!state || !state.files || Array.isArray(state.files) || typeof state.files !== 'object' || typeof state.startup_known !== 'boolean' || typeof state.startup !== 'string') throw Error('HMI synchronization history is invalid.');
+    for (const [key, digest] of Object.entries(state.files)) {
+      validateKey(key);
+      if (digest !== null && (typeof digest !== 'string' || !digestPattern.test(digest))) throw Error('HMI synchronization history is invalid.');
+    }
+    if (state.pending) {
+      const pending = state.pending;
+      const actual = pending.kind === 'startup' ? String(config().hmi?.defaultScreen || '') : localDigest(pending.path);
+      if (actual === pending.desired) {
+        if (pending.kind === 'startup') { state.startup_known = true; state.startup = pending.desired; }
+        else state.files[pending.path] = pending.desired;
+      }
+      // If the mutation did not finish, keep the old baseline. If somebody edited
+      // the file during recovery, the next comparison retains it as a conflict.
+      delete state.pending; saveState(state);
+    }
+    return state;
+  };
+  const authorizeSync = async (body, allowActive = false) => {
+    const epoch = body.epoch;
+    if (!epoch || !['peer1', 'peer2'].includes(epoch.active_node) || !Number.isSafeInteger(epoch.revision) || epoch.revision <= 0) throw Error('Invalid HMI synchronization authority.');
+    if (verifySyncAuthority) { if (await verifySyncAuthority(epoch, allowActive) !== true) throw Error('HMI synchronization authority is unavailable.'); }
+    else {
+      const token = fs.readFileSync(tokenPath, 'utf8').trim();
+      const response = await fetch(`http://127.0.0.1:${syncAuthorityPort}/hmi-sync-authority`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json', 'X-OPCBridge-Redundancy-Token': token },
+        body: JSON.stringify({ ...epoch, allow_active: allowActive }), signal: AbortSignal.timeout(3000)
+      });
+      if (!response.ok || !(await response.json()).ok) throw Error('HMI synchronization authority changed or quorum is unavailable.');
+    }
+    if (active() || writes) throw syncError('Wait for HMI edits or setup merging to finish before synchronizing.', 'hmi_busy');
+  };
+  const syncDecision = (known, baseline, local, desired, startup = false) => {
+    if (local === desired) return 'match';
+    if ((known && local === baseline) || (!known && (startup ? local === '' : local === null) && desired !== null)) return 'copy';
+    return 'conflict';
+  };
+  const syncCatalog = () => {
+    if (active() || writes) throw syncError('Wait for saved HMI changes or setup merging to finish.', 'hmi_busy');
+    const state = loadState();
+    return { ...inventory(), sync_base: { files: state.files, startup_known: state.startup_known, startup: state.startup } };
+  };
+  const syncFile = async body => {
+    validateKey(body.path);
+    for (const digest of [body.expected, body.digest]) if (digest !== null && (typeof digest !== 'string' || !digestPattern.test(digest))) throw Error('Invalid HMI synchronization revision.');
+    let data;
+    if (body.digest !== null) {
+      if (typeof body.data !== 'string' || body.data.length > Math.ceil(MAX_FILE / 3) * 4) throw Error('HMI file exceeds the synchronization limit.');
+      data = Buffer.from(body.data, 'base64');
+      if (data.toString('base64') !== body.data || hash(data) !== body.digest) throw Error('HMI file content does not match its revision.');
+    }
+    await authorizeSync(body);
+    const state = loadState(), actual = localDigest(body.path);
+    if (actual !== body.expected) throw syncError('The standby HMI file changed during synchronization.', 'concurrent_edit');
+    const decision = syncDecision(Object.hasOwn(state.files, body.path), state.files[body.path], actual, body.digest);
+    if (decision === 'conflict') return { state: 'conflict' };
+    if (body.digest === null && body.path.startsWith('screens/')) {
+      const selected = String(config().hmi?.defaultScreen || '').replace(/\.(screen|jsonc)$/i, '');
+      if (selected && body.path.slice(8).replace(/\.(screen|jsonc)$/i, '') === selected) return { state: 'conflict' };
+    }
+    if (decision === 'copy') {
+      state.pending = { kind: 'file', path: body.path, desired: body.digest }; saveState(state);
+      const file = targetFile(body.path);
+      if (body.digest === null) { fs.unlinkSync(file); syncDir(path.dirname(file)); digestCache.delete(file); }
+      else atomic(file, data);
+    }
+    if (state.files[body.path] !== body.digest || !Object.hasOwn(state.files, body.path) || state.pending) {
+      state.files[body.path] = body.digest; delete state.pending; saveState(state);
+    }
+    return { state: 'synced' };
+  };
+  const syncStartup = async body => {
+    if (typeof body.startup !== 'string' || typeof body.expected !== 'string') throw Error('Invalid startup screen selection.');
+    await authorizeSync(body);
+    const state = loadState(), next = config(), actual = String(next.hmi?.defaultScreen || '');
+    if (actual !== body.expected) throw syncError('The standby startup screen changed during synchronization.', 'concurrent_edit');
+    if (syncDecision(state.startup_known, state.startup, actual, body.startup, true) === 'conflict') return { state: 'conflict' };
+    validateManifest({ files: inventory().files, startup: body.startup });
+    if (actual !== body.startup) {
+      state.pending = { kind: 'startup', desired: body.startup }; saveState(state);
+      next.hmi = { ...next.hmi, defaultScreen: body.startup }; atomic(configPath, JSON.stringify(next, null, 2) + '\n');
+    }
+    if (!state.startup_known || state.startup !== body.startup || state.pending) {
+      state.startup_known = true; state.startup = body.startup; delete state.pending; saveState(state);
+    }
+    return { state: 'synced' };
+  };
+  const syncImport = async body => {
+    if (!body.files || Array.isArray(body.files) || typeof body.files !== 'object') throw Error('Invalid legacy synchronization history.');
+    for (const [key, digest] of Object.entries(body.files)) { validateKey(key); if (typeof digest !== 'string' || !digestPattern.test(digest)) throw Error('Invalid legacy synchronization revision.'); }
+    await authorizeSync(body, true);
+    const state = loadState(); let changed = false;
+    for (const [key, digest] of Object.entries(body.files)) if (!Object.hasOwn(state.files, key)) { state.files[key] = digest; changed = true; }
+    if (changed) saveState(state);
+    return { state: 'synced' };
+  };
+  const syncAck = async body => {
+    await authorizeSync(body, true);
+    const current = inventory();
+    if (current.revision !== body.revision) throw syncError('The HMI collection changed before synchronization could be confirmed.', 'concurrent_edit');
+    const state = loadState();
+    let changed = !state.startup_known || state.startup !== current.startup;
+    for (const key of new Set([...Object.keys(state.files), ...Object.keys(current.files)])) {
+      const desired = current.files[key] ?? null;
+      if (!Object.hasOwn(state.files, key) || state.files[key] !== desired) { state.files[key] = desired; changed = true; }
+    }
+    if (changed) { state.startup_known = true; state.startup = current.startup; saveState(state); }
+    return { state: 'synced' };
   };
   const saveJob = (id, job) => atomic(path.join(jobDir(id), 'job.json'), JSON.stringify(job));
   const loadJob = id => read(path.join(jobDir(id), 'job.json'));
@@ -187,6 +332,7 @@ function createHmiMerge({ root, images, configPath, configExamplePath, tokenPath
     if (!active()) return { ok: true };
     const job = requireJob(id);
     if (!['verified', 'complete'].includes(job.phase)) throw Error('HMI merge has not been verified on this server.');
+    saveState({ files: { ...job.manifest.files }, startup_known: true, startup: job.manifest.startup });
     job.phase = 'complete'; saveJob(id, job);
     fs.rmSync(activePath); syncDir(directory); return { ok: true };
   };
@@ -200,9 +346,11 @@ function createHmiMerge({ root, images, configPath, configExamplePath, tokenPath
     next();
   });
   router.use(express.json({ limit: '56mb' }));
-  router.get('/catalog', (_req, res) => { try { res.json(inventory()); } catch (error) { res.status(409).json({ error: error.message }); } });
+  router.get('/sync-catalog', (_req, res) => { try { res.json(syncCatalog()); } catch (error) { res.status(409).json({ error: error.message, code: error.code }); } });
+  router.get('/catalog', (_req, res) => { try { res.json(inventory()); } catch (error) { res.status(409).json({ error: error.message, code: error.code }); } });
   router.get('/file', (req, res) => {
     try {
+      if (writes) throw syncError('Wait for the HMI save to finish.', 'hmi_busy');
       const key = req.query.path;
       if (typeof key !== 'string') throw Error('Invalid HMI file path.');
       const [kind, ...parts] = key.split('/');
@@ -215,9 +363,9 @@ function createHmiMerge({ root, images, configPath, configExamplePath, tokenPath
       const stat = fs.statSync(file);
       if (!stat.isFile() || stat.size > MAX_FILE) throw Error('HMI file exceeds the merge limit.');
       const data = fs.readFileSync(file);
-      if (hash(data) !== req.query.digest) throw Error('Source HMI file changed.');
+      if (hash(data) !== req.query.digest) throw syncError('Source HMI file changed.', 'source_changed');
       res.json({ data: data.toString('base64'), digest: req.query.digest });
-    } catch (error) { res.status(409).json({ error: error.message }); }
+    } catch (error) { res.status(409).json({ error: error.message, code: error.code === 'ENOENT' ? 'source_changed' : error.code }); }
   });
   let queue = Promise.resolve();
   router.post('/:action', (req, res) => {
@@ -225,6 +373,10 @@ function createHmiMerge({ root, images, configPath, configExamplePath, tokenPath
       try {
         let result;
         switch (req.params.action) {
+          case 'sync-file': result = await syncFile(req.body); break;
+          case 'sync-startup': result = await syncStartup(req.body); break;
+          case 'sync-ack': result = await syncAck(req.body); break;
+          case 'sync-import': result = await syncImport(req.body); break;
           case 'prepare': result = await prepare(req.body); break;
           case 'stage': result = stage(req.body); break;
           case 'seal': result = seal(req.body.id); break;
@@ -235,7 +387,7 @@ function createHmiMerge({ root, images, configPath, configExamplePath, tokenPath
           default: return res.status(404).json({ error: 'Unknown HMI merge action.' });
         }
         res.json({ ok: true, ...result });
-      } catch (error) { res.status(409).json({ error: error.message }); }
+      } catch (error) { res.status(409).json({ error: error.message, code: error.code }); }
     };
     queue = queue.then(run, run);
   });
@@ -245,8 +397,10 @@ function createHmiMerge({ root, images, configPath, configExamplePath, tokenPath
     writes++;
     let released = false;
     const release = () => { if (!released) { released = true; writes--; } };
-    res.once('finish', release); res.once('close', release); next();
+    const end = res.end;
+    res.end = function (...args) { release(); return end.apply(this, args); };
+    res.once('finish', release); next();
   };
-  return { router, guard, inventory, prepare, stage, seal, install, finish, release };
+  return { router, guard, inventory, prepare, stage, seal, install, finish, release, syncCatalog, syncFile, syncStartup, syncAck, syncImport };
 }
 module.exports = { createHmiMerge, revision };

@@ -330,7 +330,7 @@ void publishRoleStatus(const std::string &member, bool quorum, const std::string
         std::ifstream file("/etc/opcbridge-quorum/member-names.json");
         if (file) file >> names;
     } catch (const std::exception &) {}
-    const auto data = Json{{"member", member}, {"quorum_ok", quorum}, {"active_node", active},
+    const auto data = Json{{"member", member}, {"quorum_ok", quorum}, {"active_node", active}, {"switchover_protocol", 1},
                            {"active_hostname", names.value(active, active)},
                            {"detail", detail}, {"updated_ms", wallMillis()}, {"shared_address", sharedAddress}}.dump();
     char temporary[] = "/run/opcbridge-redundancy-role/.status-XXXXXX";

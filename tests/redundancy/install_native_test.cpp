@@ -50,6 +50,26 @@ int main(int argc, char **argv)
             check(readText(prefix / "lib/redundancy/user-note.txt") == "preserve");
             check(readText(quorum / instance / "member.key") == "existing credential");
         }
+        const auto installer = readText(repository / "install.sh");
+        check(installer.find(R"(restart_active_redundancy_runtime "$START_SERVICES")") != std::string::npos);
+        for (const bool configured : {false, true}) for (const bool running : {false, true}) for (const bool start : {false, true}) {
+            const auto test = temporary / (std::string("runtime-") + (configured ? "configured" : "fresh") + (running ? "-running" : "-stopped") + (start ? "-start" : "-no-start"));
+            fs::create_directories(test / "quorum");
+            if (configured) writeAtomic(test / "quorum/role.env", "existing cluster settings");
+            auto source = original; replaceAll(source, "/etc/opcbridge-quorum", (test / "quorum").string());
+            writeAtomic(test / "installer.sh", source);
+            const auto result = command({"bash", "-eu", "-c", R"SH(source "$1"
+runtime_status=$2
+systemctl() { if [[ $1 == is-active ]]; then return "$runtime_status"; fi; printf '%s\n' "$*"; }
+restart_active_redundancy_runtime "$3"
+)SH",
+                "runtime-update", (test / "installer.sh").string(), running ? "0" : "1", start ? "1" : "0"});
+            // Preserve the runtime's current state; --no-start and standalone installs must do nothing.
+            check(result.status == 0);
+            check((result.output.find("restart opcbridge-redundancy-role.service") != std::string::npos) == (configured && running && start));
+            check((result.output.find("restart opcbridge-redundancy-sessions.service") != std::string::npos) == (configured && running && start));
+            if (configured) check(readText(test / "quorum/role.env") == "existing cluster settings");
+        }
         fs::remove_all(temporary);
         std::cout << checks << " native installer checks passed\n";
     } catch (const std::exception &error) { if (!temporary.empty()) fs::remove_all(temporary); std::cerr << error.what() << '\n'; return 1; }

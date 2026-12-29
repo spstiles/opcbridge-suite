@@ -16,6 +16,7 @@ struct LocalApplication {
     std::map<std::string, std::string> images;
     std::string startup;
     Json mergeJobs = Json::object();
+    Json syncBase{{"files", Json::object()}, {"startup_known", false}, {"startup", ""}};
     std::atomic<bool> failMergeInstall{false}, failMergeSeal{false}, allowWrites{true}, operatorOnly{false};
     Json mergeCatalog() const {
         Json files = Json::object();
@@ -26,6 +27,7 @@ struct LocalApplication {
     int port = 0;
     LocalApplication()
     {
+        server.set_payload_max_length(56 * 1024 * 1024);
         server.Get("/api/screens", [&](const auto &, auto &response) {
             std::lock_guard<std::mutex> lock(mutex); Json list = Json::array();
             for (const auto &entry : screens) list.push_back({{"path", entry.first}});
@@ -61,6 +63,9 @@ struct LocalApplication {
             if (request.get_header_value("X-OPCBridge-Redundancy-Token") != "test-capability") { jsonReply(response, {{"error", "token"}}, 403); return; }
             std::lock_guard<std::mutex> lock(mutex); jsonReply(response, mergeCatalog());
         });
+        server.Get("/api/redundancy-merge/sync-catalog", [&](const auto &, auto &response) {
+            std::lock_guard<std::mutex> lock(mutex); auto result = mergeCatalog(); result["sync_base"] = syncBase; jsonReply(response, result);
+        });
         server.Get("/api/redundancy-merge/file", [&](const auto &request, auto &response) {
             std::lock_guard<std::mutex> lock(mutex);
             const auto key = request.get_param_value("path");
@@ -71,8 +76,39 @@ struct LocalApplication {
         server.Post("/api/redundancy-merge/.*", [&](const auto &request, auto &response) {
             std::lock_guard<std::mutex> lock(mutex);
             const Json body = Json::parse(request.body);
-            const auto id = body.at("id").get<std::string>();
             const auto action = request.path.substr(std::string("/api/redundancy-merge/").size());
+            if (action.rfind("sync-", 0) == 0) {
+                if (action == "sync-import") {
+                    for (const auto &entry : body.at("files").items()) if (!syncBase["files"].contains(entry.key())) syncBase["files"][entry.key()] = entry.value();
+                } else if (action == "sync-ack") {
+                    const auto current = mergeCatalog();
+                    if (current.at("revision") != body.at("revision")) { jsonReply(response, {{"error", "Stale HMI collection"}}, 409); return; }
+                    for (const auto &key : hmiSyncPaths(current.at("files"), Json::object(), syncBase.at("files"))) syncBase["files"][key] = current.at("files").value(key, Json(nullptr));
+                    syncBase["startup_known"] = true; syncBase["startup"] = startup;
+                } else if (action == "sync-file") {
+                    const auto key = body.at("path").get<std::string>();
+                    const auto current = mergeCatalog().at("files").value(key, Json(nullptr));
+                    if (current != body.at("expected")) { jsonReply(response, {{"error", "Concurrent HMI edit"}}, 409); return; }
+                    const auto decision = hmiSyncDecision(syncBase.at("files").contains(key), syncBase.at("files").value(key, Json(nullptr)), current, body.at("digest"));
+                    if (decision == "conflict") { jsonReply(response, {{"state", "conflict"}}); return; }
+                    auto &files = key.rfind("screens/", 0) == 0 ? screens : images;
+                    const auto file = key.substr(key.rfind("screens/", 0) == 0 ? 8 : 7);
+                    if (body.at("digest").is_null()) files.erase(file);
+                    else {
+                        const auto raw = base64Decode(body.at("data"));
+                        if (sha256(raw) != body.at("digest")) { jsonReply(response, {{"error", "Hash mismatch"}}, 409); return; }
+                        files[file] = raw;
+                    }
+                    if (key.rfind("screens/", 0) == 0) ++writes;
+                    syncBase["files"][key] = body.at("digest");
+                } else if (action == "sync-startup") {
+                    if (startup != body.at("expected")) { jsonReply(response, {{"error", "Concurrent startup edit"}}, 409); return; }
+                    if (hmiSyncDecision(syncBase.value("startup_known", false), syncBase.at("startup"), startup, body.at("startup"), true) == "conflict") { jsonReply(response, {{"state", "conflict"}}); return; }
+                    startup = body.at("startup"); syncBase["startup_known"] = true; syncBase["startup"] = startup;
+                }
+                jsonReply(response, {{"state", "synced"}}); return;
+            }
+            const auto id = body.at("id").get<std::string>();
             if (action == "prepare") {
                 if (body.at("expected") != mergeCatalog().at("revision")) { jsonReply(response, {{"error", "Stale preview"}}, 409); return; }
                 mergeJobs[id] = {{"manifest", body.at("manifest")}, {"files", Json::object()}, {"phase", "staging"}};
@@ -99,7 +135,7 @@ struct LocalApplication {
                     startup = job.at("manifest").at("startup"); job["phase"] = "applied";
                     jsonReply(response, {{"ok", true}, {"phase", "applied"}, {"revision", mergeCatalog().at("revision")}}); return;
                 } else if (action == "finish") { job["phase"] = "verified"; }
-                else if (action == "release") { job["phase"] = "complete"; }
+                else if (action == "release") { if (job["phase"] != "complete") { syncBase = job.at("manifest"); syncBase["startup_known"] = true; } job["phase"] = "complete"; }
                 else { jsonReply(response, {{"error", "Unknown step"}}, 404); return; }
             }
             jsonReply(response, {{"ok", true}});
@@ -114,11 +150,11 @@ struct LocalApplication {
     ~LocalApplication() { server.stop(); if (thread.joinable()) thread.join(); }
 };
 
-void eventually(const std::function<bool()> &condition)
+void eventually(const std::function<bool()> &condition, const std::string &label = "native synchronization")
 {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(12);
     while (!condition()) {
-        if (std::chrono::steady_clock::now() >= deadline) throw std::runtime_error("Timed out waiting for native synchronization");
+        if (std::chrono::steady_clock::now() >= deadline) throw std::runtime_error("Timed out waiting for " + label);
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
     ++checks;
@@ -224,6 +260,7 @@ int main()
             if (arguments.size() >= 2 && arguments[0] == "lease" && arguments[1] == "grant") return Json{{"ID", 777}};
             return Json::object();
         };
+        writeJson(cluster / "peer2/screen-sync-revisions.json", {{"Legacy removed.screen", sha256("old")}});
         first = std::make_unique<PeerService>(cluster / "peer1", socket, applicationA->port, applicationA->port, records, transaction, leaseRequest);
         second = std::make_unique<PeerService>(cluster / "peer2", socket, applicationB->port, applicationB->port, records, transaction, leaseRequest);
         first->setRoleStatusPath(temporary / "role1.json"); second->setRoleStatusPath(temporary / "role2.json");
@@ -285,12 +322,45 @@ int main()
         check(applicationA->get("Plant overview.screen") == "standby edit" && applicationB->get("Plant overview.screen") == "standby edit");
         check(applicationA->startup == "Only second" && applicationB->startup == "Only second");
         check(applicationA->images.at("pump.svg") == "<svg>pump</svg>" && applicationB->images.at("pump.svg") == "<svg>pump</svg>");
+        const auto setImage = [](LocalApplication &app, const std::string &path, const std::string &raw) { std::lock_guard<std::mutex> lock(app.mutex); app.images[path] = raw; };
+        const auto getImage = [](LocalApplication &app, const std::string &path) { std::lock_guard<std::mutex> lock(app.mutex); return app.images.count(path) ? app.images.at(path) : std::string{}; };
+        const auto eraseImage = [](LocalApplication &app, const std::string &path) { std::lock_guard<std::mutex> lock(app.mutex); app.images.erase(path); };
+        setImage(*applicationA, "pump.svg", "<svg>updated</svg>");
+        eventually([&] { return getImage(*applicationB, "pump.svg") == "<svg>updated</svg>"; }, "image update");
+        setImage(*applicationA, "added.png", "added image");
+        eventually([&] { return getImage(*applicationB, "added.png") == "added image"; });
+        eraseImage(*applicationA, "added.png");
+        eventually([&] { return getImage(*applicationB, "added.png").empty(); }, "image deletion");
+        { std::lock_guard<std::mutex> lock(applicationB->mutex); check(applicationB->syncBase.at("files").at("images/added.png").is_null()); }
+        { std::lock_guard<std::mutex> lock(applicationA->mutex); applicationA->startup = "Only first"; }
+        eventually([&] { std::lock_guard<std::mutex> lock(applicationB->mutex); return applicationB->startup == "Only first"; });
+        setImage(*applicationB, "pump.svg", "standby edit"); setImage(*applicationA, "pump.svg", "active edit");
+        eventually([&] { return loopbackRequest(second->statusPort(), "GET", "/summary").body.at("screen_sync_state") == "conflict"; });
+        check(getImage(*applicationB, "pump.svg") == "standby edit");
+        eraseImage(*applicationA, "pump.svg");
+        check(getImage(*applicationB, "pump.svg") == "standby edit");
+        eraseImage(*applicationB, "pump.svg");
+        eventually([&] { return loopbackRequest(second->statusPort(), "GET", "/summary").body.at("screen_sync_state") == "synced"; });
+        const auto authority = [&](PeerService &service, const std::string &owner, int revision, bool allowActive, const std::string &token = "test-capability") {
+            httplib::Client client("127.0.0.1", service.statusPort());
+            return httpRequest(client, "POST", "/hmi-sync-authority", {{"active_node", owner}, {"revision", revision}, {"allow_active", allowActive}}, {{"X-OPCBridge-Redundancy-Token", token}}, 5);
+        };
+        check(authority(*first, "peer1", 7, false).status == 409);
+        check(authority(*second, "peer1", 7, false).status == 200);
+        check(authority(*first, "peer1", 7, true).status == 200);
+        check(authority(*second, "peer1", 6, false).status == 409);
+        check(authority(*second, "peer1", 7, false, "wrong").status == 403);
         const auto roleStatus = [&](const std::string &member, const std::string &owner) {
             writeJson(temporary / (member == "peer1" ? "role1.json" : "role2.json"), {{"member", member}, {"active_node", owner},
-                {"quorum_ok", true}, {"detail", member == owner ? "Active" : "Standby"}, {"updated_ms", wallTimeMillis()}});
+                {"quorum_ok", true}, {"switchover_protocol", 1}, {"detail", member == owner ? "Active" : "Standby"}, {"updated_ms", wallTimeMillis()}});
         };
         roleStatus("peer1", "peer1"); roleStatus("peer2", "peer1");
         check(loopbackRequest(first->statusPort(), "POST", "/switchover-request", Json::object()).status == 403);
+        auto oldController = readJson(temporary / "role2.json"); oldController.erase("switchover_protocol");
+        writeJson(temporary / "role2.json", oldController);
+        const auto outdated = mergeCall("POST", "/switchover-request", Json::object());
+        check(outdated.status == 409 && outdated.body.at("error").get<std::string>().find("role controller update") != std::string::npos);
+        roleStatus("peer2", "peer1");
         applicationA->operatorOnly = true;
         applicationA->allowWrites = false;
         check(mergeCall("POST", "/switchover-request", Json::object()).status == 403);
@@ -317,11 +387,18 @@ int main()
             return result.is_object() && result.value("phase", "") == "completed";
         });
         check(loopbackRequest(second->statusPort(), "GET", "/summary").body.at("switchover").at("id") == accepted.body.at("request_id"));
+        setImage(*applicationB, "after-failover.svg", "new active image");
+        eventually([&] { return getImage(*applicationA, "after-failover.svg") == "new active image"; });
+        check(getImage(*applicationA, "added.png").empty() && getImage(*applicationB, "added.png").empty());
+        { std::lock_guard<std::mutex> lock(applicationB->mutex); applicationB->startup = "Only second"; }
+        eventually([&] { std::lock_guard<std::mutex> lock(applicationA->mutex); return applicationA->startup == "Only second"; });
         quorum = false;
-        applicationA->set("New screen.screen", "must not synchronize without quorum");
+        check(authority(*first, "peer2", 77, false).status == 409);
+        applicationB->set("New screen.screen", "must not synchronize without quorum");
         eventually([&] { return loopbackRequest(second->statusPort(), "GET", "/summary").body.at("quorum_ok") == false; });
-        check(applicationB->get("New screen.screen").empty());
-        check(readJson(cluster / "peer2/screen-sync-revisions.json").contains("Plant overview.screen"));
+        check(applicationA->get("New screen.screen").empty());
+        check(!fs::exists(cluster / "peer2/screen-sync-revisions.json"));
+        { std::lock_guard<std::mutex> lock(applicationB->mutex); check(applicationB->syncBase.at("files").contains("screens/Plant overview.screen")); }
         finish();
         std::cout << checks << " native peer service checks passed\n";
     } catch (const std::exception &error) { finish(); std::cerr << error.what() << '\n'; return 1; }

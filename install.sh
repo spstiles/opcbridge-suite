@@ -1265,6 +1265,7 @@ install_hmi() {
     rsync -a --delete \
       "${hmi_merge_excludes[@]}" \
       --exclude '.redundancy-merge/' \
+      --exclude '.redundancy-sync.json' \
       --exclude 'public/.img.merge-*' \
       --exclude 'public/.img.before-*' \
       --exclude 'node_modules' \
@@ -1280,6 +1281,10 @@ install_hmi() {
       cd "$ROOT_DIR/opcbridge-hmi" || exit 1
       tar -cf - \
         "${hmi_merge_excludes[@]}" \
+        --exclude='.redundancy-merge' \
+        --exclude='.redundancy-sync.json' \
+        --exclude='public/.img.merge-*' \
+        --exclude='public/.img.before-*' \
         --exclude='node_modules' \
         --exclude='screens/*.jsonc' \
         --exclude='screens/*.jsonc.example' \
@@ -2533,6 +2538,9 @@ main() {
         fi
       fi
     done
+    if printf '%s\n' "${COMPONENTS[@]}" | grep -qx 'opcbridge'; then
+      if ! restart_active_redundancy_runtime "$START_SERVICES"; then mark_install_error; fi
+    fi
   fi
 
   if [[ "$INSTALL_HAD_ERRORS" -eq 1 ]]; then

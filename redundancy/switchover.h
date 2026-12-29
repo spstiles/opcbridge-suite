@@ -29,6 +29,7 @@ inline std::string standbyReadinessReason(const Json &first, const Json &second,
     if (hmiPending) return "An HMI setup merge is still in progress.";
     for (const auto &snapshot : {first, second}) {
         const auto role = snapshot.value("role", Json::object());
+        if (role.value("switchover_protocol", 0) != 1) return "The role controller update is not active on one server. Complete the update before switching.";
         const auto age = snapshot.value("role_age_ms", now - role.value("updated_ms", std::int64_t{0}));
         if (!role.value("quorum_ok", false) || age < 0 || age >= 12000) return "A role controller has no recent quorum confirmation.";
         const auto member = role.value("member", std::string{});

@@ -2,6 +2,7 @@
 #include "setup_coordinator.h"
 #include "native_etcd.h"
 #include "switchover.h"
+#include "hmi_sync.h"
 #include <atomic>
 
 namespace opcbridge::redundancy {
@@ -30,9 +31,10 @@ public:
         other_ = member_ == "peer1" ? "peer2" : "peer1";
         hosts_ = members(config);
         cluster_ = sha256(readText(directory_ / "ca.crt"));
-        if (fs::exists(directory_ / "screen-sync-revisions.json")) revisions_ = readJson(directory_ / "screen-sync-revisions.json");
-        if (!revisions_.is_object()) throw std::invalid_argument("Invalid saved screen synchronization state.");
-        for (const auto &revision : revisions_) if (!revision.is_string()) throw std::invalid_argument("Invalid saved screen synchronization state.");
+        legacyHistory_ = fs::exists(directory_ / "screen-sync-revisions.json");
+        if (legacyHistory_) legacyRevisions_ = readJson(directory_ / "screen-sync-revisions.json");
+        if (!legacyRevisions_.is_object()) throw std::invalid_argument("Invalid saved screen synchronization state.");
+        for (const auto &revision : legacyRevisions_) if (!revision.is_string()) throw std::invalid_argument("Invalid saved screen synchronization state.");
         if (hmiPort < 1 || hmiPort > 65535) throw std::invalid_argument("Invalid HMI port.");
         summary_ = makeSummary();
     }
@@ -118,19 +120,7 @@ private:
         if (result.status == 404) return nullptr;
         return sha256(screenContent(requireSuccess(result), path));
     }
-    static std::string decision(const Json &previous, const Json &local, const Json &remote)
-    { return local == remote ? "match" : local == previous ? "copy" : "conflict"; }
-    void remember(const std::string &path, const Json &digest)
-    {
-        std::lock_guard<std::mutex> lock(revisionsMutex_);
-        if (revisions_.value(path, Json(nullptr)) != digest) {
-            auto updated = revisions_; updated[path] = digest;
-            writeJson(directory_ / "screen-sync-revisions.json", updated); revisions_ = std::move(updated);
-        }
-    }
-    Json previousDigest(const std::string &path) const
-    { std::lock_guard<std::mutex> lock(revisionsMutex_); return revisions_.value(path, Json(nullptr)); }
-    static Json makeSummary(bool quorum = false, const ActiveRole &role = {}, bool reachable = false,
+    static Json makeSummary(bool quorum = false, const ActiveRole &role = {}, const Json &reachable = false,
                             const std::string &state = "unknown", std::int64_t lastSync = 0, const std::string &workspace = "unknown")
     {
         return {{"quorum_ok", quorum}, {"active_node", role.owner}, {"revision", role.owner.empty() ? Json(nullptr) : Json(role.revision)},
@@ -234,13 +224,108 @@ private:
         else throw std::invalid_argument("The import targets a different peer.");
         jsonReply(response, result.body, result.status);
     }
+    Json hmiSyncCatalog() const { return hmiLocal("sync-catalog"); }
+    static Json syncEpoch(const ActiveRole &role) { return {{"active_node", role.owner}, {"revision", role.revision}}; }
+    void migrateHmiHistory(const ActiveRole &role)
+    {
+        if (!legacyHistory_) return;
+        Json files = Json::object();
+        for (const auto &entry : legacyRevisions_.items()) files["screens/" + entry.key()] = entry.value();
+        hmiLocal("sync-import", {{"files", files}, {"epoch", syncEpoch(role)}});
+        fs::remove(directory_ / "screen-sync-revisions.json");
+        legacyRevisions_ = Json::object(); legacyHistory_ = false;
+    }
+    void hmiSyncAuthority(const httplib::Request &request, httplib::Response &response) const
+    {
+        if (!constantEqual(request.get_header_value("X-OPCBridge-Redundancy-Token"), readText(controlSocket_.parent_path() / "accounts-token")))
+            throw ServiceError(403, "Local synchronization authorization is required.");
+        const auto body = Json::parse(request.body), plan = hmiPlan();
+        const auto role = currentRole(etcd_);
+        if (role.owner.empty() || role.owner != body.at("active_node") || role.revision != body.at("revision") ||
+            (!body.value("allow_active", false) && role.owner != other_) ||
+            (!plan.is_null() && (plan.value("phase", "") == "preparing" || plan.value("phase", "") == "committed")))
+            throw ServiceError(409, "HMI synchronization authority changed or setup merging is in progress.");
+        jsonReply(response, {{"ok", true}});
+    }
+    void hmiSyncSource(const httplib::Request &request, httplib::Response &response) const
+    {
+        const auto role = currentRole(etcd_);
+        if (role.owner != member_) throw ServiceError(409, "This server is not the confirmed active HMI source.");
+        if (hmiMergePendingReadOnly()) throw ServiceError(409, "HMI setup merging is in progress.");
+        Json payload;
+        if (request.path == "/hmi-sync-catalog") { payload = hmiSyncCatalog(); payload.erase("sync_base"); }
+        else payload = hmiLocal("file?path=" + urlEncode(request.get_param_value("path")) + "&digest=" + urlEncode(request.get_param_value("digest")));
+        if (currentRole(etcd_) != role) throw ServiceError(409, "The active HMI source changed.");
+        jsonReply(response, {{"hmi_sync_protocol", 2}, {"revision", role.revision}, {"data", payload}, {"workspace_digest", localWorkspaceDigest()}});
+    }
+    bool hmiMergePendingReadOnly() const
+    {
+        const auto plan = hmiPlan();
+        return !plan.is_null() && (plan.value("phase", "") == "preparing" || plan.value("phase", "") == "committed");
+    }
+    Json synchronizeHmi(const ActiveRole &role, std::int64_t &lastSync, Json &lastMatching)
+    {
+        const auto payload = hmiRemote("/hmi-sync-catalog", nullptr, "");
+        if (payload.value("hmi_sync_protocol", 0) != 2 || payload.at("revision") != role.revision) throw std::runtime_error("HMI synchronization requires the current services on both servers.");
+        const auto source = payload.at("data"), local = hmiSyncCatalog();
+        const auto baseline = local.at("sync_base");
+        bool conflict = false;
+        const auto epoch = syncEpoch(role);
+        const auto paths = hmiSyncPaths(local.at("files"), source.at("files"), baseline.at("files"));
+        const auto synchronizeFile = [&](const std::string &key) {
+            const auto existing = local.at("files").value(key, Json(nullptr));
+            const auto desired = source.at("files").value(key, Json(nullptr));
+            const bool known = baseline.at("files").contains(key);
+            const auto change = hmiSyncDecision(known, baseline.at("files").value(key, Json(nullptr)), existing, desired);
+            if (change == "match") return;
+            if (change == "conflict") { conflict = true; return; }
+            publish(makeSummary(true, role, true, conflict ? "conflict" : "pending", lastSync));
+            Json body{{"path", key}, {"expected", existing}, {"digest", desired}, {"epoch", epoch}};
+            if (!desired.is_null()) {
+                const auto file = hmiRemote("/hmi-sync-file?path=" + urlEncode(key) + "&digest=" + desired.get<std::string>(), nullptr, "");
+                if (file.at("revision") != role.revision || file.at("data").at("digest") != desired) throw std::runtime_error("The source HMI file changed.");
+                body["data"] = file.at("data").at("data");
+            }
+            if (currentRole(etcd_) != role) throw std::runtime_error("Active role changed.");
+            const auto applied = hmiLocal("sync-file", body);
+            if (applied.value("state", "") == "conflict") conflict = true;
+        };
+        // Copy new versions before startup changes; delete obsolete screens last.
+        for (const auto &key : paths) if (source.at("files").contains(key)) synchronizeFile(key);
+        const auto startupChange = hmiSyncDecision(baseline.value("startup_known", false), baseline.value("startup", Json("")), local.at("startup"), source.at("startup"), true);
+        if (startupChange == "conflict") conflict = true;
+        else if (startupChange == "copy") {
+            if (currentRole(etcd_) != role) throw std::runtime_error("Active role changed.");
+            const auto current = hmiSyncCatalog();
+            if (!hmiStartupAvailable(current.at("files"), source.at("files"), source.at("startup"))) conflict = true;
+            else {
+                const auto result = hmiLocal("sync-startup", {{"expected", local.at("startup")}, {"startup", source.at("startup")}, {"epoch", epoch}});
+                if (result.value("state", "") == "conflict") conflict = true;
+            }
+        }
+        for (const auto &key : paths) if (!source.at("files").contains(key)) synchronizeFile(key);
+        const auto after = hmiSyncCatalog();
+        if (!conflict && after.at("revision") == source.at("revision")) {
+            if (source.at("revision") != lastMatching) {
+                const auto confirmed = hmiRemote("/hmi-sync-catalog", nullptr, "");
+                if (confirmed.at("revision") != role.revision || confirmed.at("data").at("revision") != source.at("revision"))
+                    throw HmiSyncRetry("The active HMI collection changed before confirmation.");
+            }
+            if (currentRole(etcd_) != role) throw std::runtime_error("The active role changed before confirmation.");
+            if (!hmiHistoryMatches(after)) hmiLocal("sync-ack", {{"revision", source.at("revision")}, {"epoch", epoch}});
+            if (source.at("revision") != lastMatching) { lastMatching = source.at("revision"); lastSync = wallTimeMillis(); }
+            return makeSummary(true, role, true, "synced", lastSync, workspaceState(localWorkspaceDigest(), payload.value("workspace_digest", Json(nullptr))));
+        }
+        return makeSummary(true, role, true, conflict ? "conflict" : "pending", lastSync,
+            workspaceState(localWorkspaceDigest(), payload.value("workspace_digest", Json(nullptr))));
+    }
     Json switchRecord() const
     { return readWorkspacePlan(etcd_.records().value(switchResultKey, Json::object())); }
     Json switchoverSnapshot() const
     {
         const auto role = readJson(roleStatusPath_);
         return {{"role", role}, {"role_age_ms", wallTimeMillis() - role.value("updated_ms", std::int64_t{0})},
-            {"workspace", localWorkspaceStatus()}, {"hmi_revision", hmiLocal("catalog").at("revision")}};
+            {"workspace", localWorkspaceStatus()}, {"hmi_revision", hmiSyncCatalog().at("revision")}};
     }
     Json switchoverReadiness(bool allowVacant = false) const
     {
@@ -370,11 +455,13 @@ private:
     }
     Json hmiLocal(const std::string &action, const Json &body = nullptr) const
     {
-        if (action == "catalog") requireSuccess(loopbackRequest(hmiPort_, "GET", "/api/screens"));
+        if (action == "catalog" || action == "sync-catalog") std::call_once(hmiInitialized_, [&] { requireSuccess(loopbackRequest(hmiPort_, "GET", "/api/screens")); });
         const auto token = readText(controlSocket_.parent_path() / "accounts-token");
         httplib::Client client("127.0.0.1", hmiPort_);
-        return requireSuccess(httpRequest(client, body.is_null() ? "GET" : "POST", "/api/redundancy-merge/" + action,
-            body, {{"X-OPCBridge-Redundancy-Token", token}}, 40, 56 * 1024 * 1024));
+        const auto result = httpRequest(client, body.is_null() ? "GET" : "POST", "/api/redundancy-merge/" + action,
+            body, {{"X-OPCBridge-Redundancy-Token", token}}, 40, 56 * 1024 * 1024);
+        if (result.status == 409) checkHmiRetry(result.body);
+        return requireSuccess(result);
     }
     Json hmiRemote(const std::string &path, const Json &body, const std::string &cookie) const
     {
@@ -385,8 +472,10 @@ private:
             std::unique_ptr<X509, decltype(&X509_free)> certificate(SSL_get1_peer_certificate(connection), X509_free);
             return certificateCommonName(certificate.get()) == expected ? httplib::NoDecisionMade : httplib::CertificateRejected;
         });
-        return requireSuccess(httpRequest(client, body.is_null() ? "GET" : "POST", path, body,
-            {{"Cookie", cookie}}, 50, 56 * 1024 * 1024));
+        const auto result = httpRequest(client, body.is_null() ? "GET" : "POST", path, body,
+            {{"Cookie", cookie}}, 50, 56 * 1024 * 1024);
+        if (result.status == 409) checkHmiRetry(result.body);
+        return requireSuccess(result);
     }
     void authorizeHmi(const httplib::Request &request) const
     {
@@ -486,7 +575,6 @@ private:
         for (const auto &target : {other_, member_}) revisions.push_back(step(target, "install", {{"id", id}}).at("revision"));
         if (revisions.at(0) != revisions.at(1)) throw std::runtime_error("The HMI collections did not verify on both servers.");
         // Clear per-screen conflict baselines only after both collections have verified.
-        for (const auto &entry : current.at("manifest").at("files").items()) if (entry.key().rfind("screens/", 0) == 0) remember(entry.key().substr(8), entry.value());
         for (const auto &target : {member_, other_}) step(target, "finish", {{"id", id}});
         current["phase"] = "applied"; storeHmiPlan(current, role);
         for (const auto &target : {member_, other_}) step(target, "release", {{"id", id}});
@@ -505,6 +593,8 @@ private:
                 std::unique_ptr<X509, decltype(&X509_free)> certificate(request.ssl ? SSL_get1_peer_certificate(const_cast<SSL *>(request.ssl)) : nullptr, X509_free);
                 if (certificateCommonName(certificate.get()) != other_) { jsonReply(response, {{"ok", false}}, 403); return; }
             }
+            if (request.method == "POST" && request.path == "/hmi-sync-authority" && !remote) { hmiSyncAuthority(request, response); return; }
+            if (request.method == "GET" && remote && (request.path == "/hmi-sync-catalog" || request.path == "/hmi-sync-file")) { hmiSyncSource(request, response); return; }
             if (request.method == "GET" && request.path == "/switchover-snapshot" && remote) { jsonReply(response, switchoverSnapshot()); return; }
             if (request.method == "GET" && request.path == "/switchover-proof" && !remote) { switchoverProof(request, response); return; }
             if (request.method == "POST" && request.path == "/switchover-request" && !remote) { switchoverRequest(request, response); return; }
@@ -550,14 +640,19 @@ private:
                 if (!remote) { jsonReply(response, summary()); return; }
                 const auto role = currentRole(etcd_);
                 if (role.owner != other_) throw std::runtime_error("This peer is not the standby.");
-                auto result = summary(); result["workspace_digest"] = localWorkspaceDigest(); jsonReply(response, result); return;
+                auto result = summary(); result["workspace_digest"] = localWorkspaceDigest();
+                result["hmi_sync_protocol"] = 2; result["hmi_catalog_revision"] = hmiSyncCatalog().at("revision");
+                if (currentRole(etcd_) != role) throw std::runtime_error("The active role changed.");
+                jsonReply(response, result); return;
             }
             if (request.path == "/status") {
                 const auto [path, digest] = screenRevision(request);
                 const auto role = currentRole(etcd_);
                 if (remote) {
                     if (role.owner != other_) throw std::runtime_error("This peer is not the standby.");
-                    const auto change = decision(previousDigest(path), localDigest(path), digest);
+                    const auto catalog = hmiSyncCatalog(); const auto key = "screens/" + path;
+                    const auto &base = catalog.at("sync_base").at("files");
+                    const auto change = hmiSyncDecision(base.contains(key), base.value(key, Json(nullptr)), catalog.at("files").value(key, Json(nullptr)), digest);
                     if (currentRole(etcd_) != role) throw std::runtime_error("Active role changed.");
                     jsonReply(response, {{"revision", role.revision}, {"state", change == "match" ? "synced" : change == "copy" ? "pending" : "conflict"}});
                 } else {
@@ -584,7 +679,8 @@ private:
                 jsonReply(response, result); return;
             }
             jsonReply(response, {{"ok", false}, {"error", "Unsupported peer endpoint."}}, 404);
-        } catch (const ServiceError &error) { jsonReply(response, {{"ok", false}, {"error", error.what()}}, error.status); }
+        } catch (const HmiSyncRetry &error) { jsonReply(response, {{"ok", false}, {"code", "hmi_sync_retry"}, {"error", error.what()}}, 409); }
+        catch (const ServiceError &error) { jsonReply(response, {{"ok", false}, {"error", error.what()}}, error.status); }
         catch (const Json::exception &) { jsonReply(response, {{"ok", false}, {"error", "Invalid peer request."}}, 400); }
         catch (const std::invalid_argument &error) { jsonReply(response, {{"ok", false}, {"error", error.what()}}, 400); }
         catch (const std::exception &error) { jsonReply(response, {{"ok", false}, {"error", error.what()}}, 409); }
@@ -627,41 +723,28 @@ private:
                 role = currentRole(etcd_); quorum = true;
                 try { refreshSwitchResult(role); } catch (const std::exception &) {}
                 if (hmiMergePending()) {
-                    publish(makeSummary(true, role, summary().value("standby_reachable", false), "pending", lastSync));
+                    publish(makeSummary(true, role, summary().value("standby_reachable", Json(nullptr)), "pending", lastSync));
                 } else
                 if (role.owner == other_) {
-                    const auto payload = requireSuccess(peer("GET", "/api/screens"));
-                    if (payload.at("revision") != role.revision) throw std::runtime_error("Active role changed.");
-                    const auto current = payload.at("data"), local = inventory();
-                    bool conflict = false;
-                    for (const auto &entry : local.items()) if (!current.contains(entry.key())) conflict = true;
-                    for (const auto &entry : current.items()) {
-                        const auto existing = local.value(entry.key(), Json(nullptr));
-                        const auto change = decision(previousDigest(entry.key()), existing, entry.value());
-                        if (change == "match") { remember(entry.key(), entry.value()); continue; }
-                        if (change == "conflict") { conflict = true; continue; }
-                        publish(makeSummary(true, role, true, conflict ? "conflict" : "pending", lastSync));
-                        const auto content = requireSuccess(peer("GET", filePath(entry.key())));
-                        const auto raw = screenContent(content.at("data"), entry.key());
-                        if (content.at("revision") != role.revision || sha256(raw) != entry.value() ||
-                            localDigest(entry.key()) != existing || currentRole(etcd_) != role)
-                            throw std::runtime_error("Active role or screen changed.");
-                        requireSuccess(loopbackRequest(hmiPort_, "PUT", filePath(entry.key()), {{"raw", raw}}));
-                        remember(entry.key(), entry.value());
-                    }
-                    if (currentRole(etcd_) != role) throw std::runtime_error("Active role changed.");
-                    if (!conflict && current != lastMatching) { lastMatching = current; lastSync = wallTimeMillis(); }
-                    publish(makeSummary(true, role, true, conflict ? "conflict" : "synced", lastSync,
-                        workspaceState(localWorkspaceDigest(), payload.value("workspace_digest", Json(nullptr)))));
+                    migrateHmiHistory(role);
+                    publish(synchronizeHmi(role, lastSync, lastMatching));
                 } else if (role.owner == member_) {
+                    migrateHmiHistory(role);
                     const auto result = requireSuccess(peer("GET", "/summary"));
+                    const auto own = hmiSyncCatalog();
                     const auto fresh = currentRole(etcd_);
-                    const bool confirmed = fresh == role && result.at("revision") == role.revision;
-                    if (confirmed) lastSync = std::max(lastSync, result.at("last_sync_time_ms").get<std::int64_t>());
-                    publish(makeSummary(true, fresh, fresh == role, confirmed ? result.at("screen_sync_state").get<std::string>() : "unknown",
-                        lastSync, confirmed ? workspaceState(localWorkspaceDigest(), result.value("workspace_digest", Json(nullptr))) : "unknown"));
+                    const bool confirmed = fresh == role && result.at("revision") == role.revision && result.value("hmi_sync_protocol", 0) == 2;
+                    auto state = confirmed ? result.value("screen_sync_state", "unknown") : "unknown";
+                    if (state == "synced" && result.value("hmi_catalog_revision", Json(nullptr)) != own.at("revision")) state = "pending";
+                    if (state == "synced") {
+                        if (!hmiHistoryMatches(own)) hmiLocal("sync-ack", {{"revision", own.at("revision")}, {"epoch", syncEpoch(role)}});
+                        lastSync = std::max(lastSync, result.at("last_sync_time_ms").get<std::int64_t>());
+                    }
+                    publish(makeSummary(true, fresh, fresh == role, state, lastSync,
+                        confirmed ? workspaceState(localWorkspaceDigest(), result.value("workspace_digest", Json(nullptr))) : "unknown"));
                 } else publish(makeSummary(true, role, false, "unknown", lastSync));
-            } catch (const std::exception &) { publish(makeSummary(quorum, role, false, "unknown", lastSync)); }
+            } catch (const HmiSyncRetry &) { publish(makeSummary(quorum, role, nullptr, "pending", lastSync)); }
+            catch (const std::exception &) { publish(makeSummary(quorum, role, false, "unknown", lastSync)); }
             for (int i = 0; i < 30 && !stopping_; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
     }
@@ -670,10 +753,12 @@ private:
     int hmiPort_, corePort_;
     int remotePort_ = -1, statusPort_ = -1, peerPort_ = 2381;
     std::string member_, other_, cluster_;
-    Json hosts_, revisions_ = Json::object(), summary_, memberHealth_ = nullptr, readiness_ = Json::object(), switchResult_ = nullptr;
+    Json hosts_, legacyRevisions_ = Json::object(), summary_, memberHealth_ = nullptr, readiness_ = Json::object(), switchResult_ = nullptr;
     std::chrono::steady_clock::time_point readinessSampled_{};
     std::chrono::steady_clock::time_point membersSampled_{};
-    mutable std::mutex revisionsMutex_, summaryMutex_, lifecycleMutex_, screenMutex_, switchMutex_;
+    bool legacyHistory_ = false;
+    mutable std::once_flag hmiInitialized_;
+    mutable std::mutex summaryMutex_, lifecycleMutex_, screenMutex_, switchMutex_;
     std::chrono::steady_clock::time_point sampled_ = std::chrono::steady_clock::now();
     std::atomic<bool> stopping_{false};
     std::unique_ptr<httplib::Server> local_;

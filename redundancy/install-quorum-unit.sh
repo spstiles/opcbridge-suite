@@ -134,3 +134,20 @@ install_quorum_unit() {
   install -m 0644 "$source_dir/opcbridge-quorum@.service" \
     /etc/systemd/system/opcbridge-quorum@.service
 }
+
+restart_active_redundancy_runtime() {
+  local start_services="${1:-1}"
+  [[ "$start_services" -eq 1 && -f /etc/opcbridge-quorum/role.env ]] || return 0
+  local unit
+  # Both processes use the role executable. Replacing the file does not update
+  # an already-running process; activate the new binary after the core restart.
+  for unit in opcbridge-redundancy-sessions.service opcbridge-redundancy-role.service; do
+    if systemctl is-active --quiet "$unit"; then
+      echo "Restarting $unit to activate the installed redundancy update..."
+      if ! systemctl restart "$unit"; then
+        echo "Failed to restart $unit. Check its service log before requesting switchover." >&2
+        return 1
+      fi
+    fi
+  done
+}

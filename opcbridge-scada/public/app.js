@@ -29234,9 +29234,9 @@ async function refreshRedundancyStatus() {
       unknown: 'Applied Workspace comparison unavailable'
     }[workspace];
     const screenStatus = {
-      synced: 'HMI screens are in sync',
-      conflict: 'HMI screens differ between peers',
-      pending: 'HMI screen sync is in progress'
+      synced: 'HMI files and startup settings are in sync',
+      conflict: 'HMI files or startup settings differ between peers',
+      pending: 'HMI synchronization is in progress'
     }[screen_sync];
     element.textContent = [summary, workspaceStatus, screenStatus, ...failedServices].filter(Boolean).join(' • ');
     cardStatus.textContent = accountAccessReason
