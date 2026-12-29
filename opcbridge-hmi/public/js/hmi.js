@@ -67,6 +67,8 @@ const leftCircleDiameterBtn = document.getElementById("leftCircleDiameterBtn");
 const leftCircleCenterBtn = document.getElementById("leftCircleCenterBtn");
 const leftEllipseToolBtn = document.getElementById("leftEllipseToolBtn");
 const leftArcToolBtn = document.getElementById("leftArcToolBtn");
+const leftImageToolBtn = document.getElementById("leftImageToolBtn");
+let pendingImageFile = "";
 const leftTextToolBtn = document.getElementById("leftTextToolBtn");
 const leftButtonToolBtn = document.getElementById("leftButtonToolBtn");
 const leftAlarmsPanelToolBtn = document.getElementById("leftAlarmsPanelToolBtn");
@@ -9144,9 +9146,13 @@ const exitAllGroupEdit = () => {
 
 const updateToolHint = () => {
   if (!toolHint) return;
-  const show = isEditMode && (currentTool === "curve" || currentTool === "arc");
+  const show = isEditMode && (currentTool === "curve" || currentTool === "arc" || currentTool === "image");
   toolHint.classList.toggle("is-hidden", !show);
   if (!show) return;
+  if (currentTool === "image") {
+    toolHint.textContent = "Image: click the screen to place it; Escape to cancel.";
+    return;
+  }
   if (currentTool === "arc") {
     toolHint.textContent = "Arc: drag from start to end in any diagonal direction; Shift for a circular bend.";
     return;
@@ -33596,6 +33602,8 @@ const setTool = (nextTool) => {
     isDrawingEllipse = false;
   }
   currentTool = nextTool;
+  if (nextTool !== "image") pendingImageFile = "";
+  leftImageToolBtn?.classList.toggle("is-active", currentTool === "image");
   leftArcToolBtn?.classList.toggle("is-active", currentTool === "arc");
   if (textToolBtn) {
     textToolBtn.classList.toggle("is-active", currentTool === "text");
@@ -33684,7 +33692,7 @@ const setTool = (nextTool) => {
     curveToolBtn.classList.toggle("is-active", currentTool === "curve");
   }
   if (hmiSvg) {
-    if (["text", "button", "viewport", "rect", "alarms-panel", "polyline", "spline", "polygon", "regular-polygon", "stretched-polygon", "bar", "circle", "ellipse", "arc", "line", "curve"].includes(currentTool)) {
+    if (["image", "text", "button", "viewport", "rect", "alarms-panel", "polyline", "spline", "polygon", "regular-polygon", "stretched-polygon", "bar", "circle", "ellipse", "arc", "line", "curve"].includes(currentTool)) {
       hmiSvg.style.cursor = "crosshair";
     } else {
       hmiSvg.style.cursor = "default";
@@ -33698,6 +33706,7 @@ const setTool = (nextTool) => {
 		    if (!isEditMode) return;
         if (!activeLayerEditable()) return;
 		    if (event.button === 2) return;
+        if (currentTool === "image") return;
         // If the user clicked the canvas, we should treat it as a selection gesture and
         // allow the properties panel to refresh for whatever they click next.
         blurActiveFormControl();
@@ -35728,6 +35737,66 @@ if (leftEllipseToolBtn) {
   });
 }
 
+// Image insertion selects existing File Manager assets; uploads stay in File Manager.
+const imageToolOverlay = document.getElementById("imageToolOverlay");
+const imageToolList = document.getElementById("imageToolList");
+const imageToolCloseBtn = document.getElementById("imageToolCloseBtn");
+const closeImageTool = () => {
+  imageToolOverlay?.classList.add("is-hidden");
+  imageToolOverlay?.setAttribute("aria-hidden", "true");
+  leftImageToolBtn?.focus();
+};
+const openImageTool = async () => {
+  if (!isEditMode || !canEdit() || !currentScreenObj || poseEditSession || !activeLayerEditable()) return;
+  setTool("select");
+  imageToolList.textContent = "Loading images…";
+  imageToolOverlay.classList.remove("is-hidden");
+  imageToolOverlay.setAttribute("aria-hidden", "false");
+  imageToolCloseBtn?.focus();
+  try {
+    const response = await fetch("/api/img-files", { cache: "no-store" });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const data = await response.json();
+    imageToolList.textContent = "";
+    const files = Array.isArray(data.files) ? data.files.filter(file => typeof file === "string" && file.trim()) : [];
+    if (!files.length) imageToolList.textContent = "No images available. Add images through File Manager.";
+    files.sort((a, b) => a.localeCompare(b)).forEach(file => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "image-tool-item";
+      const thumbnail = document.createElement("img");
+      thumbnail.src = imgUrl(file);
+      thumbnail.alt = "";
+      thumbnail.loading = "lazy";
+      const label = document.createElement("span");
+      label.textContent = file;
+      button.append(thumbnail, label);
+      button.addEventListener("click", () => {
+        if (!isEditMode || !canEdit() || !currentScreenObj || poseEditSession || !activeLayerEditable()) return;
+        closeImageTool();
+        pendingImageFile = file;
+        setTool("image");
+      });
+      imageToolList.appendChild(button);
+    });
+  } catch (error) {
+    imageToolList.textContent = `Could not load images: ${error.message}. Close and reopen to retry.`;
+  }
+};
+leftImageToolBtn?.addEventListener("click", () => {
+  if (currentTool === "image") setTool("select");
+  else openImageTool();
+});
+imageToolCloseBtn?.addEventListener("click", closeImageTool);
+imageToolOverlay?.addEventListener("click", event => {
+  if (event.target === imageToolOverlay) closeImageTool();
+});
+window.addEventListener("keydown", event => {
+  if (event.key !== "Escape") return;
+  if (imageToolOverlay && !imageToolOverlay.classList.contains("is-hidden")) closeImageTool();
+  if (currentTool === "image") setTool("select");
+});
+
 if (leftTextToolBtn) {
   leftTextToolBtn.addEventListener("click", () => {
     setTool(currentTool === "text" ? "select" : "text");
@@ -36144,6 +36213,10 @@ if (hmiSvg) {
     const x = Math.round(localPoint.x);
     const y = Math.round(localPoint.y);
 
+    if (currentTool === "image") {
+      if (canEdit() && activeLayerEditable() && pendingImageFile && insertLibraryItemAt(`image:${pendingImageFile}`, point)) setTool("select");
+      return;
+    }
     if (currentTool !== "text") return;
     const nextText = {
       type: "text",

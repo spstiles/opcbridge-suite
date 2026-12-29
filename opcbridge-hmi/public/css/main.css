@@ -4623,3 +4623,8 @@ body.edit-mode #editor-pane[data-dock="right"] #editor-resizer { left: 0; }
 .compact-binding-row [hidden] { display: none !important; }
 
 .point-coordinate-row.has-point-remove { grid-template-columns: 30px minmax(0, 1fr) minmax(0, 1fr) 24px; }
+
+.image-tool-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); gap: 8px; }
+.image-tool-item { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 8px; background: #202938; color: #e5eaf2; border: 1px solid #526078; border-radius: 4px; cursor: pointer; overflow-wrap: anywhere; }
+.image-tool-item img { width: 100%; height: 72px; object-fit: contain; }
+.image-tool-item:hover, .image-tool-item:focus-visible { border-color: #8abaff; outline: 2px solid #8abaff; }
