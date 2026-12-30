@@ -62,3 +62,38 @@ test('in-flight status from before a review cannot replace the newly reviewed op
   await f.element('[data-start]').onclick();
   assert.equal(f.calls.find(call => call.url.endsWith('/execute')).body.operation_id, 'a'.repeat(32));
 });
+test('failed review remains visible across empty status refreshes and retains its pairing code', async () => {
+  const f = fixture(); await f.ctx.openReplacementSetup();
+  f.element('#replacementCode').value = 'private-pairing-code';
+  f.ctx.apiPostJson = async () => { throw Error('The surviving server has no recovery signing material.'); };
+  await f.element('[data-preview]').onclick();
+  for (let tick = 0; tick < 3; tick++) { f.interval()(); await new Promise(resolve => setImmediate(resolve)); }
+  assert.equal(f.element('[data-error]').hidden, false);
+  assert.match(f.element('[data-error]').textContent, /no recovery signing material/);
+  assert.equal(f.element('[data-status]').textContent, '');
+  assert.equal(f.element('#replacementCode').value, 'private-pairing-code');
+  f.ctx.apiPostJson = async () => ({ replacement: plan('preview') });
+  await f.element('[data-preview]').onclick();
+  assert.equal(f.element('[data-error]').hidden, true);
+  assert.equal(f.element('#replacementCode').value, '');
+  assert.match(f.element('[data-status]').textContent, /Review the servers/);
+});
+test('an incomplete success response is reported as an error and does not consume the pairing code', async () => {
+  const f = fixture(); await f.ctx.openReplacementSetup();
+  f.element('#replacementCode').value = 'private-pairing-code';
+  f.ctx.apiPostJson = async () => ({ ok: true });
+  await f.element('[data-preview]').onclick();
+  assert.match(f.element('[data-error]').textContent, /did not return a review/);
+  assert.equal(f.element('#replacementCode').value, 'private-pairing-code');
+  f.interval()(); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.element('[data-error]').hidden, false);
+});
+test('a stale status error cannot overwrite a newer successful review', async () => {
+  const f = fixture(); await f.ctx.openReplacementSetup();
+  let rejectStatus;
+  f.ctx.apiGet = async () => new Promise((_resolve, reject) => { rejectStatus = reject; });
+  f.interval()();
+  const reviewing = f.element('[data-preview]').onclick(); f.resolve({ replacement: plan('preview') }); await reviewing;
+  rejectStatus(Error('Old request failed')); await new Promise(resolve => setImmediate(resolve));
+  assert.match(f.element('[data-status]').textContent, /Review the servers/);
+});

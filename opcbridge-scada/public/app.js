@@ -29285,14 +29285,20 @@ async function openReplacementSetup() {
       <p data-review></p>
       <div class="row-actions"><button class="btn primary" data-start hidden>Replace failed server</button><button class="btn" data-cancel hidden>Discard preparation</button><button class="btn" data-retry hidden>Retry current step</button></div>
       <p data-status role="status" aria-live="polite">Checking for an existing replacement…</p>
+      <p data-error role="alert" hidden></p>
     </div></section>`;
   document.body.append(overlay);
   const get = selector => overlay.querySelector(selector);
-  let operation = '', phase = '', busy = false, closed = false, statusReading = false;
+  let operation = '', phase = '', busy = false, closed = false, statusReading = false, failure = '';
+  const clearFailure = () => { failure = ''; get('[data-error]').textContent = ''; get('[data-error]').hidden = true; };
   const terminal = value => ['completed', 'cancelled'].includes(value);
   const show = response => {
     const plan = response.replacement;
-    if (!plan) { get('[data-status]').textContent = 'Enter the replacement address and pairing code to review the change.'; return; }
+    if (!plan) {
+      if (!failure && !operation) get('[data-status]').textContent = 'Enter the replacement address and pairing code to review the change.';
+      return;
+    }
+    if (operation && plan.operation_id === operation && plan.phase !== phase) clearFailure();
     operation = plan.operation_id; phase = plan.phase;
     get('[data-review]').textContent = `${plan.source_hostname} stays active. ${plan.failed_hostname} will be replaced by ${plan.replacement_hostname} (${plan.replacement_address}). The old server will be retired from this pair.`;
     get('[data-inputs]').hidden = phase !== 'preview' && !terminal(phase);
@@ -29304,35 +29310,45 @@ async function openReplacementSetup() {
       : phase === 'completed' ? 'Replacement completed. Both servers are ready for redundancy.'
       : phase === 'cancelled' ? 'Preparation discarded.' : 'Replacement is in progress. You can close this window; restoration continues in the background.');
   };
+  const showAction = response => {
+    if (response?.ok === false || typeof response?.replacement?.operation_id !== 'string' || typeof response?.replacement?.phase !== 'string')
+      throw new Error(response?.error || 'The replacement service did not return a review or progress result.');
+    show(response);
+  };
   const status = async () => {
     if (closed || busy || statusReading) return;
     statusReading = true;
     const capturedOperation = operation;
     try {
       const response = await apiGet('/api/redundancy/replacement/status', { timeoutMs: 10000 });
-      if (!closed && capturedOperation === operation && (phase !== 'preview' || response.replacement?.operation_id === operation)) show(response);
-    } catch (error) { if (!closed) get('[data-status]').textContent = `Status unavailable: ${error.message}. Refreshing status does not restart the replacement.`; }
+      if (!closed && !busy && capturedOperation === operation && (phase !== 'preview' || response.replacement?.operation_id === operation)) show(response);
+    } catch (error) { if (!closed && !busy && capturedOperation === operation && !failure) get('[data-status]').textContent = `Status unavailable: ${error.message}. Refreshing status does not restart the replacement.`; }
     finally { statusReading = false; }
   };
   const run = async (message, action) => {
     if (busy) return; busy = true;
+    clearFailure();
     for (const button of overlay.querySelectorAll('button:not([data-close])')) button.disabled = true;
     get('[data-status]').textContent = message;
     try { await action(); }
-    catch (error) { get('[data-status]').textContent = error.message; }
+    catch (error) {
+      failure = error.message;
+      get('[data-status]').textContent = '';
+      get('[data-error]').textContent = failure; get('[data-error]').hidden = false;
+    }
     finally { busy = false; for (const button of overlay.querySelectorAll('button')) button.disabled = false; }
   };
   get('[data-preview]').onclick = () => run('Checking the replacement and quorum…', async () => {
     const response = await apiPostJson('/api/redundancy/replacement/preview', { replacement_address: get('#replacementAddress').value.trim(), pairing_code: get('#replacementCode').value.trim() });
-    get('#replacementCode').value = ''; show(response);
+    showAction(response); get('#replacementCode').value = '';
   });
   get('[data-start]').onclick = () => run('Starting the replacement. Keep the old server powered off…', async () => {
-    if (phase === 'preview') show(await apiPostJson('/api/redundancy/replacement/prepare', { operation_id: operation }));
+    if (phase === 'preview') showAction(await apiPostJson('/api/redundancy/replacement/prepare', { operation_id: operation }));
     get('[data-status]').textContent = 'Starting the replacement. Keep the old server powered off…';
-    show(await apiPostJson('/api/redundancy/replacement/execute', { operation_id: operation }));
+    showAction(await apiPostJson('/api/redundancy/replacement/execute', { operation_id: operation }));
   });
-  get('[data-retry]').onclick = () => run('Retrying the current replacement step…', async () => show(await apiPostJson('/api/redundancy/replacement/advance', { operation_id: operation })));
-  get('[data-cancel]').onclick = () => run('Discarding preparation…', async () => show(await apiPostJson('/api/redundancy/replacement/cancel', { operation_id: operation })));
+  get('[data-retry]').onclick = () => run('Retrying the current replacement step…', async () => showAction(await apiPostJson('/api/redundancy/replacement/advance', { operation_id: operation })));
+  get('[data-cancel]').onclick = () => run('Discarding preparation…', async () => showAction(await apiPostJson('/api/redundancy/replacement/cancel', { operation_id: operation })));
   const timer = setInterval(() => { void status(); }, 3000);
   get('[data-close]').onclick = () => { closed = true; clearInterval(timer); overlay.remove(); void refreshRedundancyStatus(); };
   await status();
