@@ -84,6 +84,23 @@ quorum cannot grant polling or write authority through the support services.
 Screen synchronization preserves divergent standby edits instead of overwriting
 them, and checks the active role revision before copying a saved screen.
 
+## Failed-server replacement
+
+The first VM-test workflow is available in **Configure Server → Redundancy →
+Replace failed server**, through the shared address. It retires the failed member,
+enrolls a fresh replacement, restores the survivor's applied connection/tag
+Workspace, saved HMI collection and current accounts, and verifies the replacement
+before making it eligible for standby authority. The witness must remain available.
+Cached accounts are preserved if the failed peer was their source; the survivor
+then supplies the pair's accounts. Separately managed external account sources
+are rejected before retirement rather than silently replaced.
+
+The modal shows progress below the actions and can be reopened after refresh.
+Restoration continues without an open browser. See [REPLACEMENT.md](REPLACEMENT.md)
+for recovery details and the VM acceptance checks. This still requires VM
+validation; do not treat automated checks as deployment acceptance. Do not
+reenroll the surviving pair to replace a failed server.
+
 ## Development validation
 
 ```sh

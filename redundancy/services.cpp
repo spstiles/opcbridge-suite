@@ -75,6 +75,8 @@ int main(int argc, char **argv)
             EnrollmentService service(root, instance, runtimeGroup, {}, quorumGroup);
             SetupCoordinator coordinator(root, runtime, option(options, "--system-units", "/etc/systemd/system"), service);
             service.setSetupHandler([&](const auto &path, const auto &body) { return coordinator.dispatch(path, body); });
+            ReplacementWitness witness(root);
+            service.setMaintenanceHandler([&] { if (instance == "witness") witness.tick(); else coordinator.maintenance(); });
             service.bind(runtime, option(options, "--listen", "0.0.0.0"), integerOption(options, "--port", 2383));
             serve(service);
         } else {

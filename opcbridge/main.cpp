@@ -7,6 +7,8 @@
 #include "runtime_config_state.h"
 #include "workspace_prepare.h"
 #include "workspace_prepared_store.h"
+#include "workspace_replacement.h"
+#include "identity_recovery.h"
 #include "connection_names.h"
 // main.cpp - AB/libplctag "OPC bridge core" with:
 //   - JSON-with-comments config for connections/tags
@@ -273,6 +275,8 @@ static std::mutex g_authSessionEventsMutex;
 static std::string g_adminSessionStorePath;
 
 static std::mutex g_userStoreMutex;
+// Serialize complete directory changes, including identity-mode transitions.
+static std::recursive_mutex g_identityOperationMutex;
 
 // Incremented when configuration (drivers/tags) is replaced so the poll loop can
 // safely skip stale work-in-flight.
@@ -3914,8 +3918,7 @@ static bool load_passwords_store(const std::string &path) {
     }
 }
 
-static bool save_passwords_store(const std::string &path) {
-    try {
+static json auth_store_snapshot() {
         json out;
         int timeoutMinutes = 0;
         std::vector<AuthRoleRecord> roles;
@@ -3970,6 +3973,12 @@ static bool save_passwords_store(const std::string &path) {
             };
             out["users"].push_back(rec);
         }
+    return out;
+}
+
+static bool save_passwords_store(const std::string &path) {
+    try {
+        const auto out = auth_store_snapshot();
         write_string_to_file_atomic(path, out.dump(2));
         fs::permissions(path,
                         fs::perms::owner_read | fs::perms::owner_write,
@@ -25536,6 +25545,129 @@ window.addEventListener("load", startAutoRefresh);
                         }
                     });
 
+                    svr.Post("/redundancy/replacement-accounts", [&](const httplib::Request &req, httplib::Response &res) {
+                        auto reply = [&](int status, const json &body) { res.status = status; res.set_content(body.dump(), "application/json"); };
+                        if (!redundancyIo.enabled() || req.remote_addr != "127.0.0.1") { reply(404, {{"ok", false}}); return; }
+                        try {
+                            const auto capability = read_file_to_string("/run/opcbridge-enrollment/accounts-token");
+                            const auto supplied = req.get_header_value("X-OPCBridge-Enrollment");
+                            if (capability.empty() || supplied.size() != capability.size() || CRYPTO_memcmp(supplied.data(), capability.data(), capability.size()) != 0) {
+                                reply(403, {{"ok", false}, {"error", "Local replacement authorization is required."}}); return;
+                            }
+                            const auto body = json::parse(req.body);
+                            const auto id = body.at("operation_id").get<std::string>();
+                            const auto action = body.at("action").get<std::string>();
+                            httplib::Client peer("127.0.0.1", 2382); peer.set_connection_timeout(1,0); peer.set_read_timeout(5,0);
+                            const auto authorized = peer.Post("/replacement-account-authority", {{"X-OPCBridge-Enrollment", capability}}, json{{"operation_id", id}, {"action", action}}.dump(), "application/json");
+                            if (!authorized || authorized->status != 200) { reply(409, {{"ok", false}, {"error", "Account recovery authority could not be confirmed."}}); return; }
+                            const auto proof = json::parse(authorized->body);
+                            if (!proof.value("ok", false)) throw std::runtime_error("Unconfirmed account recovery authority.");
+                            std::lock_guard<std::recursive_mutex> identityOperation(g_identityOperationMutex);
+                            const auto activePath = active_passwords_store_path(configDir);
+                            if ((action != "install" && !fs::exists(activePath)) || !load_passwords_store(activePath)) throw std::runtime_error("Account directory unavailable.");
+                            const auto active = auth_store_snapshot();
+                            if (action != "install") IdentityRecoveryStore::validate(active);
+                            json identity = fs::exists(joinPath(configDir, "identity.json")) ? json::parse(read_file_to_string(joinPath(configDir, "identity.json"))) : json::object();
+                            const bool established = identity.value("recovery_operation", "") == id && identity.value("transport", "") == "redundancy" &&
+                                identity.value("source_member", "") == proof.at("source_member");
+                            if ((proof.value("maintenance", false) || action == "snapshot" || action == "status") && !established) throw std::runtime_error("The account source was changed outside recovery.");
+                            if (action == "promote" || action == "install") {
+                                const bool source = proof.at("source").get<bool>();
+                                if (source && !recoverable_identity_source(identity.value("mode", "local"), identity.value("central_url", ""), proof.at("retired_address"), proof.at("retired_hostname")))
+                                    throw std::runtime_error("The external identity source must not be changed by peer replacement.");
+                                const auto directory = source ? active : body.at("directory");
+                                IdentityRecoveryStore(configDir).install(id, directory, source, proof.at("source_member"),
+                                    proof.at("source_url"), proof.at("source_name"), active);
+                                if (!source) {
+                                    auto settings = json::parse(read_file_to_string(joinPath(configDir, "identity.json")));
+                                    settings["last_sync_ms"] = auth_now_ms(); settings["revision"] = auth_now_ms();
+                                    IdentityRecoveryStore::atomic(joinPath(configDir, "identity.json"), settings.dump(2));
+                                }
+                                if (!load_passwords_store(active_passwords_store_path(configDir))) throw std::runtime_error("Restored account directory could not load.");
+                                if (auth_store_snapshot() != directory) throw std::runtime_error("Restored account directory did not verify.");
+                            } else if (action != "snapshot" && action != "status") throw std::invalid_argument("Invalid account recovery action.");
+                            const auto directory = auth_store_snapshot();
+                            json result{{"ok", true}, {"digest", RedundancySessions::digest(directory.dump())},
+                                {"mode", g_identityCentralMode ? "central" : "local"}, {"source_member", proof.at("source_member")}};
+                            if (action == "snapshot") result["directory"] = directory;
+                            reply(200, result);
+                        } catch (const std::exception &) {
+                            reply(409, {{"ok", false}, {"error", "The account recovery step could not finish. Keeping the current accounts; retry after checking the services."}});
+                        }
+                    });
+
+                    // Private committed-replacement path. Unlike an interactive
+                    // Workspace merge, recovery must survive browser logout.
+                    svr.Post("/redundancy/replacement-workspace", [&](const httplib::Request &req, httplib::Response &res) {
+                        auto reply = [&](int status, const json &body) { res.status = status; res.set_content(body.dump(), "application/json"); };
+                        if (!redundancyIo.enabled() || (req.remote_addr != "127.0.0.1" && req.remote_addr != "::1")) {
+                            reply(404, {{"ok", false}}); return;
+                        }
+                        try {
+                            const auto capability = read_file_to_string("/run/opcbridge-enrollment/accounts-token");
+                            const auto supplied = req.get_header_value("X-OPCBridge-Enrollment");
+                            if (capability.empty() || supplied.size() != capability.size() || CRYPTO_memcmp(supplied.data(), capability.data(), capability.size()) != 0) {
+                                reply(403, {{"ok", false}, {"error", "Local replacement authorization is required."}}); return;
+                            }
+                            const auto body = json::parse(req.body);
+                            const auto id = body.at("operation_id").get<std::string>();
+                            ReplacementWorkspaceStore::operationId(id);
+                            const auto action = body.at("action").get<std::string>();
+                            if (action != "export" && action != "install" && action != "status") throw std::invalid_argument("Invalid replacement Workspace action.");
+                            httplib::Client agent("127.0.0.1", 2382);
+                            agent.set_connection_timeout(1, 0); agent.set_read_timeout(5, 0);
+                            const auto authorized = agent.Post("/replacement-workspace-authority", {{"X-OPCBridge-Enrollment", capability}},
+                                json{{"operation_id", id}, {"action", action}}.dump(), "application/json");
+                            if (!authorized || authorized->status != 200) {
+                                reply(409, {{"ok", false}, {"error", "Could not confirm replacement Workspace authority in quorum."}}); return;
+                            }
+                            const auto proof = json::parse(authorized->body);
+                            const auto revision = proof.at("expected_revision").get<std::string>();
+                            if (!proof.value("ok", false) || !std::regex_match(revision, std::regex("[a-f0-9]{64}")) || proof.at("source") != (action == "export"))
+                                throw std::invalid_argument("Invalid replacement Workspace authority.");
+                            if (action == "export") {
+                                // No driver lock or disk scan on the polling source.
+                                bool loading = false;
+                                { std::lock_guard<std::mutex> lock(g_reloadMutex); loading = g_reloadState.requested || g_reloadState.in_progress; }
+                                const auto snapshot = runtimeConfigState.appliedSnapshot();
+                                const auto serialized = json(snapshot.files).dump();
+                                if (!snapshot.error.empty() || loading || g_full_rebuild_required.load() || RedundancySessions::digest(serialized) != revision) {
+                                    reply(409, {{"ok", false}, {"error", "The applied source Workspace changed or is reloading."}}); return;
+                                }
+                                if (serialized.size() > ReplacementWorkspaceStore::maximumBytes)
+                                    throw std::invalid_argument("The Workspace exceeds the replacement transfer limit.");
+                                reply(200, {{"ok", true}, {"revision", revision}, {"files", snapshot.files}}); return;
+                            }
+                            // Only the held target reaches disk installation.
+                            std::scoped_lock lock(g_reloadMutex, driverMutex);
+                            if (g_reloadState.requested || g_reloadState.in_progress) {
+                                reply(202, {{"ok", true}, {"ready", false}, {"loading", true}, {"revision", revision}}); return;
+                            }
+                            if (action == "install") {
+                                ReplacementWorkspaceStore store(configDir, RedundancySessions::digest);
+                                const auto candidate = store.prepare(id, body.at("files"), revision, load_json_with_comments);
+                                store.install(id, candidate, load_json_with_comments, write_string_to_file_atomic);
+                            }
+                            const auto saved = RuntimeConfigState::capture(configDir, load_json_with_comments);
+                            if (!saved.error.empty()) throw std::runtime_error(saved.error);
+                            const bool ready = RedundancySessions::digest(json(saved.files).dump()) == revision &&
+                                runtimeConfigState.appliedDigest(RedundancySessions::digest) == revision && !g_full_rebuild_required.load() &&
+                                WorkspacePreparedStore(configDir).installing().is_null();
+                            if (action == "install" && !ready) {
+                                g_reloadState.requested = true; g_reloadState.in_progress = false;
+                                g_reloadState.done = false; g_reloadState.ok = false;
+                                g_reloadState.gen = g_configGeneration.fetch_add(1, std::memory_order_relaxed) + 1;
+                                g_reloadState.target_connection_id.clear(); g_reloadState.error.clear();
+                                g_reloadState.opcua_sync = OpcUaSyncResult{}; g_reloadCv.notify_all();
+                            }
+                            reply(ready ? 200 : 202, {{"ok", true}, {"ready", ready}, {"revision", revision}});
+                        } catch (const std::invalid_argument &error) {
+                            reply(400, {{"ok", false}, {"error", error.what()}});
+                        } catch (const std::exception &) {
+                            reply(500, {{"ok", false}, {"error", "The replacement Workspace step could not finish. Its role remains held; retry after checking the services."}});
+                        }
+                    });
+
                     svr.Post("/redundancy/workspace-install", [&](const httplib::Request &req, httplib::Response &res) {
                         auto reply = [&](int status, const std::string &message) {
                             res.status = status;
@@ -28542,6 +28674,7 @@ window.addEventListener("load", startAutoRefresh);
 
 				            // GET /auth/status
 				            svr.Get("/auth/status", [&](const httplib::Request &req, httplib::Response &res) {
+                    std::lock_guard<std::recursive_mutex> identityOperation(g_identityOperationMutex);
 				                // Ensure auth store is loaded so UIs don't show "first-time setup" after a restart
 				                // just because no other /auth/* endpoint has been hit yet.
 				                const std::string passwordsPath = active_passwords_store_path(configDir);
@@ -28645,6 +28778,7 @@ window.addEventListener("load", startAutoRefresh);
 			            });
 
 			            svr.Put("/auth/identity", [&](const httplib::Request &req, httplib::Response &res) {
+                    std::lock_guard<std::recursive_mutex> identityOperation(g_identityOperationMutex);
 			                json resp;
 			                try {
 			                    AdminSessionInfo sess;
@@ -28687,6 +28821,7 @@ window.addEventListener("load", startAutoRefresh);
 			            });
 
 			            svr.Put("/auth/identity/sync-status", [&](const httplib::Request &req, httplib::Response &res) {
+                    std::lock_guard<std::recursive_mutex> identityOperation(g_identityOperationMutex);
 			                json resp;
 			                try {
 			                    AdminSessionInfo sess;
@@ -28717,6 +28852,7 @@ window.addEventListener("load", startAutoRefresh);
 			            // Export/import the portable user directory. Passwords remain PBKDF2 hashes;
 			            // browser-side encryption protects the downloaded transfer file.
 			            svr.Post("/auth/directory/export", [&](const httplib::Request &req, httplib::Response &res) {
+                    std::lock_guard<std::recursive_mutex> identityOperation(g_identityOperationMutex);
 			                json resp;
 			                const std::string passwordsPath = active_passwords_store_path(configDir);
 			                if (!load_passwords_store(passwordsPath)) {
@@ -28797,6 +28933,7 @@ window.addEventListener("load", startAutoRefresh);
 			            });
 
 			            svr.Post("/auth/directory/import", [&](const httplib::Request &req, httplib::Response &res) {
+                    std::lock_guard<std::recursive_mutex> identityOperation(g_identityOperationMutex);
 			                json resp;
 			                try {
 			                    const std::string passwordsPath = active_passwords_store_path(configDir);
@@ -28954,6 +29091,7 @@ window.addEventListener("load", startAutoRefresh);
 			            // POST /auth/touch
 		            // Extends the idle timeout only when the UI reports real user activity.
 		            svr.Post("/auth/touch", [&](const httplib::Request &req, httplib::Response &res) {
+                    std::lock_guard<std::recursive_mutex> identityOperation(g_identityOperationMutex);
 		                json resp;
 		                std::string requestToken = req.get_header_value("X-Admin-Token");
 		                if (requestToken.empty()) {
@@ -28988,6 +29126,7 @@ window.addEventListener("load", startAutoRefresh);
 			            // Debug helper to verify whether the caller's X-Admin-Token header
 			            // matches the service token (does not reveal token value).
 			            svr.Get("/auth/debug", [&](const httplib::Request &req, httplib::Response &res) {
+                    std::lock_guard<std::recursive_mutex> identityOperation(g_identityOperationMutex);
 			                const std::string passwordsPath = active_passwords_store_path(configDir);
 			                load_passwords_store(passwordsPath);
 			                ensure_default_roles();
@@ -29021,6 +29160,7 @@ window.addEventListener("load", startAutoRefresh);
 		            // Body (preferred): { "username": "...", "password": "..." }
 		            // Legacy: username may be omitted only when there is exactly one user.
 		            svr.Post("/auth/login", [&](const httplib::Request &req, httplib::Response &res) {
+                    std::lock_guard<std::recursive_mutex> identityOperation(g_identityOperationMutex);
 	                json resp;
 	                try {
 	                    const std::string passwordsPath = active_passwords_store_path(configDir);
@@ -29194,6 +29334,7 @@ window.addEventListener("load", startAutoRefresh);
 			            // POST /auth/init  (first-time user store setup)
 			            // Body: { "username": "...", "first_name": "...", "last_name": "...", "password": "...", "confirm": "...", "timeoutMinutes": 0, "legacy_password": "..." }
 			            svr.Post("/auth/init", [&](const httplib::Request &req, httplib::Response &res) {
+                    std::lock_guard<std::recursive_mutex> identityOperation(g_identityOperationMutex);
 			                json resp;
 			                try {
 			                    const std::string passwordsPath = active_passwords_store_path(configDir);
@@ -29322,6 +29463,7 @@ window.addEventListener("load", startAutoRefresh);
 
 				            // PUT /auth/timeout  (admin-only)
 				            svr.Put("/auth/timeout", [&](const httplib::Request &req, httplib::Response &res) {
+                    std::lock_guard<std::recursive_mutex> identityOperation(g_identityOperationMutex);
 			                json resp;
 			                try {
 			                    const std::string passwordsPath = active_passwords_store_path(configDir);
@@ -29369,6 +29511,7 @@ window.addEventListener("load", startAutoRefresh);
 			            // ---------- GROUPS (admin-only) ----------
 			            // GET /auth/groups
 				            svr.Get("/auth/groups", [&](const httplib::Request & /*req*/, httplib::Response &res) {
+                    std::lock_guard<std::recursive_mutex> identityOperation(g_identityOperationMutex);
 				                json resp;
 				                try {
 				                    const std::string passwordsPath = active_passwords_store_path(configDir);
@@ -29401,6 +29544,7 @@ window.addEventListener("load", startAutoRefresh);
 				            // POST /auth/groups  (admin-only)
 				            // Body: { id, label, description, permissions }
 				            svr.Post("/auth/groups", [&](const httplib::Request &req, httplib::Response &res) {
+                    std::lock_guard<std::recursive_mutex> identityOperation(g_identityOperationMutex);
 				                json resp;
 				                try {
 				                    const std::string passwordsPath = active_passwords_store_path(configDir);
@@ -29481,6 +29625,7 @@ window.addEventListener("load", startAutoRefresh);
 				            // PUT /auth/groups/<id>  (admin-only)
 				            // Body: { label?, description?, permissions? }
 				            svr.Put(R"(/auth/groups/(.+))", [&](const httplib::Request &req, httplib::Response &res) {
+                    std::lock_guard<std::recursive_mutex> identityOperation(g_identityOperationMutex);
 				                json resp;
 				                try {
 				                    const std::string passwordsPath = active_passwords_store_path(configDir);
@@ -29583,6 +29728,7 @@ window.addEventListener("load", startAutoRefresh);
 
 			            // DELETE /auth/groups/<id>  (admin-only)
 				            svr.Delete(R"(/auth/groups/(.+))", [&](const httplib::Request &req, httplib::Response &res) {
+                    std::lock_guard<std::recursive_mutex> identityOperation(g_identityOperationMutex);
 				                json resp;
 				                try {
 				                    const std::string passwordsPath = active_passwords_store_path(configDir);
@@ -29668,6 +29814,7 @@ window.addEventListener("load", startAutoRefresh);
 
 		            // POST /auth/users  (admin-only)
 			            svr.Post("/auth/users", [&](const httplib::Request &req, httplib::Response &res) {
+                    std::lock_guard<std::recursive_mutex> identityOperation(g_identityOperationMutex);
 			                json resp;
 			                try {
 			                    const std::string passwordsPath = active_passwords_store_path(configDir);
@@ -29773,6 +29920,7 @@ window.addEventListener("load", startAutoRefresh);
 
 		            // POST /auth/change-password (authenticated self-service).
 		            svr.Post("/auth/change-password", [&](const httplib::Request &req, httplib::Response &res) {
+                    std::lock_guard<std::recursive_mutex> identityOperation(g_identityOperationMutex);
 		                json resp;
 		                AdminSessionInfo sess;
 		                if (!is_user_logged_in(req, sess)) {
@@ -29869,6 +30017,7 @@ window.addEventListener("load", startAutoRefresh);
 		            // User may update self: password, name
 		            // Username is immutable (URL path).
 		            svr.Put(R"(/auth/users/(.+))", [&](const httplib::Request &req, httplib::Response &res) {
+                    std::lock_guard<std::recursive_mutex> identityOperation(g_identityOperationMutex);
 		                json resp;
 		                AdminSessionInfo sess;
 		                if (!is_user_logged_in(req, sess)) {
@@ -30070,6 +30219,7 @@ window.addEventListener("load", startAutoRefresh);
 
 		            // DELETE /auth/users/<username>  (admin-only; cannot delete self)
 			            svr.Delete(R"(/auth/users/(.+))", [&](const httplib::Request &req, httplib::Response &res) {
+                    std::lock_guard<std::recursive_mutex> identityOperation(g_identityOperationMutex);
 			                json resp;
 		                try {
 		                    const std::string passwordsPath = active_passwords_store_path(configDir);
@@ -30159,6 +30309,7 @@ window.addEventListener("load", startAutoRefresh);
 
 		            // POST /auth/logout
 		            svr.Post("/auth/logout", [&](const httplib::Request &req, httplib::Response &res) {
+                    std::lock_guard<std::recursive_mutex> identityOperation(g_identityOperationMutex);
 		                json resp;
 		                json body = json::object();
 		                try {

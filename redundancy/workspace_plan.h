@@ -13,6 +13,7 @@
 
 namespace opcbridge::redundancy {
 using Json = nlohmann::json;
+inline constexpr auto replacementKey = "/opcbridge/lab/role/replacement";
 inline constexpr auto planKey = "/opcbridge/lab/role/workspace-plan";
 inline constexpr auto requiredKey = "/opcbridge/lab/role/workspace-required";
 using Transaction = std::function<bool(const std::vector<std::string> &, const std::vector<std::string> &)>;
@@ -91,18 +92,38 @@ inline Json readWorkspacePlan(const Json &record)
     return Json::parse(base64Decode(base64Decode(record.at("value").get<std::string>())));
 }
 
+inline bool replacementPending(const Json &records)
+{
+    const auto plan = readWorkspacePlan(records.value(replacementKey, Json::object()));
+    return !plan.is_null() && plan.value("phase", "") != "cancelled" && plan.value("phase", "") != "completed";
+}
+
+inline bool replacementRoleEligible(const Json &records, const std::string &member)
+{
+    const auto plan = readWorkspacePlan(records.value(replacementKey, Json::object()));
+    if (plan.is_null()) return true;
+    const auto phase = plan.value("phase", "");
+    if (phase == "prepared" || phase == "cancelled" || phase == "completed") return true;
+    const auto source = plan.at("source_member").get<std::string>(), target = plan.at("failed_member").get<std::string>();
+    if ((source != "peer1" && source != "peer2") || (target != "peer1" && target != "peer2") || source == target)
+        throw std::runtime_error("Invalid replacement role identities.");
+    return member == source;
+}
+
 inline bool ownsRevision(const Json &active, const std::string &member, std::int64_t revision)
 {
     return base64Decode(active.value("value", std::string{})) == member && recordRevision(active) == revision;
 }
 
 inline bool compareAndStore(const Json &plan, const std::string &activeKey, const Json &previous,
-                           const Transaction &transaction, const std::vector<std::string> &extraWrites = {})
+                           const Transaction &transaction, const std::vector<std::string> &extraWrites = {},
+                           const std::vector<std::string> &extraCompares = {})
 {
     std::vector<std::string> compares;
     if (!activeKey.empty()) compares.push_back("mod(\"" + activeKey + "\") = \"" +
         std::to_string(plan.at("authority_revision").get<std::int64_t>()) + "\"");
     compares.push_back("mod(\"" + std::string(planKey) + "\") = \"" + std::to_string(recordRevision(previous)) + "\"");
+    compares.insert(compares.end(), extraCompares.begin(), extraCompares.end());
     std::vector<std::string> writes{"put " + std::string(planKey) + " " + base64Encode(plan.dump())};
     writes.insert(writes.end(), extraWrites.begin(), extraWrites.end());
     return transaction(compares, writes);
@@ -111,6 +132,7 @@ inline bool compareAndStore(const Json &plan, const std::string &activeKey, cons
 inline Json recordWorkspacePlan(const Json &intent, const std::string &member, const std::string &activeKey,
                                 const Json &records, const Transaction &transaction)
 {
+    if (replacementPending(records)) throw std::runtime_error("Finish or cancel the server replacement before changing the Workspace.");
     auto plan = workspacePlanPayload(intent);
     const auto previous = records.value(planKey, Json::object());
     if (!ownsRevision(records.value(activeKey, Json::object()), member, plan.at("authority_revision")))
@@ -126,7 +148,7 @@ inline Json recordWorkspacePlan(const Json &intent, const std::string &member, c
     }
     if (!current.is_null() && current.value("phase", std::string{}) == "committed")
         throw std::runtime_error("The committed Workspace change must finish before preparing another.");
-    if (!compareAndStore(plan, activeKey, previous, transaction))
+    if (!compareAndStore(plan, activeKey, previous, transaction, {}, {"mod(\"" + std::string(replacementKey) + "\") = \"" + std::to_string(recordRevision(records.value(replacementKey, Json::object()))) + "\""}))
         throw std::runtime_error("The active peer or Workspace plan changed during validation. Try again.");
     return plan;
 }
@@ -134,6 +156,7 @@ inline Json recordWorkspacePlan(const Json &intent, const std::string &member, c
 inline Json commitWorkspacePlan(const Json &intent, const std::string &member, const std::string &activeKey,
                                 const Json &records, const Transaction &transaction)
 {
+    if (replacementPending(records)) throw std::runtime_error("Finish or cancel the server replacement before applying the Workspace.");
     const auto proposal = workspacePlanPayload(intent);
     const auto previous = records.value(planKey, Json::object());
     auto current = readWorkspacePlan(previous);
@@ -148,7 +171,8 @@ inline Json commitWorkspacePlan(const Json &intent, const std::string &member, c
         throw std::runtime_error("The active peer changed before committing. Prepare the change again.");
     current["phase"] = "committed";
     if (!compareAndStore(current, activeKey, previous, transaction,
-            {"put " + std::string(requiredKey) + " " + proposal.at("candidate_revision").get<std::string>()}))
+            {"put " + std::string(requiredKey) + " " + proposal.at("candidate_revision").get<std::string>()},
+            {"mod(\"" + std::string(replacementKey) + "\") = \"" + std::to_string(recordRevision(records.value(replacementKey, Json::object()))) + "\""}))
         throw std::runtime_error("The active peer or Workspace plan changed before committing. Try again.");
     return current;
 }

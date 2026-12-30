@@ -19,7 +19,7 @@ inline std::pair<std::string, std::string> parsePairingCode(std::string code)
     return {code.substr(0, 64), code.substr(65)};
 }
 
-inline Json validateBundle(const std::string &instance, const Json &body)
+inline Json validateBundle(const std::string &instance, const Json &body, bool replacement = false)
 {
     const auto member = body.at("member").get<std::string>();
     if ((instance == "peer" && member != "peer1" && member != "peer2") ||
@@ -37,7 +37,8 @@ inline Json validateBundle(const std::string &instance, const Json &body)
     for (const auto &key : allowed) if (!config.contains(key)) throw std::invalid_argument("Unsupported quorum configuration.");
     if (config.at("name") != member || config.at("data-dir") != "/var/lib/opcbridge-quorum/" + instance)
         throw std::invalid_argument("Invalid quorum identity or storage path.");
-    if (config.at("initial-cluster-state") != "new" || !config.at("initial-cluster-token").is_string())
+    if (config.at("initial-cluster-state") != (replacement ? "existing" : "new") ||
+        (replacement && (instance != "peer" || body.value("purpose", "") != "replacement")) || !config.at("initial-cluster-token").is_string())
         throw std::invalid_argument("Unsupported quorum configuration.");
     const auto hosts = members(config);
     const std::set<std::string> unique{hosts.at("peer1"), hosts.at("peer2"), hosts.at("witness")};
@@ -86,10 +87,24 @@ public:
     bool installed(const std::string &instance) const
     { validateInstance(instance); return fs::exists(root_ / instance / "etcd.json"); }
 
-    // Storage only: callers start services after this durable, fully validated commit.
-    void install(const std::string &instance, const Json &body)
+    static void validateCredentials(const std::string &instance, const Json &body, bool replacement = false)
     {
-        const auto config = validateBundle(instance, body);
+        const auto config = validateBundle(instance, body, replacement);
+        auto pattern = (fs::temp_directory_path() / "opcbridge-credential-check-XXXXXX").string();
+        std::vector<char> buffer(pattern.begin(), pattern.end()); buffer.push_back('\0');
+        if (!mkdtemp(buffer.data())) throw std::runtime_error("Could not validate member credentials.");
+        const fs::path directory(buffer.data());
+        try {
+            for (const auto &name : bundleFiles) writeAtomic(directory / name, body.at("files").at(name).get<std::string>());
+            validateMemberCertificate(directory, config.at("name"), members(config).at(config.at("name").get<std::string>()));
+            fs::remove_all(directory);
+        } catch (...) { fs::remove_all(directory); throw; }
+    }
+
+    // Storage only: callers start services after this durable, fully validated commit.
+    void install(const std::string &instance, const Json &body, bool replacement = false)
+    {
+        const auto config = validateBundle(instance, body, replacement);
         const auto member = config.at("name").get<std::string>();
         const auto &files = body.at("files");
         const auto destination = root_ / instance;
@@ -98,7 +113,7 @@ public:
             throw std::invalid_argument("An existing redundancy role setup requires review before enrollment.");
         if (installed(instance)) {
             for (const auto &name : bundleFiles)
-                if (fs::is_symlink(destination / name) || readText(destination / name) != files.at(name))
+                if (fs::is_symlink(destination / name) || (name == "etcd.json" ? readJson(destination / name) != config : readText(destination / name) != files.at(name)))
                     throw std::invalid_argument("This machine is already enrolled in a different cluster.");
             return;
         }

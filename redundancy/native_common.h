@@ -72,7 +72,7 @@ inline void syncDirectory(const fs::path &path)
     if (result) throw std::runtime_error("Could not persist configuration directory.");
 }
 
-inline void writeAtomic(const fs::path &path, const std::string &text, mode_t mode = 0600)
+inline void writeAtomic(const fs::path &path, const std::string &text, mode_t mode = 0600, uid_t owner = static_cast<uid_t>(-1), gid_t group = static_cast<gid_t>(-1))
 {
     auto pattern = (path.parent_path() / ("." + path.filename().string() + ".XXXXXX")).string();
     std::vector<char> temporary(pattern.begin(), pattern.end()); temporary.push_back('\0');
@@ -80,7 +80,8 @@ inline void writeAtomic(const fs::path &path, const std::string &text, mode_t mo
     if (fd < 0) throw std::runtime_error("Could not create configuration file.");
     bool closed = false;
     try {
-        if (fcntl(fd, F_SETFD, FD_CLOEXEC) || fchmod(fd, mode)) throw std::runtime_error("Could not protect configuration file.");
+        if (fcntl(fd, F_SETFD, FD_CLOEXEC) ||
+            ((owner != static_cast<uid_t>(-1) || group != static_cast<gid_t>(-1)) && fchown(fd, owner, group)) || fchmod(fd, mode)) throw std::runtime_error("Could not protect configuration file.");
         std::size_t offset = 0;
         while (offset < text.size()) {
             const auto count = write(fd, text.data() + offset, text.size() - offset);

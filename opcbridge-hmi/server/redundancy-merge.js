@@ -13,6 +13,8 @@ const revision = manifest => hash(JSON.stringify([Object.entries(manifest.files)
 function createHmiMerge({ root, images, configPath, configExamplePath, tokenPath = '/run/opcbridge-enrollment/accounts-token', verifySyncAuthority, syncAuthorityPort = 2382 }) {
   const directory = path.join(root, '.redundancy-merge');
   const activePath = path.join(directory, 'active.json');
+  const snapshotPath = path.join(directory, 'replacement-snapshot.json');
+  const snapshotHeld = () => fs.existsSync(snapshotPath);
   const roots = { screens: path.join(root, 'screens'), images };
   let writes = 0;
   const atomic = (file, data) => {
@@ -90,6 +92,30 @@ function createHmiMerge({ root, images, configPath, configExamplePath, tokenPath
     if (manifest.startup && !Object.keys(manifest.files).some(key => key.startsWith('screens/') &&
       key.slice(8).replace(/\.(screen|jsonc)$/i, '') === manifest.startup.replace(/\.(screen|jsonc)$/i, ''))) throw Error('Choose a startup screen included in the result.');
   };
+  // A durable source lock keeps the collection stable across controller/HMI
+  // restarts while a replacement copies it. Runtime reads remain available.
+  const snapshotLock = body => {
+    jobDir(body.id);
+    if (active() || writes) throw Error('Wait for HMI saves or setup merging to finish.');
+    const manifest = inventory();
+    if (Buffer.byteLength(JSON.stringify(manifest)) > 512 * 1024) throw Error('HMI collection metadata exceeds the replacement limit.');
+    validateManifest(manifest);
+    if (snapshotHeld()) {
+      const saved = read(snapshotPath);
+      if (saved.id !== body.id) throw Error('Another replacement holds the HMI collection.');
+      if (saved.manifest.revision !== manifest.revision) throw Error('The replacement source collection changed.');
+      return saved.manifest;
+    }
+    atomic(snapshotPath, JSON.stringify({ id: body.id, manifest }));
+    return manifest;
+  };
+  const snapshotRelease = body => {
+    jobDir(body.id);
+    if (!snapshotHeld()) return { ok: true };
+    if (read(snapshotPath).id !== body.id) throw Error('Another replacement holds the HMI collection.');
+    fs.rmSync(snapshotPath); syncDir(directory);
+    return { ok: true };
+  };
   const syncError = (message, code) => Object.assign(Error(message), { code });
   const statePath = path.join(root, '.redundancy-sync.json');
   const validateKey = key => {
@@ -146,7 +172,7 @@ function createHmiMerge({ root, images, configPath, configExamplePath, tokenPath
       });
       if (!response.ok || !(await response.json()).ok) throw Error('HMI synchronization authority changed or quorum is unavailable.');
     }
-    if (active() || writes) throw syncError('Wait for HMI edits or setup merging to finish before synchronizing.', 'hmi_busy');
+    if (active() || writes || snapshotHeld()) throw syncError('Wait for HMI edits, merging or replacement restoration to finish before synchronizing.', 'hmi_busy');
   };
   const syncDecision = (known, baseline, local, desired, startup = false) => {
     if (local === desired) return 'match';
@@ -154,7 +180,7 @@ function createHmiMerge({ root, images, configPath, configExamplePath, tokenPath
     return 'conflict';
   };
   const syncCatalog = () => {
-    if (active() || writes) throw syncError('Wait for saved HMI changes or setup merging to finish.', 'hmi_busy');
+    if (active() || writes || snapshotHeld()) throw syncError('Wait for saved HMI changes, merging or replacement restoration to finish.', 'hmi_busy');
     const state = loadState();
     return { ...inventory(), sync_base: { files: state.files, startup_known: state.startup_known, startup: state.startup } };
   };
@@ -230,6 +256,7 @@ function createHmiMerge({ root, images, configPath, configExamplePath, tokenPath
   const requireJob = id => { if (active() !== id) throw Error('This HMI merge is not active.'); return loadJob(id); };
   const prepare = async body => {
     const id = body.id; jobDir(id); validateManifest(body.manifest);
+    if (snapshotHeld()) throw Error('The HMI collection is reserved for replacement restoration.');
     const existing = active();
     if (existing && existing !== id) throw Error('Finish or cancel the pending HMI merge first.');
     if (existing) {
@@ -373,6 +400,8 @@ function createHmiMerge({ root, images, configPath, configExamplePath, tokenPath
       try {
         let result;
         switch (req.params.action) {
+          case 'snapshot-lock': result = snapshotLock(req.body); break;
+          case 'snapshot-release': result = snapshotRelease(req.body); break;
           case 'sync-file': result = await syncFile(req.body); break;
           case 'sync-startup': result = await syncStartup(req.body); break;
           case 'sync-ack': result = await syncAck(req.body); break;
@@ -394,6 +423,7 @@ function createHmiMerge({ root, images, configPath, configExamplePath, tokenPath
   const guard = (req, res, next) => {
     if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method) || !/^\/api\/(screens(?:\/|$)|img-files(?:\/|$)|svg-files(?:\/|$)|images?(?:\/|$)|config$)/.test(req.path)) return next();
     if (active()) return res.status(409).json({ error: 'HMI setup merge is in progress. Finish or cancel it in SCADA before editing.' });
+    if (snapshotHeld()) return res.status(409).json({ error: 'Screen edits are paused while the replacement is restored.' });
     writes++;
     let released = false;
     const release = () => { if (!released) { released = true; writes--; } };
@@ -401,6 +431,6 @@ function createHmiMerge({ root, images, configPath, configExamplePath, tokenPath
     res.end = function (...args) { release(); return end.apply(this, args); };
     res.once('finish', release); next();
   };
-  return { router, guard, inventory, prepare, stage, seal, install, finish, release, syncCatalog, syncFile, syncStartup, syncAck, syncImport };
+  return { router, guard, inventory, prepare, stage, seal, install, finish, release, snapshotLock, snapshotRelease, syncCatalog, syncFile, syncStartup, syncAck, syncImport };
 }
 module.exports = { createHmiMerge, revision };

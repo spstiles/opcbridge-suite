@@ -3,23 +3,10 @@
 #include "native_etcd.h"
 #include "switchover.h"
 #include "hmi_sync.h"
+#include "replacement_hmi.h"
 #include <atomic>
 
 namespace opcbridge::redundancy {
-inline bool quorumMemberAvailable(const fs::path &directory, const std::string &address,
-                                  const std::string &member, int port = 2380)
-{
-    httplib::SSLClient client(address, port, (directory / "member.crt").string(), (directory / "member.key").string());
-    client.set_ca_cert_path((directory / "ca.crt").string());
-    client.set_server_certificate_verifier([member](SSL *connection) {
-        std::unique_ptr<X509, decltype(&X509_free)> certificate(SSL_get1_peer_certificate(connection), X509_free);
-        return certificateCommonName(certificate.get()) == member ? httplib::NoDecisionMade : httplib::CertificateRejected;
-    });
-    // The client API is loopback-only. Probe etcd's read-only peer version endpoint.
-    const auto response = httpRequest(client, "GET", "/version", nullptr, {}, 2, 4096);
-    return response.status == 200 && response.body.contains("etcdserver") &&
-        response.body["etcdserver"].is_string() && !response.body["etcdserver"].get<std::string>().empty();
-}
 class PeerService {
 public:
     PeerService(fs::path directory, fs::path controlSocket, int hmiPort = 3000, int corePort = 8080, std::function<Json()> records = {}, Transaction transaction = {}, NativeEtcd::Request requester = {})
@@ -62,14 +49,16 @@ public:
     int statusPort() const { return statusPort_; }
     void setRoleStatusPath(const fs::path &path) { roleStatusPath_ = path; }
     void setPeerPort(int port) { if (port < 1 || port > 65535) throw std::invalid_argument("Invalid peer port."); peerPort_ = port; }
+    void setScadaPort(int port) { if (port < 1 || port > 65535) throw std::invalid_argument("Invalid SCADA port."); scadaPort_ = port; }
     void listen()
     {
         if (!remote_ || !local_) throw std::runtime_error("Peer service is not bound.");
         std::thread localThread([&] { local_->listen_after_bind(); });
         std::thread syncThread([&] { synchronize(); });
         std::thread healthThread([&] { monitorMembers(); });
+        std::thread identityThread([&] { synchronizeAccounts(); });
         remote_->listen_after_bind();
-        stop(); localThread.join(); syncThread.join(); healthThread.join();
+        stop(); localThread.join(); syncThread.join(); healthThread.join(); identityThread.join();
     }
     void stop()
     {
@@ -332,6 +321,7 @@ private:
         const auto role = currentRole(etcd_);
         auto active = role.owner;
         const auto records = etcd_.records();
+        if (replacementPending(records)) return {{"ready", false}, {"reason", "A server replacement is in progress."}, {"active_node", role.owner}, {"revision", role.revision}};
         if (active.empty() && allowVacant) {
             const auto handoff = parseHandoff(records.contains(handoffKey) ? base64Decode(records.at(handoffKey).at("value")) : "");
             if (handoff) active = handoff.target == "peer1" ? "peer2" : "peer1";
@@ -403,6 +393,7 @@ private:
         std::vector<std::string> compares{"mod(\"" + std::string(activeRoleKey) + "\") = \"" + std::to_string(role.revision) + "\"",
             "version(\"" + std::string(handoffKey) + "\") = \"0\"",
             "mod(\"" + std::string(switchResultKey) + "\") = \"" + std::to_string(recordRevision(previous)) + "\""};
+        compares.push_back("mod(\"" + std::string(replacementKey) + "\") = \"" + std::to_string(recordRevision(records.value(replacementKey, Json::object()))) + "\"");
         std::vector<std::string> writes{"put " + std::string(switchResultKey) + " " + base64Encode(result.dump())};
         std::string lease;
         if (ready) {
@@ -441,9 +432,11 @@ private:
     {
         const auto rows = etcd_.records();
         if (currentRole(etcd_) != role || role.owner != member_) throw std::runtime_error("The active server changed. Reopen HMI setup.");
+        if (replacementPending(rows)) throw std::runtime_error("Finish or cancel the server replacement before changing the HMI collection.");
         const auto previous = rows.value(hmiPlanKey, Json::object());
         if (!etcd_.transaction({"mod(\"" + std::string(activeRoleKey) + "\") = \"" + std::to_string(role.revision) + "\"",
-                "mod(\"" + std::string(hmiPlanKey) + "\") = \"" + std::to_string(recordRevision(previous)) + "\""},
+                "mod(\"" + std::string(hmiPlanKey) + "\") = \"" + std::to_string(recordRevision(previous)) + "\"",
+                "mod(\"" + std::string(replacementKey) + "\") = \"" + std::to_string(recordRevision(rows.value(replacementKey, Json::object()))) + "\""},
                 {"put " + std::string(hmiPlanKey) + " " + base64Encode(next.dump())}))
             throw std::runtime_error("The HMI setup or active server changed. Reopen setup.");
     }
@@ -455,7 +448,7 @@ private:
     }
     Json hmiLocal(const std::string &action, const Json &body = nullptr) const
     {
-        if (action == "catalog" || action == "sync-catalog") std::call_once(hmiInitialized_, [&] { requireSuccess(loopbackRequest(hmiPort_, "GET", "/api/screens")); });
+        if (action == "catalog" || action == "sync-catalog" || action == "snapshot-lock") std::call_once(hmiInitialized_, [&] { requireSuccess(loopbackRequest(hmiPort_, "GET", "/api/screens")); });
         const auto token = readText(controlSocket_.parent_path() / "accounts-token");
         httplib::Client client("127.0.0.1", hmiPort_);
         const auto result = httpRequest(client, body.is_null() ? "GET" : "POST", "/api/redundancy-merge/" + action,
@@ -468,9 +461,9 @@ private:
         httplib::SSLClient client(hosts_.at(other_), peerPort_, (directory_ / "member.crt").string(), (directory_ / "member.key").string());
         client.set_ca_cert_path((directory_ / "ca.crt").string());
         const auto expected = other_;
-        client.set_server_certificate_verifier([expected](SSL *connection) {
+        client.set_server_certificate_verifier([this, expected](SSL *connection) {
             std::unique_ptr<X509, decltype(&X509_free)> certificate(SSL_get1_peer_certificate(connection), X509_free);
-            return certificateCommonName(certificate.get()) == expected ? httplib::NoDecisionMade : httplib::CertificateRejected;
+            return enrolledCertificateAllowed(directory_, certificate.get(), expected) ? httplib::NoDecisionMade : httplib::CertificateRejected;
         });
         const auto result = httpRequest(client, body.is_null() ? "GET" : "POST", path, body,
             {{"Cookie", cookie}}, 50, 56 * 1024 * 1024);
@@ -586,12 +579,323 @@ private:
         if (path.empty() || !std::regex_match(digest, std::regex("[0-9a-f]{64}"))) throw std::invalid_argument("Invalid screen revision.");
         return {path, digest};
     }
+    void replacementHmi(bool remote, const httplib::Request &request, httplib::Response &response)
+    {
+        if (!remote) {
+            const auto token = readText(controlSocket_.parent_path() / "accounts-token");
+            if (token.empty() || !constantEqual(request.get_header_value("X-OPCBridge-Enrollment"), token)) throw ServiceError(403, "Local replacement authorization is required.");
+        }
+        std::lock_guard<std::mutex> lock(replacementMutex_);
+        const auto body = Json::parse(request.body);
+        const auto id = body.at("operation_id").get<std::string>(), hmiId = replacementHmiId(id);
+        const auto records = etcd_.records();
+        const auto plan = readWorkspacePlan(records.value(replacementKey, Json::object()));
+        if (plan.is_null() || plan.value("operation_id", "") != id || plan.value("phase", "") != "restoring_hmi" ||
+            plan.value("cluster_identity", "") != cluster_ ||
+            plan.value("source_member", "") != (remote ? other_ : member_) ||
+            plan.value("failed_member", "") != (remote ? member_ : other_) ||
+            !ownsRevision(records.value(activeRoleKey, Json::object()), plan.at("source_member"), plan.at("authority_revision")))
+            throw ServiceError(409, "The confirmed replacement restoration authority changed.");
+        Json result;
+        if (remote) {
+            const auto hold = readJson(directory_.parent_path() / "enrollment/replacement-hold.json");
+            if (hold.value("operation_id", "") != id) throw ServiceError(409, "The replacement role hold could not be confirmed.");
+            const auto action = body.at("action").get<std::string>();
+            const std::set<std::string> allowed{"catalog", "prepare", "stage", "seal", "install", "finish", "release"};
+            if (!allowed.count(action) || (action != "catalog" && body.at("payload").value("id", "") != hmiId))
+                throw ServiceError(400, "Invalid replacement HMI action.");
+            result = hmiLocal(action, action == "catalog" ? Json(nullptr) : body.at("payload"));
+        } else {
+            const auto local = readJson(roleStatusPath_);
+            const auto age = wallTimeMillis() - local.value("updated_ms", std::int64_t{0});
+            if (local.value("member", "") != member_ || local.value("active_node", "") != member_ ||
+                local.value("detail", "") != "Active" || !local.value("quorum_ok", false) || age < 0 || age >= 12000)
+                throw ServiceError(409, "The replacement source is not locally confirmed active.");
+            ReplacementHmiRestore restore(directory_.parent_path() / "enrollment/replacement" / (id + ".hmi.json"),
+                [&](const auto &action, const auto &payload) { return hmiLocal(action, payload); },
+                [&](const auto &action, const auto &payload) { return hmiRemote("/replacement-hmi-step", {{"operation_id", id}, {"action", action}, {"payload", payload}}, ""); });
+            result = restore.step(id);
+        }
+        const auto fresh = etcd_.records();
+        if (recordRevision(fresh.value(replacementKey, Json::object())) != recordRevision(records.value(replacementKey, Json::object())) ||
+            !ownsRevision(fresh.value(activeRoleKey, Json::object()), plan.at("source_member"), plan.at("authority_revision")))
+            throw ServiceError(409, "Replacement authority changed during restoration. Retry after it is confirmed.");
+        jsonReply(response, result);
+    }
+    Json replacementWorkspaceAuthority(bool remote, const httplib::Request &request, const Json &body) const
+    {
+        if (!remote) {
+            const auto token = readText(controlSocket_.parent_path() / "accounts-token");
+            if (token.empty() || !constantEqual(request.get_header_value("X-OPCBridge-Enrollment"), token)) throw ServiceError(403, "Local replacement authorization is required.");
+        }
+        const auto id = body.at("operation_id").get<std::string>(); replacementHmiId(id);
+        const auto records = etcd_.records();
+        const auto plan = readWorkspacePlan(records.value(replacementKey, Json::object()));
+        if (plan.is_null() || plan.value("operation_id", "") != id || plan.value("phase", "") != "restoring_workspace" ||
+            plan.value("cluster_identity", "") != cluster_ ||
+            !ownsRevision(records.value(activeRoleKey, Json::object()), plan.at("source_member"), plan.at("authority_revision")))
+            throw ServiceError(409, "The confirmed replacement Workspace authority changed.");
+        const bool source = plan.value("source_member", "") == member_ && plan.value("failed_member", "") == other_;
+        const bool target = plan.value("source_member", "") == other_ && plan.value("failed_member", "") == member_;
+        if ((!source && !target) || (remote && !target)) throw ServiceError(409, "This server is not the intended replacement Workspace target.");
+        if (target) {
+            const auto hold = readJson(directory_.parent_path() / "enrollment/replacement-hold.json");
+            if (hold.value("operation_id", "") != id) throw ServiceError(409, "The replacement role hold could not be confirmed.");
+        } else {
+            const auto role = readJson(roleStatusPath_);
+            const auto age = wallTimeMillis() - role.value("updated_ms", std::int64_t{0});
+            if (role.value("member", "") != member_ || role.value("active_node", "") != member_ || role.value("detail", "") != "Active" ||
+                !role.value("quorum_ok", false) || age < 0 || age >= 12000) throw ServiceError(409, "The replacement source is not locally confirmed active.");
+        }
+        return {{"ok", true}, {"source", source}, {"expected_revision", plan.at("source_revisions").at("workspace")}, {"authority_revision", plan.at("authority_revision")}};
+    }
+    Json replacementCore(const Json &body) const
+    {
+        httplib::Client client("127.0.0.1", corePort_);
+        return requireSuccess(httpRequest(client, "POST", "/redundancy/replacement-workspace", body,
+            {{"X-OPCBridge-Enrollment", readText(controlSocket_.parent_path() / "accounts-token")}}, 45, 56 * 1024 * 1024));
+    }
+    void replacementWorkspace(bool remote, const httplib::Request &request, httplib::Response &response)
+    {
+        const auto body = Json::parse(request.body);
+        const auto authority = replacementWorkspaceAuthority(remote, request, body);
+        const auto id = body.at("operation_id").get<std::string>();
+        if (request.path == "/replacement-workspace-authority") {
+            const auto action = body.at("action").get<std::string>();
+            if ((authority.at("source") == true && action != "export") || (authority.at("source") == false && action != "status" && action != "install"))
+                throw ServiceError(403, "This replacement Workspace action is not allowed on this server.");
+            jsonReply(response, authority); return;
+        }
+        std::lock_guard<std::mutex> lock(replacementMutex_);
+        Json result;
+        if (remote) {
+            const auto action = body.at("action").get<std::string>();
+            if (action != "status" && action != "install") throw ServiceError(400, "Invalid replacement Workspace action.");
+            result = replacementCore(body);
+        } else {
+            if (authority.at("source") != true) throw ServiceError(409, "Restore the Workspace from the surviving active server.");
+            const auto workspace = localWorkspaceStatus();
+            if (!workspace.value("ready_for_takeover", false) || workspace.at("digest") != authority.at("expected_revision"))
+                throw ServiceError(409, "The source Workspace changed after replacement preparation.");
+            result = requireSuccess(peer("POST", "/replacement-workspace-step", {{"operation_id", id}, {"action", "status"}}, {}, 50));
+            if (!result.value("ready", false) && !result.value("loading", false)) {
+                const auto exported = replacementCore({{"operation_id", id}, {"action", "export"}});
+                if (exported.at("revision") != authority.at("expected_revision")) throw ServiceError(409, "The exported Workspace does not match its source revision.");
+                result = requireSuccess(peer("POST", "/replacement-workspace-step", {{"operation_id", id}, {"action", "install"}, {"files", exported.at("files")}}, {}, 50));
+            }
+        }
+        const auto fresh = replacementWorkspaceAuthority(remote, request, body);
+        if (fresh != authority || result.at("revision") != authority.at("expected_revision")) throw ServiceError(409, "Replacement Workspace authority changed during restoration.");
+        if (!remote) {
+            const auto applied = localWorkspaceStatus();
+            if (!applied.value("ready_for_takeover", false) || applied.at("digest") != authority.at("expected_revision"))
+                throw ServiceError(409, "The applied source Workspace changed during restoration.");
+        }
+        jsonReply(response, result);
+    }
+    Json replacementAccountProof(bool remote, const httplib::Request &request, const Json &body) const
+    {
+        if (!remote) {
+            const auto token = readText(controlSocket_.parent_path() / "accounts-token");
+            if (token.empty() || !constantEqual(request.get_header_value("X-OPCBridge-Enrollment"), token)) throw ServiceError(403, "Local account recovery authorization is required.");
+        }
+        const auto id = body.at("operation_id").get<std::string>(); replacementHmiId(id);
+        const auto records = etcd_.records();
+        const auto plan = readWorkspacePlan(records.value(replacementKey, Json::object()));
+        const auto phase = plan.is_null() ? "" : plan.value("phase", "");
+        const bool maintenance = phase == "completed";
+        if (plan.is_null() || plan.value("operation_id", "") != id || plan.value("cluster_identity", "") != cluster_ ||
+            (phase != "restoring_accounts" && phase != "verifying" && phase != "admitting" && !maintenance)) throw ServiceError(409, "Account recovery authority changed.");
+        if (!maintenance && !ownsRevision(records.value(activeRoleKey, Json::object()), plan.at("source_member"), plan.at("authority_revision")))
+            throw ServiceError(409, "The account recovery source lost authority.");
+        const bool source = plan.value("source_member", "") == member_ && plan.value("failed_member", "") == other_;
+        const bool target = plan.value("source_member", "") == other_ && plan.value("failed_member", "") == member_;
+        if ((!source && !target) || (remote && !target)) throw ServiceError(409, "Unexpected account recovery member.");
+        if (target && !maintenance) {
+            const auto path = directory_.parent_path() / "enrollment/replacement-hold.json";
+            if (fs::exists(path)) {
+                if (readJson(path).value("operation_id", "") != id) throw ServiceError(409, "The replacement role hold could not be confirmed.");
+            } else {
+                const auto journal = readJson(directory_.parent_path() / "enrollment/replacement-target.json");
+                if (replacementRoleEligible(records, member_) || journal.value("operation_id", "") != id ||
+                    (journal.value("phase", "") != "role_enabled" && journal.value("phase", "") != "role_enabling")) throw ServiceError(409, "The replacement role hold could not be confirmed.");
+            }
+        }
+        const auto action = body.at("action").get<std::string>();
+        if ((action == "promote" && (!source || phase != "restoring_accounts")) ||
+            (action == "snapshot" && !source) || (action == "install" && !target) ||
+            (action == "pause" && phase != "restoring_accounts") ||
+            (action != "promote" && action != "snapshot" && action != "install" && action != "status" && action != "pause"))
+            throw ServiceError(403, "This account recovery action is not allowed on this server.");
+        return {{"ok", true}, {"source", source}, {"source_member", plan.at("source_member")},
+            {"source_name", plan.at("source_hostname")}, {"source_url", "http://" + hosts_.at(plan.at("source_member").get<std::string>()).get<std::string>() + ":8080"},
+            {"retired_address", plan.value("failed_address", "")}, {"retired_hostname", plan.value("failed_hostname", "")},
+            {"maintenance", maintenance}, {"authority_revision", maintenance ? Json(nullptr) : plan.at("authority_revision")}};
+    }
+    Json accountCore(const Json &body) const
+    {
+        return requireSuccess(loopbackRequest(corePort_, "POST", "/redundancy/replacement-accounts", body,
+            {{"X-OPCBridge-Enrollment", readText(controlSocket_.parent_path() / "accounts-token")}}, 15));
+    }
+    void pauseAccountSync(const std::string &id) const
+    {
+        requireSuccess(loopbackRequest(scadaPort_, "POST", "/api/redundancy/accounts-local", {{"action", "replacement-pause"}, {"operation_id", id}},
+            {{"X-OPCBridge-Enrollment", readText(controlSocket_.parent_path() / "accounts-token")}}, 15));
+    }
+    Json transferAccounts(const std::string &id, bool maintenance)
+    {
+        if (!maintenance) { pauseAccountSync(id); accountCore({{"operation_id", id}, {"action", "promote"}}); }
+        const auto directory = accountCore({{"operation_id", id}, {"action", "snapshot"}});
+        const auto copied = requireSuccess(peer("POST", "/replacement-account-step", {{"operation_id", id}, {"action", "install"},
+            {"directory", directory.at("directory")}}, {}, 30));
+        const auto after = accountCore({{"operation_id", id}, {"action", "status"}});
+        return {{"ok", true}, {"ready", directory.at("digest") == copied.at("digest") && after.at("digest") == directory.at("digest") && after.at("mode") == "local" && copied.at("mode") == "central"}, {"digest", after.at("digest")}};
+    }
+    void synchronizeAccounts()
+    {
+        while (!stopping_) {
+            try {
+                const auto plan = readWorkspacePlan(etcd_.records().value(replacementKey, Json::object()));
+                if (!plan.is_null() && plan.value("phase", "") == "completed") {
+                    const auto id = plan.at("operation_id").get<std::string>();
+                    if (plan.at("source_member") == member_) {
+                        std::lock_guard<std::mutex> lock(replacementMutex_);
+                        transferAccounts(id, true);
+                    } else {
+                        const auto path = directory_.parent_path() / "enrollment/replacement-target.json";
+                        if (fs::exists(path)) { auto saved = readJson(path); if (saved.value("operation_id", "") == id && saved.value("phase", "") == "role_enabled") { saved["phase"] = "completed"; writeJson(path, saved); } }
+                    }
+                }
+            } catch (const std::exception &) { /* Keep the last verified cached accounts if the source is offline. */ }
+            for (int i = 0; i < 100 && !stopping_; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+    }
+    void replacementAccounts(bool remote, const httplib::Request &request, httplib::Response &response)
+    {
+        const auto body = Json::parse(request.body);
+        const auto proof = replacementAccountProof(remote, request, body);
+        if (request.path == "/replacement-account-authority") { jsonReply(response, proof); return; }
+        std::lock_guard<std::mutex> lock(replacementMutex_);
+        const auto id = body.at("operation_id").get<std::string>();
+        Json result;
+        if (remote) {
+            if (!proof.value("maintenance", false) && body.at("action") == "install") pauseAccountSync(id);
+            result = accountCore(body);
+        } else {
+            if (proof.at("source") != true) throw ServiceError(409, "Restore accounts from the surviving source.");
+            result = transferAccounts(id, proof.at("maintenance"));
+        }
+        if (replacementAccountProof(remote, request, body) != proof) throw ServiceError(409, "Account recovery authority changed during transfer.");
+        jsonReply(response, result);
+    }
+    Json finalReplacementProof(const Json &plan) const
+    {
+        const auto id = plan.at("operation_id").get<std::string>();
+        const auto workspace = localWorkspaceStatus();
+        const auto hmi = plan.at("source_member") == member_ ? hmiLocal("snapshot-lock", {{"id", replacementHmiId(id)}}) : hmiLocal("catalog");
+        const auto accounts = accountCore({{"operation_id", id}, {"action", "status"}});
+        const bool ready = workspace.value("ready_for_takeover", false) && workspace.at("digest") == plan.at("restored_workspace_revision") &&
+            hmi.at("revision") == plan.at("restored_hmi_revision") && accounts.at("digest") == plan.at("restored_accounts_digest") &&
+            accounts.at("mode") == (plan.at("source_member") == member_ ? "local" : "central");
+        return {{"ready", ready}, {"workspace", workspace.at("digest")}, {"hmi", hmi.at("revision")}, {"accounts", accounts.at("digest")}};
+    }
+    void replacementFinal(bool remote, const httplib::Request &request, httplib::Response &response)
+    {
+        auto body = Json::parse(request.body); body["action"] = "status";
+        const auto proof = replacementAccountProof(remote, request, body);
+        std::lock_guard<std::mutex> lock(replacementMutex_);
+        const auto records = etcd_.records(); const auto plan = readWorkspacePlan(records.value(replacementKey, Json::object()));
+        const auto phase = plan.value("phase", "");
+        if (phase != "verifying" && phase != "admitting" && request.path != "/replacement-complete-cleanup") throw ServiceError(409, "Replacement is not awaiting final verification.");
+        const auto id = body.at("operation_id").get<std::string>();
+        if (request.path == "/replacement-complete-cleanup") {
+            if (remote || phase != "completed" || proof.at("source") != true) throw ServiceError(409, "The replacement completion is not confirmed.");
+            hmiLocal("snapshot-release", {{"id", replacementHmiId(id)}});
+            writeJson(directory_.parent_path() / "enrollment/accounts.json", {{"cluster_identity", replacementSetupIdentity(directory_.parent_path())},
+                {"source", member_}, {"source_address", hosts_.at(member_)}, {"shared_login_verified", true}});
+            jsonReply(response, {{"ok", true}}); return;
+        }
+        if (request.path == "/replacement-admission-proof" || request.path == "/replacement-final-proof") {
+            jsonReply(response, finalReplacementProof(plan)); return;
+        }
+        if (proof.at("source") != true) throw ServiceError(409, "Final verification must run on the surviving source.");
+        const auto local = finalReplacementProof(plan);
+        if (!local.value("ready", false)) { jsonReply(response, {{"ok", true}, {"ready", false}, {"accounts_changed", local.at("accounts") != plan.at("restored_accounts_digest")}}); return; }
+        const auto target = requireSuccess(peer("POST", "/replacement-final-proof", body));
+        if (!target.value("ready", false)) { jsonReply(response, {{"ok", true}, {"ready", false}, {"accounts_changed", target.at("accounts") != plan.at("restored_accounts_digest")}}); return; }
+        const auto action = request.path == "/replacement-final-enable" ? "enable" : "prepare";
+        const auto admitted = requireSuccess(peer("POST", "/replacement-admission", {{"operation_id", id}, {"action", action}}, {}, 30));
+        if (replacementAccountProof(false, request, body) != proof) throw ServiceError(409, "Final replacement authority changed.");
+        jsonReply(response, admitted);
+    }
+    void refreshReplacementAccounts(bool remote, const httplib::Request &request, httplib::Response &response)
+    {
+        if (!remote) {
+            const auto token = readText(controlSocket_.parent_path() / "accounts-token");
+            if (token.empty() || !constantEqual(request.get_header_value("X-OPCBridge-Enrollment"), token)) throw ServiceError(403, "Local account synchronization authorization is required.");
+        }
+        const auto plan = readWorkspacePlan(etcd_.records().value(replacementKey, Json::object()));
+        if (plan.is_null() || plan.value("phase", "") != "completed") throw ServiceError(409, "Wait for replacement to complete before refreshing its account cache.");
+        const auto id = plan.at("operation_id").get<std::string>();
+        Json result;
+        if (remote) {
+            if (plan.at("source_member") != member_ || plan.at("failed_member") != other_ || Json::parse(request.body).value("operation_id", "") != id)
+                throw ServiceError(409, "The account synchronization source changed.");
+            std::lock_guard<std::mutex> lock(replacementMutex_);
+            result = transferAccounts(id, true);
+        } else {
+            if (plan.at("source_member") != other_ || plan.at("failed_member") != member_) throw ServiceError(409, "This server already holds the source account directory.");
+            // Do not hold the target mutex while the source pushes its update.
+            result = requireSuccess(peer("POST", "/replacement-account-refresh", {{"operation_id", id}}, {}, 30));
+        }
+        if (!result.value("ready", false)) throw ServiceError(409, "Accounts changed during synchronization. Retry to confirm the cache.");
+        jsonReply(response, result);
+    }
     void handle(bool remote, const httplib::Request &request, httplib::Response &response)
     {
         try {
             if (remote) {
                 std::unique_ptr<X509, decltype(&X509_free)> certificate(request.ssl ? SSL_get1_peer_certificate(const_cast<SSL *>(request.ssl)) : nullptr, X509_free);
-                if (certificateCommonName(certificate.get()) != other_) { jsonReply(response, {{"ok", false}}, 403); return; }
+                if (!enrolledCertificateAllowed(directory_, certificate.get(), other_)) { jsonReply(response, {{"ok", false}}, 403); return; }
+            }
+            if (request.method == "POST" && ((!remote && request.path == "/replacement-hmi-restore") || (remote && request.path == "/replacement-hmi-step"))) {
+                replacementHmi(remote, request, response); return;
+            }
+            if (request.method == "POST" && ((!remote && (request.path == "/replacement-workspace-restore" || request.path == "/replacement-workspace-authority")) || (remote && request.path == "/replacement-workspace-step"))) {
+                replacementWorkspace(remote, request, response); return;
+            }
+            if (request.method == "POST" && ((!remote && (request.path == "/replacement-account-authority" || request.path == "/replacement-accounts-restore")) || (remote && request.path == "/replacement-account-step"))) {
+                replacementAccounts(remote, request, response); return;
+            }
+            if (request.method == "POST" && request.path == "/replacement-account-refresh") { refreshReplacementAccounts(remote, request, response); return; }
+            if (request.method == "POST" && ((!remote && (request.path == "/replacement-final-verify" || request.path == "/replacement-final-enable" || request.path == "/replacement-admission-proof" || request.path == "/replacement-complete-cleanup")) || (remote && request.path == "/replacement-final-proof"))) {
+                replacementFinal(remote, request, response); return;
+            }
+            if (remote && request.method == "GET" && request.path == "/identity-source-claim") {
+                const auto records = etcd_.records();
+                const auto replacement = readWorkspacePlan(records.value(replacementKey, Json::object()));
+                if (!replacement.is_null() && replacementPending(records) && replacement.value("failed_member", "") == member_)
+                    throw ServiceError(409, "The replacement account source has not completed restoration.");
+                jsonReply(response, {{"ok", true}, {"member", member_}, {"cluster_identity", cluster_}, {"ready", true}}); return;
+            }
+            if (!remote && request.method == "POST" && request.path == "/identity-source-proof") {
+                const auto token = readText(controlSocket_.parent_path() / "accounts-token");
+                if (!constantEqual(request.get_header_value("X-OPCBridge-Enrollment"), token)) throw ServiceError(403, "Local identity synchronization authentication is required.");
+                const auto address = Json::parse(request.body).at("source_address").get<std::string>();
+                const auto records = etcd_.records();
+                const auto replacement = readWorkspacePlan(records.value(replacementKey, Json::object()));
+                if (!replacement.is_null() && replacement.value("failed_member", "") == other_ && replacement.value("failed_address", "") == address &&
+                    (replacementPending(records) || (replacement.value("phase", "") == "completed" && replacement.value("replacement_address", "") != address)))
+                    throw ServiceError(409, "The previous account source is being replaced. Keeping the cached accounts.");
+                if (address != hosts_.at(other_)) { jsonReply(response, {{"ok", true}, {"required", false}}); return; }
+                const auto proof = requireSuccess(peer("GET", "/identity-source-claim", nullptr, {}, 3));
+                if (!proof.value("ready", false) || proof.value("member", "") != other_ || proof.value("cluster_identity", "") != cluster_)
+                    throw ServiceError(409, "The redundant account source identity could not be confirmed.");
+                jsonReply(response, {{"ok", true}, {"required", true}}); return;
+            }
+            if (remote && request.method == "POST" && request.path == "/recovery-fetch") {
+                const auto result = unixRequest(controlSocket_, "POST", "/recovery-export", Json::object());
+                jsonReply(response, result.body, result.status); return;
             }
             if (request.method == "POST" && request.path == "/hmi-sync-authority" && !remote) { hmiSyncAuthority(request, response); return; }
             if (request.method == "GET" && remote && (request.path == "/hmi-sync-catalog" || request.path == "/hmi-sync-file")) { hmiSyncSource(request, response); return; }
@@ -607,7 +911,7 @@ private:
             }
             if (request.body.size() > 16 * 1024 * 1024) throw std::invalid_argument("Peer request exceeds the size limit.");
             if (request.method == "POST") {
-                const std::set<std::string> setupPaths{"/accounts-action", "/activation-check", "/activation-guard", "/activation-start"};
+                const std::set<std::string> setupPaths{"/accounts-action", "/activation-check", "/activation-guard", "/activation-start", "/replacement-admission"};
                 if (remote && setupPaths.count(request.path)) {
                     if (request.body.empty() || request.body.size() > 128 * 1024) throw std::invalid_argument("Invalid peer setup request.");
                     const auto result = unixRequest(controlSocket_, "POST", request.path, Json::parse(request.body));
@@ -622,6 +926,18 @@ private:
                 jsonReply(response, {{"ok", false}, {"error", "Unsupported peer action."}}, 404); return;
             }
             if (!remote && (request.path == "/workspace-plan" || request.path == "/workspace-authority")) { workspacePlanRequest(request, response); return; }
+            if (request.method == "GET" && request.path == "/replacement-source-snapshot" && !remote) {
+                const auto role = currentRole(etcd_);
+                if (role.owner != member_) throw std::runtime_error("The replacement source must be the confirmed active server.");
+                const auto workspace = localWorkspaceStatus();
+                if (!workspace.value("ready_for_takeover", false)) throw std::runtime_error("Wait for the source Workspace apply to finish.");
+                auto saved = catalog(); saved.erase("applied_revision");
+                const auto identity = localCore("/auth/status").value("identity", Json::object());
+                const Json snapshot{{"workspace", workspace.at("digest")}, {"workspace_saved", sha256(saved.dump())}, {"hmi", hmiSyncCatalog().at("revision")},
+                    {"account_source", {{"mode", identity.value("mode", "local")}, {"url", identity.value("central_url", "")}}}};
+                if (currentRole(etcd_) != role) throw std::runtime_error("The active source changed while reading its configuration.");
+                jsonReply(response, snapshot); return;
+            }
             if (request.path == "/workspace-revision" && remote) { jsonReply(response, localWorkspaceStatus()); return; }
             if (request.path == "/workspace-catalog" && remote) {
                 auto result = catalog(); result["applied_revision"] = localWorkspaceDigest(); result["ok"] = true; result["complete"] = true;
@@ -712,17 +1028,30 @@ private:
             for (int i = 0; i < 100 && !stopping_; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
     }
+    void synchronizeRecovery()
+    {
+        const auto status = unixRequest(controlSocket_, "POST", "/recovery-status", Json::object());
+        if (status.status == 200 && status.body.value("ready", false)) return;
+        const auto result = peer("POST", "/recovery-fetch", Json::object(), {}, 3);
+        if (result.status != 200 || !result.body.contains("material")) return;
+        requireSuccess(unixRequest(controlSocket_, "POST", "/recovery-install", result.body.at("material")));
+    }
     void synchronize()
     {
         std::int64_t lastSync = 0;
         Json lastMatching = nullptr;
+        int recoveryRetry = 0;
         while (!stopping_) {
+            if (recoveryRetry-- <= 0) {
+                try { synchronizeRecovery(); } catch (const std::exception &) {}
+                recoveryRetry = 30;
+            }
             ActiveRole role; bool quorum = false;
             try {
                 std::lock_guard<std::mutex> screenLock(screenMutex_);
                 role = currentRole(etcd_); quorum = true;
                 try { refreshSwitchResult(role); } catch (const std::exception &) {}
-                if (hmiMergePending()) {
+                if (replacementPending(etcd_.records()) || hmiMergePending()) {
                     publish(makeSummary(true, role, summary().value("standby_reachable", Json(nullptr)), "pending", lastSync));
                 } else
                 if (role.owner == other_) {
@@ -750,7 +1079,7 @@ private:
     }
     fs::path directory_, controlSocket_, roleStatusPath_ = "/run/opcbridge-redundancy-role/status.json";
     NativeEtcd etcd_;
-    int hmiPort_, corePort_;
+    int hmiPort_, corePort_, scadaPort_ = 3010;
     int remotePort_ = -1, statusPort_ = -1, peerPort_ = 2381;
     std::string member_, other_, cluster_;
     Json hosts_, legacyRevisions_ = Json::object(), summary_, memberHealth_ = nullptr, readiness_ = Json::object(), switchResult_ = nullptr;
@@ -758,7 +1087,7 @@ private:
     std::chrono::steady_clock::time_point membersSampled_{};
     bool legacyHistory_ = false;
     mutable std::once_flag hmiInitialized_;
-    mutable std::mutex summaryMutex_, lifecycleMutex_, screenMutex_, switchMutex_;
+    mutable std::mutex summaryMutex_, lifecycleMutex_, screenMutex_, switchMutex_, replacementMutex_;
     std::chrono::steady_clock::time_point sampled_ = std::chrono::steady_clock::now();
     std::atomic<bool> stopping_{false};
     std::unique_ptr<httplib::Server> local_;

@@ -60,6 +60,12 @@ public:
         return !initialized_ || !saved.error.empty() || saved.files != applied_;
     }
 
+    Snapshot appliedSnapshot() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!initialized_) return {{}, "The applied Workspace is not available yet."};
+        return {applied_, {}};
+    }
+
     template<class Digest>
     std::string appliedDigest(Digest digest) const {
         std::lock_guard<std::mutex> lock(mutex_);

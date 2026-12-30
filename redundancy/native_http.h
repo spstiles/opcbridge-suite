@@ -98,7 +98,8 @@ inline Json bootstrapRequest(const std::string &address, const std::optional<std
     const auto host = ipv4(address);
     std::string fingerprint, token;
     if (code) std::tie(fingerprint, token) = parsePairingCode(*code);
-    if (path != "/identity" && path != "/enroll") throw std::invalid_argument("Unsupported enrollment action.");
+    if (path != "/identity" && path != "/enroll" && path != "/replacement-enroll") throw std::invalid_argument("Unsupported enrollment action.");
+    if (path == "/replacement-enroll" && !code) throw std::invalid_argument("Replacement enrollment requires the new server's pairing code.");
     httplib::SSLClient client(host, port);
     if (code) {
         client.set_server_certificate_verifier([fingerprint](SSL *connection) {
@@ -115,6 +116,33 @@ inline Json bootstrapRequest(const std::string &address, const std::optional<std
     return requireSuccess(httpRequest(client, body.is_null() ? "GET" : "POST", path, body, headers, 100, 256 * 1024));
 }
 
+inline bool enrolledCertificateAllowed(const fs::path &directory, X509 *certificate, const std::string &member)
+{
+    if (certificateCommonName(certificate) != member) return false;
+    const auto registry = directory.parent_path() / "peer-identities.json";
+    // Older installations have only CA authentication until the recovery update
+    // installs the roster. Once present, a missing/corrupt identity fails closed.
+    if (!fs::exists(registry)) return true;
+    try {
+        const auto identities = readJson(registry);
+        return constantEqual(identities.at(member).get<std::string>(), certificateFingerprint(certificate));
+    } catch (const std::exception &) { return false; }
+}
+
+inline bool quorumMemberAvailable(const fs::path &directory, const std::string &address,
+                                  const std::string &member, int port = 2380)
+{
+    httplib::SSLClient client(address, port, (directory / "member.crt").string(), (directory / "member.key").string());
+    client.set_ca_cert_path((directory / "ca.crt").string());
+    client.set_server_certificate_verifier([member, directory](SSL *connection) {
+        std::unique_ptr<X509, decltype(&X509_free)> certificate(SSL_get1_peer_certificate(connection), X509_free);
+        return enrolledCertificateAllowed(directory, certificate.get(), member) ? httplib::NoDecisionMade : httplib::CertificateRejected;
+    });
+    // The client API is loopback-only. Probe etcd's read-only peer version endpoint.
+    const auto response = httpRequest(client, "GET", "/version", nullptr, {}, 2, 4096);
+    return response.status == 200 && response.body.contains("etcdserver") &&
+        response.body["etcdserver"].is_string() && !response.body["etcdserver"].get<std::string>().empty();
+}
 inline HttpReply authenticatedPeerRequest(const fs::path &directory, const std::string &address,
                                          const std::string &method, const std::string &path,
                                          const Json &body = nullptr, const httplib::Headers &headers = {},
@@ -127,9 +155,9 @@ inline HttpReply authenticatedPeerRequest(const fs::path &directory, const std::
     if (members(config).at(other) != ipv4(address)) throw std::invalid_argument("The request must target the other enrolled server.");
     httplib::SSLClient client(address, port, (directory / "member.crt").string(), (directory / "member.key").string());
     client.set_ca_cert_path((directory / "ca.crt").string());
-    client.set_server_certificate_verifier([other](SSL *connection) {
+    client.set_server_certificate_verifier([other, directory](SSL *connection) {
         std::unique_ptr<X509, decltype(&X509_free)> certificate(SSL_get1_peer_certificate(connection), X509_free);
-        return certificateCommonName(certificate.get()) == other ? httplib::NoDecisionMade : httplib::CertificateRejected;
+        return enrolledCertificateAllowed(directory, certificate.get(), other) ? httplib::NoDecisionMade : httplib::CertificateRejected;
     });
     return httpRequest(client, method, path, body, headers, timeout);
 }

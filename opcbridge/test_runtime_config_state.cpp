@@ -18,8 +18,13 @@ int main() {
     put("tags/A.json", R"({"connection_id":"A","tags":[]})");
     put("connections/B.json", R"({"id":"B","enabled":true})");
     RuntimeConfigState state;
+    assert(!state.appliedSnapshot().error.empty());
     const auto initial = capture();
     state.applied(initial);
+    auto exported = state.appliedSnapshot();
+    assert(exported.error.empty() && exported.files == initial.files);
+    exported.files.clear();
+    assert(state.appliedSnapshot().files == initial.files);
     int digestCalls = 0;
     auto digest = [&](const std::string &serialized) {
         ++digestCalls;
@@ -40,6 +45,7 @@ int main() {
     assert(state.pending(capture()));
     put("connections/B.json", R"({"id":"B","enabled":false})");
     state.applied(forReload); // A newer save during the load must not be cleared.
+    assert(state.appliedSnapshot().files == forReload.files);
     assert(state.appliedDigest(digest) != initialDigest);
     assert(state.pending(capture()));
     state.applied(capture(), "B");

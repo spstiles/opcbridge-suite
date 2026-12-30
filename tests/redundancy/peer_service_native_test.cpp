@@ -16,6 +16,13 @@ struct LocalApplication {
     std::map<std::string, std::string> images;
     std::string startup;
     Json mergeJobs = Json::object();
+    Json replacementWorkspaceFiles = Json::object();
+    bool replacementWorkspaceReady = false, replacementWorkspaceLoading = false;
+    int replacementWorkspaceInstalls = 0;
+    Json accountDirectory{{"timeoutMinutes", 0}, {"groups", Json::array()}, {"users", Json::array({{{"username", "current-operator"}, {"kdf", {{"hashB64", "current-password-hash"}}}}})}};
+    std::string accountMode = "central";
+    bool accountRecovered = false;
+    int pausedAccountSyncs = 0;
     Json syncBase{{"files", Json::object()}, {"startup_known", false}, {"startup", ""}};
     std::atomic<bool> failMergeInstall{false}, failMergeSeal{false}, allowWrites{true}, operatorOnly{false};
     Json mergeCatalog() const {
@@ -48,6 +55,29 @@ struct LocalApplication {
         });
         server.Get("/redundancy/workspace-revision", [&](const auto &, auto &response) {
             jsonReply(response, {{"digest", std::string(64, 'a')}, {"ready_for_takeover", true}});
+        });
+        server.Post("/redundancy/replacement-workspace", [&](const auto &request, auto &response) {
+            if (request.get_header_value("X-OPCBridge-Enrollment") != "test-capability") { jsonReply(response, {{"ok", false}}, 403); return; }
+            const auto body = Json::parse(request.body); std::lock_guard<std::mutex> lock(mutex);
+            if (body.at("action") == "export") { jsonReply(response, {{"ok", true}, {"revision", std::string(64, 'a')}, {"files", replacementWorkspaceFiles}}); return; }
+            if (body.at("action") == "install") {
+                replacementWorkspaceFiles = body.at("files"); replacementWorkspaceLoading = true; ++replacementWorkspaceInstalls;
+            }
+            jsonReply(response, {{"ok", true}, {"ready", replacementWorkspaceReady}, {"loading", replacementWorkspaceLoading}, {"revision", std::string(64, 'a')}});
+        });
+        server.Post("/api/redundancy/accounts-local", [&](const auto &request, auto &response) {
+            if (request.get_header_value("X-OPCBridge-Enrollment") != "test-capability") { jsonReply(response, {{"ok", false}}, 403); return; }
+            std::lock_guard<std::mutex> lock(mutex); ++pausedAccountSyncs; jsonReply(response, {{"ok", true}});
+        });
+        server.Post("/redundancy/replacement-accounts", [&](const auto &request, auto &response) {
+            if (request.get_header_value("X-OPCBridge-Enrollment") != "test-capability") { jsonReply(response, {{"ok", false}}, 403); return; }
+            const auto body = Json::parse(request.body); std::lock_guard<std::mutex> lock(mutex);
+            if (body.at("action") == "promote") { accountMode = "local"; accountRecovered = true; }
+            else if (body.at("action") == "install") { accountMode = "central"; accountDirectory = body.at("directory"); accountRecovered = true; }
+            if (!accountRecovered) { jsonReply(response, {{"ok", false}, {"error", "not recovered"}}, 409); return; }
+            Json result{{"ok", true}, {"digest", sha256(accountDirectory.dump())}, {"mode", accountMode}};
+            if (body.at("action") == "snapshot") result["directory"] = accountDirectory;
+            jsonReply(response, result);
         });
         server.Get("/auth/status", [&](const auto &request, auto &response) {
             const bool valid = request.get_header_value("Cookie") == "OPCBRIDGE_ADMIN_TOKEN=r1-" + std::string(64, 'b');
@@ -109,6 +139,8 @@ struct LocalApplication {
                 jsonReply(response, {{"state", "synced"}}); return;
             }
             const auto id = body.at("id").get<std::string>();
+            if (action == "snapshot-lock") { auto result = mergeCatalog(); result["ok"] = true; jsonReply(response, result); return; }
+            if (action == "snapshot-release") { jsonReply(response, {{"ok", true}}); return; }
             if (action == "prepare") {
                 if (body.at("expected") != mergeCatalog().at("revision")) { jsonReply(response, {{"error", "Stale preview"}}, 409); return; }
                 mergeJobs[id] = {{"manifest", body.at("manifest")}, {"files", Json::object()}, {"phase", "staging"}};
@@ -222,6 +254,8 @@ int main()
         applicationA->set("Plant overview.screen", "{\"name\":\"Plant A\"}");
         const auto socket = temporary / "setup.sock";
         control.set_address_family(AF_UNIX);
+        control.Post("/recovery-status", [](const auto &, auto &response) { jsonReply(response, {{"ok", true}, {"ready", true}}); });
+        control.Post("/recovery-export", [](const auto &, auto &response) { jsonReply(response, {{"ok", true}, {"material", {{"test_only", true}}}}); });
         control.Post("/accounts-action", [](const auto &, auto &response) { jsonReply(response, {{"ok", true}, {"users", 3}}); });
         if (!control.bind_to_port(socket.string(), 1)) throw std::runtime_error("Cannot bind control fixture");
         controlThread = std::thread([&] { control.listen_after_bind(); }); control.wait_until_ready();
@@ -264,6 +298,7 @@ int main()
         first = std::make_unique<PeerService>(cluster / "peer1", socket, applicationA->port, applicationA->port, records, transaction, leaseRequest);
         second = std::make_unique<PeerService>(cluster / "peer2", socket, applicationB->port, applicationB->port, records, transaction, leaseRequest);
         first->setRoleStatusPath(temporary / "role1.json"); second->setRoleStatusPath(temporary / "role2.json");
+        first->setScadaPort(applicationA->port); second->setScadaPort(applicationB->port);
         first->bind(0, 0); second->bind(0, 0);
         first->setPeerPort(second->port()); second->setPeerPort(first->port());
         firstThread = std::thread([&] { first->listen(); }); secondThread = std::thread([&] { second->listen(); });
@@ -272,11 +307,38 @@ int main()
         };
         check(call("GET", "/workspace-catalog").body.at("complete") == true);
         check(call("POST", "/accounts-action", {{"action", "summary"}}).body.at("users") == 3);
+        check(call("POST", "/recovery-fetch", Json::object()).body.at("material").at("test_only") == true);
+        const auto identityProof = [&](const std::string &address, const std::string &token) {
+            return loopbackRequest(first->statusPort(), "POST", "/identity-source-proof", {{"source_address", address}}, {{"X-OPCBridge-Enrollment", token}});
+        };
+        check(identityProof("127.0.0.2", "wrong").status == 403);
+        check(identityProof("127.0.0.2", "test-capability").body.at("required") == true);
+        check(identityProof("192.0.2.88", "test-capability").body.at("required") == false);
+        { std::lock_guard<std::mutex> lock(recordsMutex); extraRecords[replacementKey] = {{"value", base64Encode(base64Encode(Json{{"phase", "committed"}, {"source_member", "peer1"}, {"failed_member", "peer2"}, {"failed_address", "127.0.0.2"}, {"replacement_address", "127.0.0.4"}}.dump()))}, {"mod_revision", 40}}; }
+        check(identityProof("127.0.0.2", "test-capability").status == 409);
+        check(call("GET", "/identity-source-claim").status == 409);
+        { std::lock_guard<std::mutex> lock(recordsMutex); extraRecords.erase(replacementKey); }
+
+        const auto identities = RecoveryAuthority::fingerprints(RecoveryAuthority::fromInitialCluster(cluster));
+        writeJson(cluster / "peer-identities.json", identities);
+        check(call("POST", "/recovery-fetch", Json::object()).status == 200);
+        auto retired = identities; retired["peer1"] = std::string(64, '0');
+        writeJson(cluster / "peer-identities.json", retired);
+        check(call("POST", "/recovery-fetch", Json::object()).status == 403);
+        retired = identities; retired["peer2"] = std::string(64, '0');
+        writeJson(cluster / "peer-identities.json", retired);
+        rejected([&] { call("GET", "/workspace-catalog"); });
+        fs::remove(cluster / "peer-identities.json");
+        check(call("POST", "/recovery-fetch", Json::object()).status == 200);
+
+
         httplib::SSLClient noCertificate("127.0.0.2", second->port()); noCertificate.set_ca_cert_path((cluster / "ca.crt").string());
         rejected([&] { httpRequest(noCertificate, "GET", "/workspace-catalog"); });
         httplib::SSLClient witness("127.0.0.2", second->port(), (cluster / "witness/member.crt").string(), (cluster / "witness/member.key").string());
         witness.set_ca_cert_path((cluster / "ca.crt").string());
         check(httpRequest(witness, "POST", "/accounts-action", {{"action", "summary"}}).status == 403);
+        check(httpRequest(witness, "POST", "/recovery-fetch", Json::object()).status == 403);
+
         const Json proposal{{"cluster_identity", sha256(readText(cluster / "ca.crt"))}, {"target_peer", "peer2"}};
         check(call("POST", "/workspace-prepare", proposal).status == 403);
         check(call("POST", "/workspace-prepare", proposal, {{"Cookie", "OPCBRIDGE_ADMIN_TOKEN=r1-" + std::string(64, 'b')}}).body.at("candidate_revision") == std::string(64, 'c'));
@@ -303,6 +365,14 @@ int main()
         Json expected{{"peer1", preview.at("catalogs").at("peer1").at("revision")}, {"peer2", preview.at("catalogs").at("peer2").at("revision")}};
         const auto operation = "12345678-1234-1234-1234-123456789abc";
         Json proposalMerge{{"id", operation}, {"choices", choices}, {"startup", "Only second"}, {"expected", expected}};
+        const auto sourceSnapshot = requireSuccess(loopbackRequest(first->statusPort(), "GET", "/replacement-source-snapshot"));
+        check(sourceSnapshot.at("workspace") == std::string(64, 'a') && sourceSnapshot.at("hmi").get<std::string>().size() == 64);
+        check(call("GET", "/replacement-source-snapshot").status != 200);
+        { std::lock_guard<std::mutex> lock(recordsMutex); extraRecords[replacementKey] = {{"value", base64Encode(base64Encode(Json{{"phase", "prepared"}}.dump()))}, {"mod_revision", 40}}; }
+        const auto blockedMerge = mergeCall("POST", "/hmi-merge-apply", proposalMerge);
+        check(blockedMerge.status >= 400 && blockedMerge.body.at("error").get<std::string>().find("replacement") != std::string::npos);
+        { std::lock_guard<std::mutex> lock(recordsMutex); extraRecords.erase(replacementKey); }
+
         auto stale = proposalMerge; stale["expected"]["peer1"] = std::string(64, '0');
         check(mergeCall("POST", "/hmi-merge-apply", stale).status == 409);
         applicationA->failMergeSeal = true;
@@ -370,6 +440,10 @@ int main()
         check(denied.status == 409 && denied.body.at("error").get<std::string>().find("HMI") != std::string::npos);
         check(loopbackRequest(first->statusPort(), "GET", "/summary").body.at("switchover").at("phase") == "rejected");
         { std::lock_guard<std::mutex> lock(applicationB->mutex); applicationB->screens.erase("Unsynced.screen"); }
+        { std::lock_guard<std::mutex> lock(recordsMutex); extraRecords[replacementKey] = {{"value", base64Encode(base64Encode(Json{{"phase", "prepared"}}.dump()))}, {"mod_revision", 40}}; }
+        const auto replacing = mergeCall("POST", "/switchover-request", Json::object());
+        check(replacing.status == 409 && replacing.body.at("error").get<std::string>().find("replacement") != std::string::npos);
+        { std::lock_guard<std::mutex> lock(recordsMutex); extraRecords.erase(replacementKey); }
         const auto accepted = mergeCall("POST", "/switchover-request", Json::object());
         check(accepted.status == 202 && accepted.body.at("ok") == true);
         check(mergeCall("POST", "/switchover-request", Json::object()).status == 409);
@@ -392,6 +466,110 @@ int main()
         check(getImage(*applicationA, "added.png").empty() && getImage(*applicationB, "added.png").empty());
         { std::lock_guard<std::mutex> lock(applicationB->mutex); applicationB->startup = "Only second"; }
         eventually([&] { std::lock_guard<std::mutex> lock(applicationA->mutex); return applicationA->startup == "Only second"; });
+        // Replacement transfer uses the enrolled TLS identities, not a browser
+        // session. Its target must retain the operation's persistent role hold.
+        const auto replacementId = randomHex(16);
+        Json replacementPlan{{"operation_id", replacementId}, {"phase", "restoring_hmi"}, {"source_member", "peer2"}, {"failed_member", "peer1"},
+            {"cluster_identity", sha256(readText(cluster / "peer1/ca.crt"))}, {"authority_revision", 77}};
+        const auto replacementRecord = [&] { std::lock_guard<std::mutex> lock(recordsMutex); extraRecords[replacementKey] = {{"value", base64Encode(base64Encode(replacementPlan.dump()))}, {"mod_revision", 90}}; };
+        replacementRecord();
+        const auto restoreCall = [&](const std::string &token) { return loopbackRequest(second->statusPort(), "POST", "/replacement-hmi-restore", {{"operation_id", replacementId}}, {{"X-OPCBridge-Enrollment", token}}); };
+        const auto targetCall = [&](const Json &body) { return authenticatedPeerRequest(cluster / "peer2", "127.0.0.1", "POST", "/replacement-hmi-step", body, {}, 10, first->port()); };
+        const Json catalogStep{{"operation_id", replacementId}, {"action", "catalog"}, {"payload", nullptr}};
+        check(restoreCall("wrong").status == 403);
+        check(targetCall(catalogStep).status != 200);
+        fs::create_directories(cluster / "enrollment");
+        writeJson(cluster / "enrollment/replacement-hold.json", {{"operation_id", randomHex(16)}});
+        check(targetCall(catalogStep).status == 409);
+        writeJson(cluster / "enrollment/replacement-hold.json", {{"operation_id", replacementId}});
+        check(targetCall(catalogStep).status == 200);
+        auto invalidStep = catalogStep; invalidStep["action"] = "sync-startup";
+        check(targetCall(invalidStep).status == 400);
+        invalidStep["action"] = "seal"; invalidStep["payload"] = {{"id", "00000000-0000-0000-0000-000000000000"}};
+        check(targetCall(invalidStep).status == 400);
+        replacementPlan["authority_revision"] = 76; replacementRecord();
+        check(targetCall(catalogStep).status == 409 && restoreCall("test-capability").status == 409);
+        replacementPlan["authority_revision"] = 77; replacementRecord();
+        applicationB->set("Replacement only.screen", "saved source data");
+        roleStatus("peer2", "peer2");
+        Json restoration = Json::object();
+        for (int step = 0; step < 40 && !restoration.value("ready", false); ++step) restoration = requireSuccess(restoreCall("test-capability"));
+        check(restoration.value("ready", false));
+        check(applicationA->get("Replacement only.screen") == "saved source data");
+        { std::scoped_lock lock(applicationA->mutex, applicationB->mutex); check(applicationA->mergeCatalog() == applicationB->mergeCatalog()); }
+        check(fs::exists(cluster / "enrollment/replacement-hold.json"));
+        replacementPlan["phase"] = "workspace_restoration_required"; replacementRecord();
+        check(targetCall(catalogStep).status == 409 && restoreCall("test-capability").status == 409);
+        replacementPlan["phase"] = "restoring_workspace";
+        replacementPlan["source_revisions"] = {{"workspace", std::string(64, 'a')}}; replacementRecord();
+        const auto workspaceAuthority = [&](PeerService &service, const std::string &action, const std::string &token) {
+            return loopbackRequest(service.statusPort(), "POST", "/replacement-workspace-authority", {{"operation_id", replacementId}, {"action", action}}, {{"X-OPCBridge-Enrollment", token}});
+        };
+        const auto workspaceRestore = [&](const std::string &token) { return loopbackRequest(second->statusPort(), "POST", "/replacement-workspace-restore", {{"operation_id", replacementId}}, {{"X-OPCBridge-Enrollment", token}}); };
+        check(workspaceAuthority(*second, "export", "wrong").status == 403);
+        check(workspaceRestore("wrong").status == 403);
+        check(workspaceAuthority(*second, "export", "test-capability").body.at("source") == true);
+        check(workspaceAuthority(*first, "status", "test-capability").body.at("source") == false);
+        check(workspaceAuthority(*second, "install", "test-capability").status == 403);
+        check(workspaceAuthority(*first, "export", "test-capability").status == 403);
+        fs::remove(cluster / "enrollment/replacement-hold.json");
+        check(workspaceRestore("test-capability").status != 200);
+        writeJson(cluster / "enrollment/replacement-hold.json", {{"operation_id", replacementId}});
+        replacementPlan["source_revisions"]["workspace"] = std::string(64, 'b'); replacementRecord();
+        check(workspaceRestore("test-capability").status == 409);
+        replacementPlan["source_revisions"]["workspace"] = std::string(64, 'a'); replacementRecord();
+        { std::lock_guard<std::mutex> lock(applicationB->mutex); applicationB->replacementWorkspaceFiles = {{"connections/test.json", {{"id", "test"}}}, {"tags/test.json", {{"connection_id", "test"}, {"tags", Json::array()}}}}; }
+        roleStatus("peer2", "peer2");
+        check(requireSuccess(workspaceRestore("test-capability")).at("ready") == false);
+        check(requireSuccess(workspaceRestore("test-capability")).at("loading") == true);
+        { std::scoped_lock lock(applicationA->mutex, applicationB->mutex);
+            check(applicationA->replacementWorkspaceInstalls == 1 && applicationA->replacementWorkspaceFiles == applicationB->replacementWorkspaceFiles);
+            applicationA->replacementWorkspaceReady = true; applicationA->replacementWorkspaceLoading = false;
+        }
+        check(requireSuccess(workspaceRestore("test-capability")).at("ready") == true);
+        check(fs::exists(cluster / "enrollment/replacement-hold.json"));
+        replacementPlan["phase"] = "accounts_restoration_required"; replacementRecord();
+        check(workspaceRestore("test-capability").status == 409);
+        replacementPlan["phase"] = "restoring_accounts"; replacementPlan["source_hostname"] = "survivor"; replacementRecord();
+        const auto accountAuthority = [&](PeerService &service, const std::string &action, const std::string &token = "test-capability") {
+            return loopbackRequest(service.statusPort(), "POST", "/replacement-account-authority", {{"operation_id", replacementId}, {"action", action}}, {{"X-OPCBridge-Enrollment", token}});
+        };
+        const auto accountRestore = [&] { return loopbackRequest(second->statusPort(), "POST", "/replacement-accounts-restore", {{"operation_id", replacementId}, {"action", "status"}}, {{"X-OPCBridge-Enrollment", "test-capability"}}); };
+        check(accountAuthority(*second, "promote", "wrong").status == 403);
+        check(accountAuthority(*second, "promote").body.at("source") == true);
+        check(accountAuthority(*first, "promote").status == 403);
+        check(accountAuthority(*first, "snapshot").status == 403);
+        check(accountAuthority(*second, "install").status == 403);
+        check(accountAuthority(*first, "install").body.at("source") == false);
+        fs::remove(cluster / "enrollment/replacement-hold.json"); check(accountAuthority(*first, "install").status != 200);
+        writeJson(cluster / "enrollment/replacement-hold.json", {{"operation_id", replacementId}});
+        { std::lock_guard<std::mutex> lock(applicationA->mutex); applicationA->accountDirectory["users"][0]["username"] = "unrelated-local-user"; }
+        const auto accountCopied = requireSuccess(accountRestore()); check(accountCopied.at("ready") == true);
+        { std::scoped_lock lock(applicationA->mutex, applicationB->mutex);
+            check(applicationA->accountDirectory == applicationB->accountDirectory && applicationB->accountMode == "local" && applicationA->accountMode == "central");
+            check(applicationA->pausedAccountSyncs == 1 && applicationB->pausedAccountSyncs == 1);
+        }
+        replacementPlan["restored_workspace_revision"] = std::string(64, 'a');
+        { std::lock_guard<std::mutex> lock(applicationB->mutex); replacementPlan["restored_hmi_revision"] = applicationB->mergeCatalog().at("revision"); }
+        replacementPlan["restored_accounts_digest"] = accountCopied.at("digest"); replacementPlan["phase"] = "verifying"; replacementRecord();
+        const auto proofCall = [&] { return authenticatedPeerRequest(cluster / "peer2", "127.0.0.1", "POST", "/replacement-final-proof", {{"operation_id", replacementId}}, {}, 10, first->port()); };
+        check(requireSuccess(proofCall()).at("ready") == true);
+        { std::lock_guard<std::mutex> lock(applicationA->mutex); applicationA->accountDirectory["users"][0]["kdf"]["hashB64"] = "unexpected-password"; }
+        check(requireSuccess(proofCall()).at("ready") == false);
+        replacementPlan["phase"] = "restoring_accounts"; replacementRecord(); check(requireSuccess(accountRestore()).at("ready") == true);
+        replacementPlan["phase"] = "completed"; replacementRecord();
+        check(accountAuthority(*second, "promote").status == 403);
+        const auto maintenanceInstall = [&](const Json &directory) { return authenticatedPeerRequest(cluster / "peer2", "127.0.0.1", "POST", "/replacement-account-step", {{"operation_id", replacementId}, {"action", "install"}, {"directory", directory}}, {}, 10, first->port()); };
+        Json updatedDirectory;
+        { std::lock_guard<std::mutex> lock(applicationB->mutex); updatedDirectory = applicationB->accountDirectory; }
+        updatedDirectory["users"][0]["kdf"]["hashB64"] = "new-source-password";
+        { std::lock_guard<std::mutex> lock(applicationB->mutex); applicationB->accountDirectory = updatedDirectory; }
+        check(maintenanceInstall(updatedDirectory).status == 200);
+        { std::lock_guard<std::mutex> lock(applicationA->mutex); check(applicationA->pausedAccountSyncs == 2 && applicationA->accountDirectory == updatedDirectory); }
+        const auto refreshCache = [&](const std::string &token) { return loopbackRequest(first->statusPort(), "POST", "/replacement-account-refresh", Json::object(), {{"X-OPCBridge-Enrollment", token}}); };
+        check(refreshCache("wrong").status == 403);
+        check(requireSuccess(refreshCache("test-capability")).at("ready") == true);
+        { std::lock_guard<std::mutex> lock(recordsMutex); extraRecords.erase(replacementKey); }
         quorum = false;
         check(authority(*first, "peer2", 77, false).status == 409);
         applicationB->set("New screen.screen", "must not synchronize without quorum");

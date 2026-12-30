@@ -1643,6 +1643,19 @@ async function redundancyAccountsLocal(body) {
     if (!result.ok) throw new Error(result.json?.error || result.error || 'Account setup request failed.');
     return result;
   };
+  if (body.action === 'replacement-pause') {
+    if (identitySyncRunning) throw new Error('Wait for the current account synchronization to finish.');
+    const capability = fs.readFileSync('/run/opcbridge-enrollment/accounts-token', 'utf8').trim();
+    const proof = await remoteUserDirectoryJson({ origin: 'http://127.0.0.1:2382', prefix: '' }, 'POST', '/replacement-account-authority',
+      { operation_id: body.operation_id, action: 'pause' }, '', { 'X-OPCBridge-Enrollment': capability }, 6000);
+    if (!proof.ok || proof.json?.ok !== true) throw new Error('Account recovery authority could not be confirmed.');
+    // Check again after the asynchronous proof: a scheduled sync may have begun.
+    if (identitySyncRunning) throw new Error('Wait for the current account synchronization to finish.');
+    writeIdentitySyncConfig({ mode: proof.json.source ? 'local' : 'central', transport: 'redundancy',
+      source_member: proof.json.source_member, central_url: proof.json.source_url,
+      central_name: proof.json.source_name, interval_ms: 60000, last_sync_ms: 0, last_error: '' });
+    return { ok: true };
+  }
   if (body.action === 'summary') {
     const result = checked(await core('GET', '/auth/status', null, '', service));
     return { ok: true, users: result.json.users?.length || 0,
@@ -1861,16 +1874,28 @@ function localOpcbridgeCandidate() {
   return { origin: `${scheme}://${originHost}:${port}`, prefix: '' };
 }
 
+async function verifyRedundantIdentitySource(address) {
+  if (!editAccess({ socket: {} }).enabled) return;
+  const raw = String(address || '').trim();
+  const host = new URL(/^https?:\/\//i.test(raw) ? raw : `http://${raw}`).hostname;
+  const capability = fs.readFileSync('/run/opcbridge-enrollment/accounts-token', 'utf8');
+  const proof = await remoteUserDirectoryJson({ origin: 'http://127.0.0.1:2382', prefix: '' }, 'POST', '/identity-source-proof',
+    { source_address: host }, '', { 'X-OPCBridge-Enrollment': capability }, 6000);
+  if (!proof.ok || proof.json?.ok !== true) throw new Error('The redundant account source could not be confirmed. Keeping the cached accounts.');
+}
+
 let identitySyncRunning = false;
 async function synchronizeCentralIdentity({ force = false } = {}) {
   if (identitySyncRunning) return { ok: false, skipped: true, error: 'Synchronization is already running.' };
   const sync = readIdentitySyncConfig();
+  if (sync.transport === 'redundancy') return { ok: true, skipped: true, transport: 'redundancy' };
   if (sync.mode !== 'central') return { ok: true, skipped: true, mode: 'local' };
   const intervalMs = Math.max(15000, Number(sync.interval_ms) || 60000);
   if (!force && Number(sync.last_attempt_ms || 0) + intervalMs > Date.now()) return { ok: true, skipped: true, mode: 'central' };
   identitySyncRunning = true;
   sync.last_attempt_ms = Date.now();
   try {
+    await verifyRedundantIdentitySource(sync.central_url);
     const remote = await exportRemoteUserDirectory({ address: sync.central_url, username: sync.username, password: sync.password });
     const imported = await remoteUserDirectoryJson(localOpcbridgeCandidate(), 'POST', '/auth/directory/import', {
       file: remote.file, passphrase: remote.passphrase, mode: 'replace', preview: false
@@ -4290,6 +4315,42 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, result.status, result.json);
     } catch {
       sendJson(res, 503, { ok: false, error: 'Account setup could not reach the enrollment service. Verify the updated core and SCADA are installed on both servers.' });
+    }
+    return;
+  }
+
+  if (url.pathname.startsWith('/api/redundancy/replacement/')) {
+    const action = url.pathname.slice('/api/redundancy/replacement/'.length);
+    if (!['preview', 'prepare', 'execute', 'advance', 'status', 'cancel'].includes(action)) {
+      sendJson(res, 404, { ok: false, error: 'Unknown replacement action.' }); return;
+    }
+    const expectedMethod = action === 'status' ? 'GET' : 'POST';
+    if (req.method !== expectedMethod) {
+      sendJson(res, 405, { ok: false, error: `Replacement ${action} requires ${expectedMethod}.` }); return;
+    }
+    if (action !== 'status' && !editAccess(req).allowed) {
+      sendJson(res, 403, editError(editAccess(req))); return;
+    }
+    try {
+      const auth = await fetchOpcbridgeAuthStatus(req, cfg);
+      if (!['suite.manage_server', 'auth.manage_users', 'opcbridge.edit_config', 'hmi.edit_screens'].every(permission => authStatusHasPerm(auth, permission))) {
+        sendJson(res, 403, { ok: false, error: 'Server, user-account, Workspace and HMI management permissions are required to replace a server.' }); return;
+      }
+      if (req.method === 'POST' && String(req.headers['content-type'] || '').split(';')[0].trim() !== 'application/json') {
+        sendJson(res, 415, { ok: false, error: 'Replacement requests require JSON.' }); return;
+      }
+      let body = {};
+      if (req.method === 'POST') {
+        try { body = JSON.parse((await readBody(req, 16384)).toString('utf8')); }
+        catch { sendJson(res, 400, { ok: false, error: 'Invalid replacement request. Send a JSON object within the request size limit.' }); return; }
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          sendJson(res, 400, { ok: false, error: 'Replacement requests require a JSON object.' }); return;
+        }
+      }
+      const result = await redundancyEnrollmentRequest('POST', `/replacement-${action}`, body);
+      sendJson(res, result.status, result.json);
+    } catch {
+      sendJson(res, 503, { ok: false, error: 'The replacement coordinator could not be reached. Verify the updated core is installed on the surviving server.' });
     }
     return;
   }
@@ -7508,6 +7569,15 @@ const server = http.createServer(async (req, res) => {
     if (req.method !== 'POST') { sendJson(res, 405, { ok: false, error: 'Method not allowed' }); return; }
     if (!(await localCallerCanManageUsers(String(req.headers.cookie || '')))) {
       sendJson(res, 403, { ok: false, error: 'User-management permission required.' });
+      return;
+    }
+    if (readIdentitySyncConfig().transport === 'redundancy') {
+      try {
+        const capability = fs.readFileSync('/run/opcbridge-enrollment/accounts-token', 'utf8').trim();
+        const result = await remoteUserDirectoryJson({ origin: 'http://127.0.0.1:2382', prefix: '' }, 'POST', '/replacement-account-refresh', {}, '',
+          { 'X-OPCBridge-Enrollment': capability }, 35000);
+        sendJson(res, result.ok ? 200 : 502, result.ok ? { ok: true, transport: 'redundancy' } : { ok: false, error: result.json?.error || result.error || 'Could not confirm the redundant account cache.' });
+      } catch { sendJson(res, 502, { ok: false, error: 'The redundant account source is unavailable. Keeping the cached accounts.' }); }
       return;
     }
     const result = await synchronizeCentralIdentity({ force: true });

@@ -104,3 +104,67 @@ test('verified merge keeps editing locked until the shared decision has been rec
   restarted.install(c.id); restarted.finish(c.id, false); restarted.release(c.id);
   assert.equal(fs.existsSync(path.join(f.root, '.redundancy-merge', 'active.json')), false);
 });
+test('replacement snapshot survives restart, blocks all collection mutations and releases only its owner', async t => {
+  const f = fixture(t), id = crypto.randomUUID(), other = crypto.randomUUID();
+  const manifest = f.snapshotLock({ id });
+  assert.deepEqual(manifest, f.inventory());
+  const restarted = createHmiMerge({ root: f.root, images: f.images, configPath: f.configPath });
+  assert.deepEqual(restarted.snapshotLock({ id }), manifest);
+  for (const route of ['/api/screens/Old', '/api/img-files/upload', '/api/svg-files/remove', '/api/config']) {
+    let code;
+    restarted.guard({ method: 'POST', path: route }, { status(value) { code = value; return this; }, json(body) { assert.match(body.error, /replacement/); } }, () => assert.fail('source mutation allowed'));
+    assert.equal(code, 409);
+  }
+  let readable = false;
+  restarted.guard({ method: 'GET', path: '/api/screens/Old' }, {}, () => { readable = true; });
+  assert.equal(readable, true);
+  assert.throws(() => restarted.syncCatalog(), /replacement/);
+  assert.throws(() => restarted.snapshotLock({ id: other }), /Another replacement/);
+  assert.throws(() => restarted.snapshotRelease({ id: other }), /Another replacement/);
+  const c = candidate();
+  await assert.rejects(restarted.prepare({ id: c.id, expected: manifest.revision, manifest: c.manifest }), /replacement/);
+  restarted.snapshotRelease({ id }); restarted.snapshotRelease({ id });
+  assert.equal(restarted.syncCatalog().revision, manifest.revision);
+  await restarted.prepare({ id: c.id, expected: manifest.revision, manifest: c.manifest });
+  assert.throws(() => restarted.snapshotLock({ id }), /merging/);
+});
+test('replacement snapshot waits for in-flight edits and detects external changes', t => {
+  const f = fixture(t), id = crypto.randomUUID();
+  let end;
+  f.guard({ method: 'PUT', path: '/api/screens/Old' }, { end() {}, once(event, listener) { if (event === 'finish') end = listener; } }, () => {});
+  assert.throws(() => f.snapshotLock({ id }), /saves/);
+  end();
+  f.snapshotLock({ id });
+  fs.writeFileSync(path.join(f.root, 'screens', 'Old.screen'), '{"changed":true}');
+  assert.throws(() => f.snapshotLock({ id }), /source collection changed/);
+  f.snapshotRelease({ id });
+  assert.equal(f.snapshotLock({ id }).revision, f.inventory().revision);
+});
+test('replacement snapshot private API requires the local capability', async t => {
+  const f = fixture(t), express = require('express'), id = crypto.randomUUID();
+  const tokenPath = path.join(f.root, 'token'); fs.writeFileSync(tokenPath, 'replacement-capability');
+  const api = createHmiMerge({ root: f.root, images: f.images, configPath: f.configPath, tokenPath });
+  const app = express(); app.use('/merge', api.router);
+  const server = app.listen(0, '127.0.0.1'); await new Promise(resolve => server.once('listening', resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const base = `http://127.0.0.1:${server.address().port}/merge`;
+  const request = (action, authorized) => fetch(`${base}/${action}`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...(authorized ? { 'X-OPCBridge-Redundancy-Token': 'replacement-capability' } : {}) }, body: JSON.stringify({ id }) });
+  assert.equal((await request('snapshot-lock', false)).status, 403);
+  const locked = await request('snapshot-lock', true); assert.equal(locked.status, 200);
+  assert.equal((await locked.json()).revision, f.inventory().revision);
+  assert.equal((await request('snapshot-release', false)).status, 403);
+  assert.equal((await request('snapshot-release', true)).status, 200);
+});
+test('unrestorable or oversized source metadata fails before taking the source lock', t => {
+  const f = fixture(t), id = crypto.randomUUID(), original = fs.readFileSync(f.configPath);
+  const config = JSON.parse(original);
+  config.hmi.defaultScreen = 'x'.repeat(512 * 1024);
+  fs.writeFileSync(f.configPath, JSON.stringify(config));
+  assert.throws(() => f.snapshotLock({ id }), /metadata exceeds/);
+  config.hmi.defaultScreen = 'Missing';
+  fs.writeFileSync(f.configPath, JSON.stringify(config));
+  assert.throws(() => f.snapshotLock({ id }), /startup screen/);
+  assert.equal(fs.existsSync(path.join(f.root, '.redundancy-merge', 'replacement-snapshot.json')), false);
+  fs.writeFileSync(f.configPath, original);
+  assert.equal(f.snapshotLock({ id }).startup, 'Old');
+});

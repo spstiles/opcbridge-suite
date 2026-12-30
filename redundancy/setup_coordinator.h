@@ -1,5 +1,8 @@
 #pragma once
 #include "enrollment_service.h"
+#include "replacement_coordinator.h"
+#include "replacement_target.h"
+#include "replacement_admission.h"
 #include <sys/file.h>
 
 namespace opcbridge::redundancy {
@@ -22,6 +25,23 @@ public:
 
     Json dispatch(const std::string &path, const Json &body)
     {
+        if (path == "/replacement-admission") {
+            ReplacementAdmissionDependencies admission;
+            admission.systemCommand = dependencies_.systemCommand; admission.wait = dependencies_.wait;
+            return ReplacementAdmission(root_, runtime_, admission).step(body);
+        }
+        if (path == "/replacement-enroll") {
+            ReplacementTargetDependencies targetDependencies;
+            targetDependencies.systemCommand = dependencies_.systemCommand;
+            if (dependencies_.guard) targetDependencies.guard = dependencies_.guard;
+            targetDependencies.wait = dependencies_.wait;
+            ReplacementTarget target(root_, units_, enrollment_, targetDependencies);
+            return target.install(body);
+        }
+        if (path.rfind("/replacement-", 0) == 0) {
+            ReplacementCoordinator replacement(root_, runtime_, enrollment_);
+            return replacement.dispatch(path, body);
+        }
         if (path == "/accounts-preview" || path == "/accounts-setup") return accounts(body, path == "/accounts-preview");
         if (path == "/accounts-action") return accountAction(body);
         if (path == "/activation-check") { auto result = activationPlan(body); result["ok"] = true; return result; }
@@ -29,6 +49,12 @@ public:
         if (path == "/activation-start") return startActivation(body);
         if (path == "/activation") return activate(body);
         throw std::invalid_argument("Unsupported setup action.");
+    }
+
+    void maintenance()
+    {
+        if (!fs::exists(root_ / "enrollment/replacement-running.json")) return;
+        ReplacementCoordinator replacement(root_, runtime_, enrollment_); replacement.maintenance();
     }
 
     std::string clusterIdentity() const
@@ -205,6 +231,7 @@ public:
 
     Json startActivation(const Json &body)
     {
+        if (fs::exists(root_ / "enrollment/replacement-hold.json")) throw std::invalid_argument("Finish replacement restoration before enabling this server's role.");
         auto plan = activationPlan(body);
         const auto previous = activationState();
         if (previous.is_null() || !guardReady()) throw std::invalid_argument("Both bridges must have their I/O guards prepared before roles start.");

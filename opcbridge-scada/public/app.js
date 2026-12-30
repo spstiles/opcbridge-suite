@@ -29173,6 +29173,8 @@ async function refreshRedundancyStatus() {
     refreshTopLinks();
     renderRedundancyHealth(roleState);
     const { configured, status, services, workspace, screen_sync, shared_address } = roleState;
+    const replaceServer = document.getElementById('configureReplaceServer');
+    if (replaceServer) replaceServer.hidden = !configured || !['suite.manage_server', 'auth.manage_users', 'opcbridge.edit_config', 'hmi.edit_screens'].every(permission => hasPerm(permission));
     element.hidden = !configured;
     differences.hidden = !configured || !canAccessConfigureTab() ||
       (workspace !== 'differs' && screen_sync !== 'conflict');
@@ -29259,7 +29261,86 @@ async function refreshRedundancyStatus() {
   }
 }
 
+async function openReplacementSetup() {
+  if (document.getElementById('replacementSetup')) return;
+  try {
+    const state = await apiGet('/api/redundancy/status');
+    if (!state.shared_address || !state.status?.quorum_ok || !state.status.active_node) throw new Error('Wait for a confirmed active server before replacing a failed server.');
+    if (window.location.hostname !== state.shared_address) {
+      const link = new URL(sharedScadaUrl(state.shared_address)); link.searchParams.set('tab', 'configure'); link.searchParams.set('setup', 'replace-server');
+      window.location.assign(link.href); return;
+    }
+  } catch (error) { els.configureRedundancyStatus.textContent = error.message; return; }
+  const overlay = document.createElement('div'); overlay.id = 'replacementSetup'; overlay.className = 'modal-overlay workspace-connection-preview';
+  overlay.innerHTML = `<section class="modal workspace-tag-information" role="dialog" aria-modal="true" aria-label="Replace failed server">
+    <div class="modal-titlebar"><div class="modal-title">Replace failed server</div><button class="btn" data-close>Close</button></div>
+    <div class="workspace-tag-information-body">
+      <p>Leave the failed server powered off. Install OPCBridge on a fresh replacement and obtain its pairing code from Configure Server → Redundancy. The replacement can use the old address or a new address on the same network.</p>
+      <p>The survivor remains active and becomes the account source for the pair, preserving its current accounts. Its applied Workspace and saved HMI files will be restored on the replacement. Screen editing pauses during restoration. The witness must be available.</p>
+      <div data-inputs class="form">
+        <div class="form-row"><label for="replacementAddress">Replacement IP address</label><input id="replacementAddress" inputmode="decimal" autocomplete="off"></div>
+        <div class="form-row"><label for="replacementCode">Replacement pairing code</label><input id="replacementCode" type="password" autocomplete="off"></div>
+        <button class="btn" data-preview>Review replacement</button>
+      </div>
+      <p data-review></p>
+      <div class="row-actions"><button class="btn primary" data-start hidden>Replace failed server</button><button class="btn" data-cancel hidden>Discard preparation</button><button class="btn" data-retry hidden>Retry current step</button></div>
+      <p data-status role="status" aria-live="polite">Checking for an existing replacement…</p>
+    </div></section>`;
+  document.body.append(overlay);
+  const get = selector => overlay.querySelector(selector);
+  let operation = '', phase = '', busy = false, closed = false, statusReading = false;
+  const terminal = value => ['completed', 'cancelled'].includes(value);
+  const show = response => {
+    const plan = response.replacement;
+    if (!plan) { get('[data-status]').textContent = 'Enter the replacement address and pairing code to review the change.'; return; }
+    operation = plan.operation_id; phase = plan.phase;
+    get('[data-review]').textContent = `${plan.source_hostname} stays active. ${plan.failed_hostname} will be replaced by ${plan.replacement_hostname} (${plan.replacement_address}). The old server will be retired from this pair.`;
+    get('[data-inputs]').hidden = phase !== 'preview' && !terminal(phase);
+    get('[data-start]').hidden = !['preview', 'prepared'].includes(phase);
+    get('[data-cancel]').hidden = phase !== 'prepared';
+    get('[data-retry]').hidden = !response.progress || response.progress.state !== 'paused' || terminal(phase);
+    get('[data-status]').textContent = response.progress?.message || (phase === 'preview' ? 'Review the servers above, then choose Replace failed server.'
+      : phase === 'prepared' ? 'Preparation is saved. Choose Replace failed server to begin.'
+      : phase === 'completed' ? 'Replacement completed. Both servers are ready for redundancy.'
+      : phase === 'cancelled' ? 'Preparation discarded.' : 'Replacement is in progress. You can close this window; restoration continues in the background.');
+  };
+  const status = async () => {
+    if (closed || busy || statusReading) return;
+    statusReading = true;
+    const capturedOperation = operation;
+    try {
+      const response = await apiGet('/api/redundancy/replacement/status', { timeoutMs: 10000 });
+      if (!closed && capturedOperation === operation && (phase !== 'preview' || response.replacement?.operation_id === operation)) show(response);
+    } catch (error) { if (!closed) get('[data-status]').textContent = `Status unavailable: ${error.message}. Refreshing status does not restart the replacement.`; }
+    finally { statusReading = false; }
+  };
+  const run = async (message, action) => {
+    if (busy) return; busy = true;
+    for (const button of overlay.querySelectorAll('button:not([data-close])')) button.disabled = true;
+    get('[data-status]').textContent = message;
+    try { await action(); }
+    catch (error) { get('[data-status]').textContent = error.message; }
+    finally { busy = false; for (const button of overlay.querySelectorAll('button')) button.disabled = false; }
+  };
+  get('[data-preview]').onclick = () => run('Checking the replacement and quorum…', async () => {
+    const response = await apiPostJson('/api/redundancy/replacement/preview', { replacement_address: get('#replacementAddress').value.trim(), pairing_code: get('#replacementCode').value.trim() });
+    get('#replacementCode').value = ''; show(response);
+  });
+  get('[data-start]').onclick = () => run('Starting the replacement. Keep the old server powered off…', async () => {
+    if (phase === 'preview') show(await apiPostJson('/api/redundancy/replacement/prepare', { operation_id: operation }));
+    get('[data-status]').textContent = 'Starting the replacement. Keep the old server powered off…';
+    show(await apiPostJson('/api/redundancy/replacement/execute', { operation_id: operation }));
+  });
+  get('[data-retry]').onclick = () => run('Retrying the current replacement step…', async () => show(await apiPostJson('/api/redundancy/replacement/advance', { operation_id: operation })));
+  get('[data-cancel]').onclick = () => run('Discarding preparation…', async () => show(await apiPostJson('/api/redundancy/replacement/cancel', { operation_id: operation })));
+  const timer = setInterval(() => { void status(); }, 3000);
+  get('[data-close]').onclick = () => { closed = true; clearInterval(timer); overlay.remove(); void refreshRedundancyStatus(); };
+  await status();
+}
+
 function wireRedundancyAddressSetup() {
+  document.getElementById('configureReplaceServer')?.addEventListener('click', () => { void openReplacementSetup(); });
+  if (new URLSearchParams(window.location.search).get('setup') === 'replace-server') void openReplacementSetup();
   const start = els.configureRedundancyStart;
   const form = els.configureRedundancyAddresses;
   const local = document.getElementById('redundancyLocalAddress');
@@ -30548,7 +30629,7 @@ function wireUsersUi() {
     try {
       const result = await apiPostJson('/api/users/identity-sync', {}, { timeoutMs: 45000 });
       await Promise.all([refreshUserAuthLine(), refreshUsersPanel()]);
-      setUsersIdentityStatus(`Synchronized ${result.users || 0} users and ${result.groups || 0} groups.`);
+      setUsersIdentityStatus(result.transport === 'redundancy' ? 'Redundant account cache refreshed.' : `Synchronized ${result.users || 0} users and ${result.groups || 0} groups.`);
     } catch (err) {
       setUsersIdentityStatus(`Sync failed: ${err.message}`);
     }

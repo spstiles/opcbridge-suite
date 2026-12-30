@@ -392,7 +392,11 @@ void runRole(const Client &etcd, Authority &local, const std::string &sharedAddr
             const auto intent = opcbridge::redundancy::parseHandoff(request);
             const bool fromOwner = opcbridge::redundancy::handoffFromOwner(intent, owner, number(active, "mod_revision"));
             const bool acknowledged = opcbridge::redundancy::handoffAcknowledged(request, value(ack));
-            if (!owner.empty()) {
+            if (!opcbridge::redundancy::replacementRoleEligible(roles, etcd.member)) {
+                revoke();
+                vacantSince.reset();
+                report("Waiting for replacement restoration", true, owner);
+            } else if (!owner.empty()) {
                 vacantSince.reset();
                 if (lease && number(active, "lease") == lease) {
                     if (fromOwner && acknowledged) {
@@ -434,7 +438,8 @@ void runRole(const Client &etcd, Authority &local, const std::string &sharedAddr
                     const auto transaction = etcd.request({"txn"},
                         revisionMatches(activeKey, active) + revisionMatches(lastActiveKey, last) +
                         revisionMatches(workspacePlanKey, plan) + revisionMatches(workspaceRequiredKey, required) +
-                        revisionMatches(handoffKey, handoff) + revisionMatches(handoffAckKey, ack) + "\n" +
+                        revisionMatches(handoffKey, handoff) + revisionMatches(handoffAckKey, ack) +
+                        revisionMatches(opcbridge::redundancy::replacementKey, record(roles, opcbridge::redundancy::replacementKey)) + "\n" +
                         "put " + activeKey + " " + etcd.member + " --lease=" + leaseArgument(lease) + "\n" +
                         "put " + lastActiveKey + " " + etcd.member + "\n" +
                         (!handoff.empty() ? "del " + std::string(handoffKey) + "\n" : std::string{}) +

@@ -1,7 +1,9 @@
 #pragma once
 
 #include "native_http.h"
+#include "recovery_authority.h"
 #include <mutex>
+#include <atomic>
 #include <set>
 
 namespace opcbridge::redundancy {
@@ -86,6 +88,7 @@ struct EnrollmentDependencies {
 
 class EnrollmentService {
 public:
+    using MaintenanceHandler = std::function<void()>;
     using SetupHandler = std::function<Json(const std::string &, const Json &)>;
     EnrollmentService(fs::path root, std::string instance, gid_t group, EnrollmentDependencies dependencies = {}, std::optional<gid_t> quorumGroup = std::nullopt)
         : root_(std::move(root)), instance_(std::move(instance)), group_(group), store_(root_, quorumGroup.value_or(group_)), dependencies_(std::move(dependencies))
@@ -93,9 +96,17 @@ public:
         if (instance_ != "peer" && instance_ != "witness") throw std::invalid_argument("Invalid installation type.");
     }
     ~EnrollmentService() { stop(); }
+    void setMaintenanceHandler(MaintenanceHandler handler) { maintenanceHandler_ = std::move(handler); }
     void setSetupHandler(SetupHandler handler) { setupHandler_ = std::move(handler); }
     Json identity() const
-    { return {{"ok", true}, {"hostname", localHostname()}, {"instance", instance_}, {"enrolled", store_.installed(instance_)}}; }
+    {
+        Json result{{"ok", true}, {"hostname", localHostname()}, {"instance", instance_}, {"enrolled", store_.installed(instance_)}};
+        if (instance_ == "peer") {
+            result["replacement_protocol"] = 3;
+            if (!store_.installed(instance_)) result["interfaces"] = dependencies_.interfaces();
+        }
+        return result;
+    }
 
     Json status() const
     {
@@ -117,14 +128,45 @@ public:
             if (result.contains("addresses")) result["addresses"][3] = result["activation"].at("shared_address");
         }
         if (fs::exists(root_ / "enrollment/accounts.json")) result["accounts"] = readJson(root_ / "enrollment/accounts.json");
+        if (instance_ == "peer" && fs::exists(root_ / "enrollment/replacement-target.json")) {
+            const auto target = readJson(root_ / "enrollment/replacement-target.json");
+            result["replacement_target"] = {{"operation_id", target.at("operation_id")}, {"phase", target.at("phase")}, {"role_held", fs::exists(root_ / "enrollment/replacement-hold.json")}};
+        }
+        if (instance_ == "peer" && store_.installed(instance_)) {
+            result["recovery_ready"] = RecoveryAuthority(root_).available(readText(root_ / "peer/ca.crt"));
+        }
         return result;
+    }
+
+    Json recovery(const std::string &action, const Json &body = nullptr)
+    {
+        if (instance_ != "peer" || !store_.installed(instance_)) throw std::invalid_argument("Enroll the server before preparing recovery.");
+        const auto ca = readText(root_ / "peer/ca.crt");
+        RecoveryAuthority authority(root_);
+        if (action == "/recovery-install") { authority.install(body, ca); return {{"ok", true}, {"ready", true}}; }
+        if (!authority.available(ca) && fs::exists(root_ / "enrollment/cluster/ca.key"))
+            authority.install(RecoveryAuthority::fromInitialCluster(root_ / "enrollment/cluster"), ca);
+        if (action == "/recovery-export") return {{"ok", true}, {"material", authority.load(ca)}};
+        if (action == "/recovery-status") return {{"ok", true}, {"ready", authority.available(ca)}};
+        throw std::invalid_argument("Unsupported recovery action.");
     }
 
     Json install(const Json &body)
     {
-        store_.install(instance_, body);
+        installCredentials(body);
         dependencies_.startServices(instance_);
         return {{"ok", true}, {"hostname", localHostname()}, {"member", body.at("member")}};
+    }
+    void installCredentials(const Json &body, bool replacement = false)
+    {
+        if (body.contains("recovery")) {
+            if (instance_ != "peer") throw std::invalid_argument("Recovery signing credentials belong on OPCBridge servers only.");
+            RecoveryAuthority::validate(body.at("recovery"), body.at("files").at("ca.crt"));
+            if (body.at("recovery").at("member_certificates").at(body.at("member").get<std::string>()) != body.at("files").at("member.crt"))
+                throw std::invalid_argument("Recovery credentials do not identify this server's certificate.");
+        }
+        store_.install(instance_, body, replacement);
+        if (body.contains("recovery")) RecoveryAuthority(root_).install(body.at("recovery"), readText(root_ / "peer/ca.crt"));
     }
 
     Json enrollCluster(const Json &body)
@@ -161,7 +203,9 @@ public:
         const auto bundle = [&](const std::string &member) {
             Json files = Json::object();
             for (const auto &name : bundleFiles) files[name] = readText(root_ / "enrollment/cluster" / member / name);
-            return Json{{"member", member}, {"files", files}};
+            Json result{{"member", member}, {"files", files}};
+            if (member != "witness") result["recovery"] = RecoveryAuthority::fromInitialCluster(root_ / "enrollment/cluster");
+            return result;
         };
         dependencies_.bootstrap(addresses[2], std::nullopt, "/enroll", bundle("witness"));
         dependencies_.bootstrap(addresses[1], code, "/enroll", bundle("peer2"));
@@ -228,8 +272,15 @@ public:
     {
         if (!control_ || !remote_) throw std::runtime_error("Enrollment service is not bound.");
         std::thread local([&] { control_->listen_after_bind(); });
-        remote_->listen_after_bind();
-        stop(); local.join();
+        std::thread maintenance([&] {
+            while (!stopped_) {
+                try { if (maintenanceHandler_) { std::lock_guard<std::mutex> lock(mutex_); maintenanceHandler_(); } } catch (const std::exception &) {}
+                for (int i = 0; i < 30 && !stopped_; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+        });
+        try { remote_->listen_after_bind(); }
+        catch (...) { stop(); local.join(); maintenance.join(); throw; }
+        stop(); local.join(); maintenance.join();
     }
     void stop()
     {
@@ -253,14 +304,22 @@ private:
             if (local && request.method == "GET" && request.path == "/status") {
                 auto result = status(); result["pairing_code"] = pairingCode(); jsonReply(response, result); return;
             }
+            // Status must remain responsive while an enrollment/guard request
+            // is waiting on another service. It reads atomic files and quorum;
+            // it does not take the mutation lock or perform an execution step.
+            if (local && instance_ == "peer" && request.method == "POST" && request.path == "/replacement-status" && setupHandler_) {
+                jsonReply(response, setupHandler_(request.path, Json::object())); return;
+            }
             if (request.method != "POST" || request.body.empty()) throw std::invalid_argument("Invalid enrollment request.");
             const auto body = Json::parse(request.body);
             std::lock_guard<std::mutex> lock(mutex_);
             Json result;
             if (request.path == "/enroll") result = install(body);
+            else if (request.path == "/replacement-enroll" && instance_ == "peer" && setupHandler_) result = setupHandler_(request.path, body);
             else if (local && request.path == "/cluster") result = enrollCluster(body);
+            else if (local && request.path.rfind("/recovery-", 0) == 0) result = recovery(request.path, body);
             else if (local && instance_ == "peer" && setupHandler_ &&
-                     (request.path.rfind("/accounts", 0) == 0 || request.path.rfind("/activation", 0) == 0)) result = setupHandler_(request.path, body);
+                     (request.path.rfind("/accounts", 0) == 0 || request.path.rfind("/activation", 0) == 0 || request.path.rfind("/replacement-", 0) == 0)) result = setupHandler_(request.path, body);
             else throw std::invalid_argument("Unsupported enrollment action.");
             jsonReply(response, result);
         } catch (const Json::exception &) {
@@ -272,7 +331,9 @@ private:
                 ? "Account setup could not confirm the enrolled peer or the local SCADA service. Verify both servers are updated and reachable on TCP 2381."
                 : request.path.rfind("/activation", 0) == 0
                     ? "Activation could not finish. Verify both servers are reachable and retry with the same shared IP."
-                    : "Enrollment could not finish. Verify the services are reachable and retry the same setup.";
+                    : request.path.rfind("/replacement-", 0) == 0
+                        ? "Replacement is paused. Its role remains held; verify services and retry the same operation."
+                        : "Enrollment could not finish. Verify the services are reachable and retry the same setup.";
             jsonReply(response, {{"ok", false}, {"error", message}}, 503);
         }
     }
@@ -282,8 +343,9 @@ private:
     EnrollmentStore store_;
     EnrollmentDependencies dependencies_;
     SetupHandler setupHandler_;
+    MaintenanceHandler maintenanceHandler_;
     std::mutex mutex_, lifecycleMutex_;
-    bool stopped_ = false;
+    std::atomic<bool> stopped_{false};
     std::unique_ptr<httplib::Server> control_;
     std::unique_ptr<httplib::SSLServer> remote_;
     int port_ = -1;

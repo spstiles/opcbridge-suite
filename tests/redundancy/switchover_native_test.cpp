@@ -74,6 +74,15 @@ int main() {
                 check(acquire->find("del " + std::string(handoffKey)) != std::string::npos && acquire->find("del " + std::string(handoffAckKey)) != std::string::npos);
             }
         }
+        for (const auto phase : {"committed", "awaiting_witness", "adding_learner", "enrolling", "restoration_required", "promoting", "restoring_hmi", "workspace_restoration_required", "restoring_workspace", "accounts_restoration_required", "restoring_accounts", "verifying", "admitting"}) {
+            const Json held{{sr::replacementKey, {{"value", sr::base64Encode(sr::base64Encode(Json{{"phase", phase}, {"source_member", "peer1"}, {"failed_member", "peer2"}}.dump()))}, {"mod_revision", 15}}}};
+            check(!sr::replacementRoleEligible(held, "peer2") && sr::replacementRoleEligible(held, "peer1"));
+            std::vector<std::string> events;
+            FakeEtcd etcd{"peer2", {held, held}, 0, &events};
+            FakeAuthority authority{&events}; stopping = 0;
+            runRole(etcd, authority, "192.0.2.100", hooks(true));
+            check(std::count(events.begin(), events.end(), "lease grant") == 0 && std::count(events.begin(), events.end(), "grant") == 0);
+        }
         const std::int64_t now = 100000;
         const auto snapshot = [&](const std::string &member) { return Json{{"role", {{"member", member}, {"updated_ms", now}, {"quorum_ok", true}, {"switchover_protocol", 1}, {"active_node", "peer1"}, {"detail", member == "peer1" ? "Active" : "Standby"}}}, {"workspace", {{"digest", std::string(64, 'a')}, {"ready_for_takeover", true}}}, {"hmi_revision", std::string(64, 'b')}}; };
         const auto first = snapshot("peer1"); auto second = snapshot("peer2");

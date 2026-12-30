@@ -1,6 +1,7 @@
 #define CPPHTTPLIB_OPENSSL_SUPPORT
 #include "../../redundancy/enrollment_service.h"
 #include <atomic>
+#include <future>
 #include <iostream>
 
 using namespace opcbridge::redundancy;
@@ -31,7 +32,14 @@ int main()
         dependencies.quorum = [](const auto &) { return true; };
         peer = std::make_unique<EnrollmentService>(temporary / "peer-state", "peer", getgid(), dependencies);
         witness = std::make_unique<EnrollmentService>(temporary / "witness-state", "witness", getgid(), dependencies);
-        peer->setSetupHandler([](const auto &, const auto &) { return Json{{"ok", true}, {"native", true}}; });
+        std::atomic<bool> mutationEntered{false}, releaseMutation{false};
+        peer->setSetupHandler([&](const auto &path, const auto &) {
+            if (path == "/replacement-advance") {
+                mutationEntered = true;
+                while (!releaseMutation) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            return Json{{"ok", true}, {"native", true}};
+        });
         peer->bind(temporary / "peer-run", "127.0.0.1", 0);
         witness->bind(temporary / "witness-run", "127.0.0.1", 0);
         peerThread = std::thread([&] { peer->listen(); });
@@ -46,6 +54,15 @@ int main()
         rejected([&] { bootstrapRequest("127.0.0.1", peerCode.substr(0, 65) + std::string(32, '0'), "/identity", nullptr, peer->port()); });
         check(bootstrapRequest("127.0.0.1", std::nullopt, "/identity", nullptr, witness->port()).at("instance") == "witness");
         check(unixRequest(peer->socket(), "POST", "/accounts-preview", Json::object()).body.at("native") == true);
+        auto mutation = std::async(std::launch::async, [&] { return unixRequest(peer->socket(), "POST", "/replacement-advance", Json::object()); });
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!mutationEntered && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        auto readable = std::async(std::launch::async, [&] { return unixRequest(peer->socket(), "POST", "/replacement-status", Json::object()); });
+        const bool statusResponsive = readable.wait_for(std::chrono::seconds(1)) == std::future_status::ready;
+        releaseMutation = true;
+        const auto mutationReply = mutation.get(), statusReply = readable.get();
+        check(mutationEntered && statusResponsive && mutationReply.status == 200 && statusReply.status == 200);
+
         // Even a valid bootstrap token cannot invoke post-enrollment setup over the public listener.
         httplib::SSLClient external("127.0.0.1", peer->port()); external.enable_server_certificate_verification(false);
         const auto denied = httpRequest(external, "POST", "/accounts-preview", Json::object(), {{"Authorization", "Bearer " + peerCode.substr(65)}});
@@ -101,6 +118,49 @@ int main()
         const auto coordinated = coordinator.enrollCluster(selection);
         check(coordinated.at("enrolled") == true && coordinated.at("quorum") == true);
         check(requests == std::vector<std::string>{"192.0.2.2/identity", "192.0.2.3/identity", "192.0.2.3/enroll", "192.0.2.2/enroll"});
+        check(coordinated.at("recovery_ready") == true);
+        check(otherServer.status().at("recovery_ready") == true);
+        check(!freshWitness.status().contains("recovery_ready"));
+        check(!coordinated.contains("recovery") && !coordinated.contains("ca_private_key"));
+        const auto material = coordinator.recovery("/recovery-export").at("material");
+        check(otherServer.recovery("/recovery-export").at("material") == material);
+        RecoveryAuthority::validate(material, readText(coordinatorRoot / "peer/ca.crt")); ++checks;
+        check(readJson(otherRoot / "peer-identities.json") == RecoveryAuthority::fingerprints(material));
+        const auto peerCertificateText = material.at("member_certificates").at("peer2").get<std::string>();
+        std::unique_ptr<BIO, decltype(&BIO_free)> certInput(BIO_new_mem_buf(peerCertificateText.data(), static_cast<int>(peerCertificateText.size())), BIO_free);
+        std::unique_ptr<X509, decltype(&X509_free)> peerCertificate(PEM_read_bio_X509(certInput.get(), nullptr, nullptr, nullptr), X509_free);
+        check(enrolledCertificateAllowed(coordinatorRoot / "peer", peerCertificate.get(), "peer2"));
+        check(!enrolledCertificateAllowed(coordinatorRoot / "peer", peerCertificate.get(), "peer1"));
+        auto staleIdentities = RecoveryAuthority::fingerprints(material); staleIdentities["peer2"] = std::string(64, '0');
+        writeJson(coordinatorRoot / "peer-identities.json", staleIdentities);
+        check(!enrolledCertificateAllowed(coordinatorRoot / "peer", peerCertificate.get(), "peer2"));
+        check(!coordinator.status().at("recovery_ready").get<bool>());
+        coordinator.recovery("/recovery-install", material);
+        check(enrolledCertificateAllowed(coordinatorRoot / "peer", peerCertificate.get(), "peer2"));
+
+        struct stat authorityMode{};
+        check(stat((otherRoot / "recovery").c_str(), &authorityMode) == 0 && (authorityMode.st_mode & 0777) == 0700);
+        check(stat((otherRoot / "recovery/authority.json").c_str(), &authorityMode) == 0 && (authorityMode.st_mode & 0777) == 0600);
+        auto badMaterial = material; badMaterial["ca_private_key"] = readText(coordinatorRoot / "peer/member.key");
+        rejected([&] { otherServer.recovery("/recovery-install", badMaterial); });
+        badMaterial = material; badMaterial["member_certificates"]["peer1"] = material["member_certificates"]["peer2"];
+        rejected([&] { otherServer.recovery("/recovery-install", badMaterial); });
+        badMaterial = material; badMaterial["member_certificates"].erase("witness");
+        rejected([&] { otherServer.recovery("/recovery-install", badMaterial); });
+        rejected([&] { RecoveryAuthority::validate(material, "another cluster CA"); });
+        const auto recoveryOnly = temporary / "recovered-survivor";
+        fs::create_directory(recoveryOnly);
+        RecoveryAuthority recovered(recoveryOnly); recovered.install(material, material.at("ca_certificate"));
+        recovered.install(material, material.at("ca_certificate")); ++checks;
+        check(recovered.available(material.at("ca_certificate")));
+        chmod((recoveryOnly / "recovery/authority.json").c_str(), 0640);
+        check(!recovered.available(material.at("ca_certificate")));
+        // Migration imports existing signing material without generating a new CA.
+        fs::remove_all(coordinatorRoot / "recovery");
+        check(coordinator.recovery("/recovery-status").at("ready") == true);
+        check(coordinator.recovery("/recovery-export").at("material") == material);
+        // A bootstrap token, including the correct pairing token, cannot export it.
+        check(httpRequest(external, "POST", "/recovery-export", Json::object(), {{"Authorization", "Bearer " + peerCode.substr(65)}}).status == 400);
         const auto firstKey = readText(coordinatorRoot / "peer/member.key");
         check(coordinator.enrollCluster(selection).at("enrolled") == true);
         check(readText(coordinatorRoot / "peer/member.key") == firstKey);

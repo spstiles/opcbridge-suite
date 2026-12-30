@@ -12,6 +12,7 @@ test('Edit/Run round trip restores editor scroll and ignores stale transitions/s
     scrollTo({ left, top }) { this.scrollLeft = left; this.scrollTop = top; } };
   const noop = () => {};
   const ctx = {
+    redundancyEditAccess: { allowed: true },
     modeTransitionRevision: 0, isTouchRuntimeEndpoint: false, poseEditSession: null,
     isEditMode: true, authSession: null, lastEditUiState: null,
     selectedIndices: [], groupEditStack: [], selectedPolygonVertex: null,
@@ -22,7 +23,7 @@ test('Edit/Run round trip restores editor scroll and ignores stale transitions/s
     window: { requestAnimationFrame: fn => frames.push(fn) },
     getActiveObjects: () => [], canEdit: () => true,
   };
-  for (const name of ['hideDiagnosticsTooltip', 'markAuthActivity', 'clearSelectedPolygonVertex',
+  for (const name of ['clearScreenSyncStatus', 'hideDiagnosticsTooltip', 'markAuthActivity', 'clearSelectedPolygonVertex',
     'setRuntimeHistoryBase', 'initViewportHistoriesForCurrentScreen', 'applyScale', 'renderScreen',
     'refreshScreensList', 'updateSelectionOverlays', 'updatePropertiesPanel', 'updateGroupBreadcrumb',
     'ensureRuntimeHistoryForCurrentScreen']) ctx[name] = noop;

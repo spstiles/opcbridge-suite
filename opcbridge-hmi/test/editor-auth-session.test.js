@@ -5,7 +5,7 @@ const source = require('node:fs').readFileSync(require.resolve('../public/js/hmi
 const slice = (a,b) => source.slice(source.indexOf(a),source.indexOf(b));
 
 test('cached edit permission cannot reopen the editor after server session loss', () => {
-  const c = vm.createContext({authSession:{serverValid:false},isEditMode:false,hasPerm:()=>true});
+  const c = vm.createContext({redundancyEditAccess:{allowed:true},authSession:{serverValid:false},isEditMode:false,hasPerm:()=>true});
   vm.runInContext(slice('const canEdit =','const loadAuthSession ='), c);
   assert.equal(vm.runInContext('canEdit()',c),false);
   c.isEditMode = true;
@@ -44,7 +44,7 @@ test('open editor keeps the server session alive even with a cached zero timeout
 });
 
 test('all mode entry paths reject a known expired session', () => {
-  const c = vm.createContext({modeTransitionRevision:0,isTouchRuntimeEndpoint:false,
+  const c = vm.createContext({redundancyEditAccess:{allowed:true},modeTransitionRevision:0,isTouchRuntimeEndpoint:false,
     isEditMode:false,canEdit:()=>false,pendingEditModeAfterLogin:false,
     authStatusEl:{textContent:''}, openAuth(){c.loginOpened=true;}});
   const start=source.indexOf('const setMode = (next) => {');
