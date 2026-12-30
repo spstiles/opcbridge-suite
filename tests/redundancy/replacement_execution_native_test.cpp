@@ -65,9 +65,11 @@ void scenario(const fs::path &base, const fs::path &cluster, const std::string &
     Listener listener(targetEnrollment);
     const auto pairingCode = targetEnrollment.pairingCode();
     Json records{{activeRoleKey, {{"value", base64Encode(sourceMember)}, {"mod_revision", authority}, {"lease", 55}}}};
+    const Json memberIds{{"peer1", Json::parse("18446744073709551613")}, {"peer2", Json::parse("18446744073709551614")}, {"witness", Json::parse("18446744073709551615")}};
+    const auto learnerId = Json::parse("18446744073709551612");
     Json membership = Json::array();
-    for (const auto name : {"peer1", "peer2", "witness"}) membership.push_back({{"ID", membership.size() + 1}, {"name", name}, {"peerURLs", Json::array({"https://" + initial.at(name).get<std::string>() + ":2380"})}, {"isLearner", false}});
-    const Json oldId = failed == "peer1" ? Json(1) : Json(2);
+    for (const auto name : {"peer1", "peer2", "witness"}) membership.push_back({{"ID", memberIds.at(name)}, {"name", name}, {"peerURLs", Json::array({"https://" + initial.at(name).get<std::string>() + ":2380"})}, {"isLearner", false}});
+    const Json oldId = memberIds.at(failed);
     std::int64_t revision = 20;
     int removeCalls = 0, addCalls = 0, restartCalls = 0, enrollCalls = 0, witnessAcks = 0, promoteCalls = 0, restoreCalls = 0, workspaceCalls = 0;
     int accountCalls = 0, verifyCalls = 0, enableCalls = 0, finishCalls = 0;
@@ -97,7 +99,7 @@ void scenario(const fs::path &base, const fs::path &cluster, const std::string &
         }
         if (args == std::vector<std::string>{"member", "list"}) return {{"members", membership}};
         if (args.size() == 3 && args[0] == "member" && args[1] == "remove") {
-            check(args[2] == quorumIdHex(oldId)); ++removeCalls;
+            check(args[2] == (failed == "peer1" ? "fffffffffffffffd" : "fffffffffffffffe")); ++removeCalls;
             Json remaining = Json::array(); for (const auto &entry : membership) if (entry.at("ID") != oldId) remaining.push_back(entry);
             membership = remaining;
             if (loseRemoveReply) { loseRemoveReply = false; throw std::runtime_error("Simulated lost remove reply"); }
@@ -105,14 +107,14 @@ void scenario(const fs::path &base, const fs::path &cluster, const std::string &
         }
         if (args.size() == 5 && args[0] == "member" && args[1] == "add") {
             check(args[2] == failed && args[3] == "--peer-urls=https://" + replacementAddress + ":2380" && args[4] == "--learner");
-            ++addCalls; membership.push_back({{"ID", 1000}, {"name", ""}, {"peerURLs", Json::array({"https://" + replacementAddress + ":2380"})}, {"isLearner", true}});
+            ++addCalls; membership.push_back({{"ID", learnerId}, {"name", ""}, {"peerURLs", Json::array({"https://" + replacementAddress + ":2380"})}, {"isLearner", true}});
             if (loseAddReply) { loseAddReply = false; throw std::runtime_error("Simulated lost add reply"); }
             return Json::object();
         }
-        if (args == std::vector<std::string>{"member", "promote", "3e8"}) {
+        if (args == std::vector<std::string>{"member", "promote", "fffffffffffffffc"}) {
             ++promoteCalls;
             if (promoteCalls == 1) throw std::runtime_error("Learner has not caught up");
-            for (auto &entry : membership) if (entry.at("ID") == 1000) entry["isLearner"] = false;
+            for (auto &entry : membership) if (entry.at("ID") == learnerId) entry["isLearner"] = false;
             throw std::runtime_error("Simulated lost promotion reply");
         }
         throw std::runtime_error("Unexpected or unsafe quorum request");
@@ -157,7 +159,7 @@ void scenario(const fs::path &base, const fs::path &cluster, const std::string &
     dependencies.enroll = [&](const auto &address, const auto &code, const auto &bundle) {
         check(address == replacementAddress && code == pairingCode); ++enrollCalls;
         const auto result = bootstrapRequest("127.0.0.1", code, "/replacement-enroll", bundle, targetEnrollment.port());
-        for (auto &entry : membership) if (entry.at("ID") == 1000) entry["name"] = failed;
+        for (auto &entry : membership) if (entry.at("ID") == learnerId) entry["name"] = failed;
         return result;
     };
     ReplacementCoordinator coordinator(source, base / "source-run", sourceEnrollment, dependencies, [&] { return records; }, transaction, request);
@@ -226,7 +228,7 @@ void scenario(const fs::path &base, const fs::path &cluster, const std::string &
             if (std::find(args.begin(), args.end(), "opcbridge-redundancy-role.service") != args.end()) check(args == std::vector<std::string>{"systemctl", "disable", "--now", "opcbridge-redundancy-role.service"});
         }
     }
-    for (const auto &entry : membership) if (entry.at("ID") == 1000) check(entry.at("isLearner") == true);
+    for (const auto &entry : membership) if (entry.at("ID") == learnerId) check(entry.at("isLearner") == true);
     check(readText(rolePath) == roleBefore && records.at(activeRoleKey).at("mod_revision") == authority && base64Decode(records.at(activeRoleKey).at("value")) == sourceMember);
     coordinator.maintenance(); check(enrollCalls == 2);
     check(coordinator.status().at("replacement").at("phase") == "promoting");

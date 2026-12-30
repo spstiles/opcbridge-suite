@@ -49,6 +49,10 @@ int main()
             Json membership = Json::array();
             for (const auto &name : {"peer1", "peer2", "witness"}) membership.push_back({{"ID", membership.size() + 1}, {"name", name},
                 {"peerURLs", Json::array({"https://" + members(readJson(root / "peer/etcd.json")).at(name).get<std::string>() + ":2380"})}});
+            // Parse the real wire representation, including the unsigned range
+            // above INT64_MAX that small sequential fixture IDs cannot cover.
+            for (std::size_t index = 0; index < membership.size(); ++index)
+                membership[index]["ID"] = Json::parse(index == 0 ? "18446744073709551613" : index == 1 ? "18446744073709551614" : "18446744073709551615");
             const auto request = [&](const auto &arguments, const auto &) {
                 ++requests; check(arguments == std::vector<std::string>{"member", "list"}); return Json{{"members", membership}};
             };
@@ -130,6 +134,14 @@ int main()
             rejected([&] { coordinator.preview(input); }); updateRole();
             records[activeRoleKey]["value"] = base64Encode(other); rejected([&] { coordinator.preview(input); }); records[activeRoleKey]["value"] = base64Encode(member);
             records[handoffKey] = {{"value", "not-used"}, {"mod_revision", 100}}; rejected([&] { coordinator.preview(input); }); records.erase(handoffKey);
+            const auto originalId = membership[0].at("ID");
+            for (const auto &invalid : {Json(0), Json(-1), Json(true), Json(1.5), Json(nullptr), Json("123"), membership[1].at("ID")}) {
+                membership[0]["ID"] = invalid; rejected([&] { coordinator.preview(input); });
+            }
+            for (const auto &valid : {Json(1), Json::parse("9223372036854775807"), Json::parse("9223372036854775808"), originalId}) {
+                membership[0]["ID"] = valid; check(coordinator.preview(input).at("replacement").at("quorum_members").size() == 3);
+            }
+            membership[0]["ID"] = originalId;
             accountSource = {{"mode", "central"}, {"url", "http://external-directory:8080"}};
             rejected([&] { coordinator.preview(input); });
             accountSource = {{"mode", "central"}, {"url", "http://" + members(readJson(root / "peer/etcd.json")).at(other).get<std::string>() + ":8080"}};

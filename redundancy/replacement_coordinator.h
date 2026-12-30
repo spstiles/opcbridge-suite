@@ -515,7 +515,12 @@ private:
         Json membership = Json::array();
         std::set<std::string> memberIds;
         for (const auto &entry : list.at("members")) {
-            if (!entry.at("ID").is_number_integer() || entry.at("ID") <= 0 || !memberIds.insert(entry.at("ID").dump()).second)
+            const auto &id = entry.at("ID");
+            // etcd member IDs are uint64 values. JSON's mixed signed/unsigned
+            // comparison can treat IDs above INT64_MAX as negative.
+            const bool validId = id.is_number_unsigned() ? id.get<std::uint64_t>() != 0 :
+                id.is_number_integer() && id.get<std::int64_t>() > 0;
+            if (!validId || !memberIds.insert(quorumIdHex(id)).second)
                 throw std::invalid_argument("The quorum member identities could not be confirmed.");
             membership.push_back({{"id", entry.at("ID")}, {"name", entry.value("name", "")}, {"peer_urls", entry.at("peerURLs")}, {"learner", entry.value("isLearner", false)}});
         }
