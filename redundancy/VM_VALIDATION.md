@@ -136,6 +136,14 @@ This confirms the temporary-outage behavior with both OPCBridge peers available.
 It does not yet validate the new guided witness-replacement workflow. Its VM
 checks are listed in [REPLACEMENT.md](REPLACEMENT.md#witness-replacement-vm-checks).
 
+The first replacement attempt used fresh LMDE1 to replace LMDE3 and stopped at
+final verification: “Waiting for the promoted witness to become available.”
+The verifier incorrectly defaulted an omitted `isLearner` JSON field to true;
+etcd omits this false field for voters. The regression reproduces the stall with
+the previous verifier and passes after correcting the default. Completion on
+the VMs still needs confirmation after updating the peers and resuming the saved
+operation; the replacement witness should not be reinstalled or reenrolled.
+
 ## Shared-address feature scope: pending VM checks
 
 The shared SCADA view now limits navigation and APIs to the pair's supported

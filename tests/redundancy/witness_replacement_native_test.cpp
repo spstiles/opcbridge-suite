@@ -92,7 +92,9 @@ void scenario(const fs::path &base, const fs::path &cluster, bool sameAddress, b
         if (args.size() == 3 && args[1] == "promote") {
             check(args[2] == quorumIdHex(newId)); ++promotions;
             if (refusePromotion) { refusePromotion = false; throw std::runtime_error("Learner is not caught up"); }
-            for (auto &entry : membership) if (entry.at("ID") == newId) entry["isLearner"] = false;
+            // Match etcd's protobuf JSON: false isLearner is omitted for a voter.
+            // An explicit false in every fixture masked a final-verification bug.
+            for (auto &entry : membership) if (entry.at("ID") == newId) entry.erase("isLearner");
             if (losePromotion) { losePromotion = false; throw std::runtime_error("Lost promotion response"); }
             return Json::object();
         }

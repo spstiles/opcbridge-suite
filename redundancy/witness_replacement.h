@@ -290,7 +290,13 @@ private:
             if (entry.value("isLearner", false)) { etcd_.request({"member", "promote", quorumIdHex(plan.at("new_member_id"))}); }
             else next("witness_verifying");
         } else if (phase == "witness_verifying") {
-            if (confirmNew(plan, membership).value("isLearner", true) || !dependencies_.available(root_ / "peer", plan.at("replacement_address"), "witness")) throw std::runtime_error("Waiting for the promoted witness to become available.");
+            const auto member = confirmNew(plan, membership);
+            // etcd omits the false protobuf JSON field for voting members.
+            // Absence must agree with the other membership checks, not turn a
+            // successfully promoted witness back into a learner here.
+            if (member.value("isLearner", false) || member.value("name", "") != "witness" ||
+                !dependencies_.available(root_ / "peer", plan.at("replacement_address"), "witness"))
+                throw std::runtime_error("Waiting for the promoted witness to become available.");
             next("completed");
         } else throw std::invalid_argument("Unsupported witness replacement phase.");
         return {{"ok", true}, {"replacement", plan}, {"message", message(plan.at("phase"))}};
