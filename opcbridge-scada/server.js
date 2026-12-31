@@ -7,7 +7,7 @@ Goals:
 - Talk to opcbridge and optional modules only via their public APIs.
 */
 
-const { editAccess, editError } = require('./redundancy-edit-access');
+const { editAccess, editError, sharedTabs, isSharedAccess, localFeatureError, sharedApiAllowed, sharedCoreAllowed, sharedConfigFileAllowed } = require('./redundancy-edit-access');
 const http = require('http');
 const https = require('https');
 const net = require('net');
@@ -3527,6 +3527,14 @@ async function proxy(req, res, target, prefixName) {
   const url = new URL(req.url, 'http://local');
   const upstreamPathname = url.pathname.replace(new RegExp(`^/api/${prefixName}`), '') || '/';
 
+  const sharedRequest = isSharedAccess(editAccess(req));
+  if (sharedRequest && prefixName === 'opcbridge' && !sharedCoreAllowed(upstreamPathname)) {
+    sendJson(res, 403, localFeatureError()); return;
+  }
+  if (sharedRequest && prefixName === 'opcbridge' && ['/config/file', '/config/delete'].includes(upstreamPathname) &&
+      ['GET', 'HEAD'].includes(req.method) && !sharedConfigFileAllowed(url.searchParams.get('path'))) {
+    sendJson(res, 403, localFeatureError()); return;
+  }
   if (prefixName === 'opcbridge' && !isAllowedOpcbridgePath(upstreamPathname)) {
     sendJson(res, 400, { ok: false, error: 'Blocked path', path: upstreamPathname });
     return;
@@ -3629,6 +3637,12 @@ async function proxy(req, res, target, prefixName) {
     headers['Content-Length'] = String(bodyBuf.length);
   }
 
+  if (sharedRequest && prefixName === 'opcbridge' && ['/config/file', '/config/delete'].includes(upstreamPathname) &&
+      !['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
+    let value;
+    try { value = JSON.parse(bodyBuf?.toString('utf8') || '{}').path; } catch {}
+    if (!sharedConfigFileAllowed(value)) { sendJson(res, 403, localFeatureError()); return; }
+  }
   if (prefixName === 'opcbridge' && !['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
     const access = editAccess(req);
     let workspaceMutation = /^\/(?:workspace|reload)(?:\/|$)/.test(upstreamPathname) ||
@@ -3705,6 +3719,10 @@ const server = http.createServer(async (req, res) => {
 
   if (!requireUiAuth(req, res)) return;
   const sharedEditAccess = editAccess(req);
+  if (isSharedAccess(sharedEditAccess) && (!sharedApiAllowed(url.pathname) ||
+      (url.pathname === '/api/users/identity-settings' && !['GET', 'HEAD'].includes(req.method)))) {
+    sendJson(res, 403, localFeatureError()); return;
+  }
   if (!sharedEditAccess.allowed && req.method !== 'GET' && req.method !== 'HEAD' &&
       /^\/api\/redundancy\/workspace-(?:apply|prepare|save-apply)$/.test(url.pathname)) {
     sendJson(res, 403, editError(sharedEditAccess)); return;
@@ -4319,8 +4337,9 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  if (url.pathname.startsWith('/api/redundancy/replacement/')) {
-    const action = url.pathname.slice('/api/redundancy/replacement/'.length);
+  if (url.pathname.startsWith('/api/redundancy/replacement/') || url.pathname.startsWith('/api/redundancy/witness-replacement/')) {
+    const witnessReplacement = url.pathname.startsWith('/api/redundancy/witness-replacement/');
+    const action = url.pathname.slice((witnessReplacement ? '/api/redundancy/witness-replacement/' : '/api/redundancy/replacement/').length);
     if (!['preview', 'prepare', 'execute', 'advance', 'status', 'cancel'].includes(action)) {
       sendJson(res, 404, { ok: false, error: 'Unknown replacement action.' }); return;
     }
@@ -4333,8 +4352,8 @@ const server = http.createServer(async (req, res) => {
     }
     try {
       const auth = await fetchOpcbridgeAuthStatus(req, cfg);
-      if (!['suite.manage_server', 'auth.manage_users', 'opcbridge.edit_config', 'hmi.edit_screens'].every(permission => authStatusHasPerm(auth, permission))) {
-        sendJson(res, 403, { ok: false, error: 'Server, user-account, Workspace and HMI management permissions are required to replace a server.' }); return;
+      if (!(witnessReplacement ? ['suite.manage_server'] : ['suite.manage_server', 'auth.manage_users', 'opcbridge.edit_config', 'hmi.edit_screens']).every(permission => authStatusHasPerm(auth, permission))) {
+        sendJson(res, 403, { ok: false, error: witnessReplacement ? 'Server management permission is required to replace the witness.' : 'Server, user-account, Workspace and HMI management permissions are required to replace a server.' }); return;
       }
       if (req.method === 'POST' && String(req.headers['content-type'] || '').split(';')[0].trim() !== 'application/json') {
         sendJson(res, 415, { ok: false, error: 'Replacement requests require JSON.' }); return;
@@ -4347,7 +4366,7 @@ const server = http.createServer(async (req, res) => {
           sendJson(res, 400, { ok: false, error: 'Replacement requests require a JSON object.' }); return;
         }
       }
-      const result = await redundancyEnrollmentRequest('POST', `/replacement-${action}`, body);
+      const result = await redundancyEnrollmentRequest('POST', `/${witnessReplacement ? 'witness-replacement' : 'replacement'}-${action}`, body);
       sendJson(res, result.status, result.json);
     } catch {
       sendJson(res, 503, { ok: false, error: 'The replacement coordinator could not be reached. Verify the updated core is installed on the surviving server.' });
@@ -4515,6 +4534,8 @@ const server = http.createServer(async (req, res) => {
     sendJson(res, 200, {
       ok: true,
       edit_access: editAccess(req),
+      shared_tabs: isSharedAccess(sharedEditAccess) ? sharedTabs : null,
+      node_hostname: os.hostname(),
       service: 'opcbridge-scada',
       suite_version: SUITE_VERSION,
       component_version: COMPONENT_VERSION,
@@ -4541,11 +4562,11 @@ const server = http.createServer(async (req, res) => {
     }
     const [opcbridge, alarms, logger, historian, hmi, flow] = await Promise.all([
       configuredServiceJsonRequest(cfg.opcbridge, '/health'),
-      configuredServiceJsonRequest(cfg.alarms, '/alarm/api/status'),
-      reporterApiRequest('GET', '/health', null, 3000),
-      historianApiRequest('GET', '/health', null, 3000),
+      isSharedAccess(sharedEditAccess) ? null : configuredServiceJsonRequest(cfg.alarms, '/alarm/api/status'),
+      isSharedAccess(sharedEditAccess) ? null : reporterApiRequest('GET', '/health', null, 3000),
+      isSharedAccess(sharedEditAccess) ? null : historianApiRequest('GET', '/health', null, 3000),
       configuredServiceJsonRequest(cfg.hmi, '/api/version'),
-      flowApiRequest('GET', '/health', null, 3000)
+      isSharedAccess(sharedEditAccess) ? null : flowApiRequest('GET', '/health', null, 3000)
     ]);
     const component = (id, name, response, versionKeys = ['component_version', 'version']) => {
       const body = response?.json || {};
@@ -4581,7 +4602,7 @@ const server = http.createServer(async (req, res) => {
       { id: 'report', name: 'Report', version: readInstalledVersion(path.join(SUITE_PREFIX, 'report', 'VERSION')),
         suite_version: SUITE_VERSION, status: fs.existsSync(path.join(SUITE_PREFIX, 'report', 'opcbridge-report')) ? 'installed' : 'unavailable' }
     ];
-    sendJson(res, 200, { ok: true, suite_version: SUITE_VERSION, components });
+    sendJson(res, 200, { ok: true, suite_version: SUITE_VERSION, components: isSharedAccess(sharedEditAccess) ? components.filter(item => ['opcbridge', 'scada', 'hmi'].includes(item.id)) : components });
     return;
   }
 
@@ -7632,6 +7653,9 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     let body = data;
+    if (reqPath === '/index.html' && isSharedAccess(sharedEditAccess)) {
+      body = Buffer.from(data.toString('utf8').replace('<body>', '<body class="shared-scope" data-shared-scope="true">'), 'utf8');
+    }
     if (reportsPage && reqPath === '/index.html') {
       body = Buffer.from(
         data.toString('utf8')

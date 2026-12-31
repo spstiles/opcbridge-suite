@@ -3,15 +3,15 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 const source = fs.readFileSync(`${__dirname}/../server.js`, 'utf8');
-const start = source.indexOf("  if (url.pathname.startsWith('/api/redundancy/replacement/'))");
+const start = source.indexOf("  if (url.pathname.startsWith('/api/redundancy/replacement/')");
 const end = source.indexOf("  if (url.pathname === '/api/redundancy/enrollment'", start);
-async function request({ action = 'preview', method = 'POST', allowed = true, permissions = true, body = '{}', type = 'application/json' } = {}) {
+async function request({ action = 'preview', method = 'POST', allowed = true, permissions = true, body = '{}', type = 'application/json', witness = false } = {}) {
   const responses = [], calls = [];
   const context = vm.createContext({
     req: { method, headers: { 'content-type': type }, socket: {} }, res: {}, cfg: {},
-    url: new URL('http://local/api/redundancy/replacement/' + action),
+    url: new URL('http://local/api/redundancy/' + (witness ? 'witness-replacement/' : 'replacement/') + action),
     editAccess: () => ({ allowed }), editError: () => ({ code: 'shared_address_required' }),
-    fetchOpcbridgeAuthStatus: async () => ({}), authStatusHasPerm: () => permissions,
+    fetchOpcbridgeAuthStatus: async () => ({}), authStatusHasPerm: (_auth, permission) => Array.isArray(permissions) ? permissions.includes(permission) : permissions,
     readBody: async () => Buffer.from(body),
     sendJson: (_res, status, data) => responses.push({ status, data }),
     redundancyEnrollmentRequest: async (...args) => { calls.push(args); return { status: 200, json: { ok: true, replacement: { phase: 'prepared' } } }; }
@@ -48,4 +48,17 @@ test('malformed bodies fail validation without reaching native services', async 
   for (const body of ['{broken', 'null', '[]']) {
     const result = await request({ body }); assert.equal(result.responses[0].status, 400); assert.equal(result.calls.length, 0);
   }
+});
+
+test('witness replacement forwards to its own native coordinator and enforces shared access', async () => {
+  const result = await request({ witness: true });
+  assert.equal(result.calls[0][1], '/witness-replacement-preview');
+  assert.equal((await request({ witness: true, allowed: false })).responses[0].status, 403);
+  assert.equal((await request({ witness: true, permissions: false })).responses[0].status, 403);
+});
+
+test('witness replacement needs server management without unrelated account or screen permissions', async () => {
+  const permissions = ['suite.manage_server'];
+  assert.equal((await request({ witness: true, permissions })).responses[0].status, 200);
+  assert.equal((await request({ permissions })).responses[0].status, 403);
 });

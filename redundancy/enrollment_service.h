@@ -2,6 +2,7 @@
 
 #include "native_http.h"
 #include "recovery_authority.h"
+#include "replacement_manifest.h"
 #include <mutex>
 #include <atomic>
 #include <set>
@@ -101,6 +102,7 @@ public:
     Json identity() const
     {
         Json result{{"ok", true}, {"hostname", localHostname()}, {"instance", instance_}, {"enrolled", store_.installed(instance_)}};
+        if (instance_ == "witness") result["witness_replacement_protocol"] = 1;
         if (instance_ == "peer") {
             result["replacement_protocol"] = 3;
             if (!store_.installed(instance_)) result["interfaces"] = dependencies_.interfaces();
@@ -156,6 +158,19 @@ public:
         installCredentials(body);
         dependencies_.startServices(instance_);
         return {{"ok", true}, {"hostname", localHostname()}, {"member", body.at("member")}};
+    }
+    Json installWitnessReplacement(const Json &body)
+    {
+        if (instance_ != "witness" || body.contains("recovery")) throw std::invalid_argument("Use a dedicated witness installation.");
+        const auto config = validateBundle(instance_, body, true);
+        const auto &manifest = body.at("replacement");
+        if (manifest.at("replacement_member") != "witness") throw std::invalid_argument("This is not a witness replacement.");
+        validateReplacementManifest(manifest, config, body.at("files").at("ca.crt"), body.at("files").at("member.crt"));
+        installCredentials(body, true);
+        writeJson(root_ / "member-names.json", manifest.at("hostnames"));
+        writeJson(root_ / "peer-identities.json", RecoveryAuthority::fingerprints({{"member_certificates", manifest.at("member_certificates")}}));
+        dependencies_.startServices(instance_);
+        return {{"ok", true}, {"member", "witness"}, {"hostname", localHostname()}, {"operation_id", manifest.at("operation_id")}};
     }
     void installCredentials(const Json &body, bool replacement = false)
     {
@@ -296,7 +311,7 @@ private:
     {
         try {
             const bool openWitness = instance_ == "witness" && ((request.method == "GET" && request.path == "/identity") ||
-                (request.method == "POST" && request.path == "/enroll"));
+                (request.method == "POST" && (request.path == "/enroll" || request.path == "/witness-replacement-enroll")));
             if (!local && !openWitness && !constantEqual(request.get_header_value("Authorization"), "Bearer " + token_)) {
                 jsonReply(response, {{"ok", false}, {"error", "The pairing code is incorrect."}}, 403); return;
             }
@@ -307,19 +322,21 @@ private:
             // Status must remain responsive while an enrollment/guard request
             // is waiting on another service. It reads atomic files and quorum;
             // it does not take the mutation lock or perform an execution step.
-            if (local && instance_ == "peer" && request.method == "POST" && request.path == "/replacement-status" && setupHandler_) {
+            if (local && instance_ == "peer" && request.method == "POST" &&
+                (request.path == "/replacement-status" || request.path == "/witness-replacement-status") && setupHandler_) {
                 jsonReply(response, setupHandler_(request.path, Json::object())); return;
             }
             if (request.method != "POST" || request.body.empty()) throw std::invalid_argument("Invalid enrollment request.");
             const auto body = Json::parse(request.body);
             std::lock_guard<std::mutex> lock(mutex_);
             Json result;
-            if (request.path == "/enroll") result = install(body);
+            if (request.path == "/witness-replacement-enroll" && instance_ == "witness") result = installWitnessReplacement(body);
+            else if (request.path == "/enroll") result = install(body);
             else if (request.path == "/replacement-enroll" && instance_ == "peer" && setupHandler_) result = setupHandler_(request.path, body);
             else if (local && request.path == "/cluster") result = enrollCluster(body);
             else if (local && request.path.rfind("/recovery-", 0) == 0) result = recovery(request.path, body);
             else if (local && instance_ == "peer" && setupHandler_ &&
-                     (request.path.rfind("/accounts", 0) == 0 || request.path.rfind("/activation", 0) == 0 || request.path.rfind("/replacement-", 0) == 0)) result = setupHandler_(request.path, body);
+                     (request.path.rfind("/accounts", 0) == 0 || request.path.rfind("/activation", 0) == 0 || (request.path.rfind("/replacement-", 0) == 0 || request.path.rfind("/witness-replacement-", 0) == 0))) result = setupHandler_(request.path, body);
             else throw std::invalid_argument("Unsupported enrollment action.");
             jsonReply(response, result);
         } catch (const Json::exception &) {
@@ -331,6 +348,8 @@ private:
                 ? "Account setup could not confirm the enrolled peer or the local SCADA service. Verify both servers are updated and reachable on TCP 2381."
                 : request.path.rfind("/activation", 0) == 0
                     ? "Activation could not finish. Verify both servers are reachable and retry with the same shared IP."
+                    : request.path.rfind("/witness-replacement-", 0) == 0
+                        ? "Witness replacement could not finish. Verify both servers and the replacement witness are reachable, then retry the same operation."
                     : request.path.rfind("/replacement-", 0) == 0
                         ? "Replacement is paused. Its role remains held; verify services and retry the same operation."
                         : "Enrollment could not finish. Verify the services are reachable and retry the same setup.";

@@ -12,7 +12,7 @@ inline void validateReplacementManifest(const Json &manifest, const Json &config
 {
     if (!std::regex_match(manifest.at("operation_id").get<std::string>(), std::regex("[0-9a-f]{32}"))) throw std::invalid_argument("Invalid replacement operation.");
     const auto source = manifest.at("source_member").get<std::string>(), target = manifest.at("replacement_member").get<std::string>();
-    if ((source != "peer1" && source != "peer2") || (target != "peer1" && target != "peer2") || source == target ||
+    if ((source != "peer1" && source != "peer2") || (target != "peer1" && target != "peer2" && target != "witness") || source == target ||
         manifest.at("cluster_identity") != sha256(ca) || manifest.at("initial_cluster_token") != config.at("initial-cluster-token"))
         throw std::invalid_argument("Replacement does not belong to this cluster.");
     const auto &addresses = manifest.at("addresses"), &names = manifest.at("hostnames"), &roster = manifest.at("member_certificates");
@@ -55,7 +55,7 @@ inline void applyReplacementMetadata(const fs::path &root, const std::string &in
             const auto saved = root / "enrollment" / name;
             if (!fs::exists(saved)) continue;
             auto value = readJson(saved); value["cluster_identity"] = identity;
-            if (std::string(name) == "accounts.json") value["shared_login_verified"] = false;
+            if (std::string(name) == "accounts.json" && manifest.at("replacement_member") != "witness") value["shared_login_verified"] = false;
             writeJson(saved, value);
         }
     }

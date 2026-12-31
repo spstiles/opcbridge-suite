@@ -256,6 +256,7 @@
             <button type="button" class="btn" id="configureHmiSetup" hidden>Set up redundant HMI screens</button>
             <button type="button" class="btn" id="configureWorkspaceImport" hidden>Preview connection import</button>
             <button type="button" class="btn" id="configureReplaceServer" hidden>Replace failed server</button>
+            <button type="button" class="btn" id="configureReplaceWitness" hidden>Replace witness</button>
           </div>
           <form class="form" id="configureRedundancyAddresses" hidden>
             <div class="form-row">
@@ -895,7 +896,7 @@
 
           <div id="usersManageWrap" style="display:none; margin-top: 10px;">
             <div class="divider"></div>
-            <div class="form" style="max-width: 720px;">
+            <div class="form" id="usersIdentitySettings" style="max-width: 720px;">
               <div class="card-title">Identity Source</div>
               <div class="form-row"><label for="usersIdentityMode">Directory mode</label><select id="usersIdentityMode"><option value="local">Local Directory</option><option value="central">Central Directory</option></select></div>
               <div id="usersIdentityCentralFields" style="display:none;">

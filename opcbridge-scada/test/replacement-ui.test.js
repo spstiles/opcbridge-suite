@@ -2,7 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const vm = require('node:vm');
 const source = require('node:fs').readFileSync(`${__dirname}/../public/app.js`, 'utf8');
-const code = source.slice(source.indexOf('async function openReplacementSetup()'), source.indexOf('function wireRedundancyAddressSetup()'));
+const code = source.slice(source.indexOf('async function openReplacementSetup('), source.indexOf('function wireRedundancyAddressSetup()'));
 const plan = phase => ({ operation_id: 'a'.repeat(32), phase, source_hostname: 'survivor', failed_hostname: 'failed', replacement_hostname: 'new-server', replacement_address: '192.0.2.4' });
 function fixture(initial = null) {
   const elements = new Map(), calls = []; let overlay = null, interval, cleared = false, pending;
@@ -96,4 +96,23 @@ test('a stale status error cannot overwrite a newer successful review', async ()
   const reviewing = f.element('[data-preview]').onclick(); f.resolve({ replacement: plan('preview') }); await reviewing;
   rejectStatus(Error('Old request failed')); await new Promise(resolve => setImmediate(resolve));
   assert.match(f.element('[data-status]').textContent, /Review the servers/);
+});
+
+test('witness replacement uses the shared workflow without a pairing code', async () => {
+  const f = fixture(); await f.ctx.openReplacementSetup(true);
+  assert.match(f.element('[data-status]').textContent, /witness address/);
+  f.element('#replacementAddress').value = '192.0.2.6';
+  const reviewing = f.element('[data-preview]').onclick();
+  f.resolve({ replacement: { ...plan('preview'), kind: 'witness', failed_hostname: 'old-witness', failed_address: '192.0.2.3' } });
+  await reviewing;
+  assert.equal(f.calls[0].url, '/api/redundancy/witness-replacement/preview');
+  assert.equal(f.calls[0].body.replacement_address, '192.0.2.6');
+  assert.equal(Object.hasOwn(f.calls[0].body, 'pairing_code'), false);
+  assert.match(f.element('[data-review]').textContent, /Both OPCBridge servers remain/);
+});
+test('a pending server replacement cannot be acted on as a witness replacement', async () => {
+  const f = fixture(plan('prepared')); await f.ctx.openReplacementSetup(true);
+  assert.equal(f.element('[data-inputs]').hidden, true);
+  assert.equal(f.element('[data-start]').hidden, true);
+  assert.match(f.element('[data-status]').textContent, /different member replacement/);
 });

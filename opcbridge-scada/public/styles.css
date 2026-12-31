@@ -2223,3 +2223,15 @@ body.app-viewport #tab-configure.is-active { display: flex; flex-direction: colu
 .hmi-merge-row { display: flex; align-items: center; gap: 6px; padding: 6px 2px; border-bottom: 1px solid var(--border); font-size: var(--font-small); }
 .hmi-merge-row > span { flex: 1; overflow-wrap: anywhere; min-width: 0; }
 .hmi-merge-row select { max-width: 12rem; }
+
+/* A shared address presents the pair's configured capabilities consistently,
+   including before bootstrap/auth refresh has finished. */
+.shared-scope .tabs [data-tab]:not([data-tab="overview"]):not([data-tab="configure"]):not([data-tab="workspace"]):not([data-tab="users"]),
+.shared-scope #tab-configure .configure-section:not(#configure-redundancy),
+.shared-scope #tab-configure [data-configure-target]:not([data-configure-target="configure-redundancy"]),
+.shared-scope .overview-alarms-card,
+.shared-scope .overview-rebuild-strip,
+.shared-scope #usersIdentitySettings {
+  display: none !important;
+}
+.shared-scope #topLinkOpcbridge { display: none !important; }

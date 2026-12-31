@@ -276,6 +276,28 @@ source authority, enrolled peer identity and matching persistent role hold.
 
 ## VM acceptance checks
 
+The first replacement run, planned takeover, replacement reboot/standby return,
+shared-login continuity, subsequent account update, a PLC test-tag write
+through the replacement, rejected standby writes and a rejected write from the
+rebooted retired server were confirmed on
+2026-12-30. See [the reported VM results](VM_VALIDATION.md#confirmed-failed-peer-replacement-checks)
+for the exercised scenario and checks still outstanding.
+With the retired VM online, shared SCADA also continued to report LMDE4 active,
+redundancy active and all configured members available.
+After a full reboot of the rebuilt cluster, the reported status again showed
+LMDE4 active, healthy quorum, matching Workspace, synchronized HMI files/startup
+settings and a good recent PLC read. The tester also confirmed the existing
+shared-IP login remained accepted without signing in again after this full reboot.
+
+A second run kept LMDE4 active and replaced LMDE2 with a fresh installation at
+the same address, `192.168.217.145`. The tester rebooted the replacement during
+HMI file restoration; restoration resumed after reboot and replacement completed.
+This covers the opposite replacement direction and target restart recovery during
+HMI copying. On 2026-12-31 the tester confirmed the replacement became ready,
+planned switchover made LMDE2 active, live tags updated and the shared-IP login
+remained signed in. A subsequent write to the disposable PLC test tag through
+the shared IP also succeeded with LMDE2 active.
+
 Keep the existing survivor and witness running. Keep the failed VM powered off
 and use a fresh replacement installation; do not reset the surviving cluster.
 Update both peers and the witness to the branch under test.
@@ -303,3 +325,62 @@ Update both peers and the witness to the branch under test.
 
 Automated checks do not replace these VM acceptance checks or establish readiness
 for an existing plant installation.
+
+## Replacing a failed witness
+
+A temporary witness outage does not require replacement. With both OPCBridge
+servers communicating, they retain quorum together; the original witness rejoins
+when it returns with its existing data intact.
+
+For a permanently failed witness or lost quorum data, use **Configure Redundancy
+→ Redundancy → Replace witness** through the shared SCADA address. Keep the old
+witness powered off. Install the current witness software on a fresh replacement;
+enter its IP address, review the old/new hostnames and addresses, then confirm.
+A witness pairing code is not required. Both peers must have the current core
+support installed and must be available with confirmed quorum. The replacement
+can reuse the old witness address or use a different reachable address. Never
+boot the old and new computers together with the same address.
+
+The native coordinator:
+
+1. Checks current authority, both peer identities, witness absence and fresh
+   replacement support before preparing a change.
+2. Saves a private resume journal on both peers and commits one replacement
+   decision in quorum. Workspace/HMI merges and planned switchover cannot overlap
+   the membership change. Both existing peers remain eligible for authority.
+3. Removes only the old witness's exact quorum member ID, then updates membership,
+   certificate pins and recovery metadata on both peers. Existing peer identities,
+   account sources and shared-login verification are preserved.
+4. Adds the new witness as a learner, installs only its witness certificate/key
+   and quorum configuration, and waits for etcd to permit promotion after catch-up.
+5. Confirms the new voting member and both peers are reachable before reporting
+   completion. Private transfer keys/journals are then removed on both peers.
+
+The bridge, HMI, role controller and shared-session services are not restarted.
+Peer support reloads its cached membership. The witness receives no CA signing
+key, Workspace, HMI collection or account directory. Public operation status
+contains certificates and membership evidence, never private keys.
+
+Closing the browser does not stop committed replacement. Reopen **Replace
+witness** to see progress. A paused step can be retried without removing/readding
+members. Lost retirement, learner-add, enrollment and promotion responses are
+reconciled against quorum. The private checkpoints let whichever peer has current
+active authority resume after reboot/failover, once both peers are available.
+Only uncommitted preparation can be discarded. If either peer is unavailable,
+replacement pauses rather than risking the remaining quorum.
+
+### Witness replacement VM checks
+
+The tester confirmed on 2026-12-31 that shutting down LMDE3 left the two-peer
+installation working. The new replacement workflow still needs VM validation:
+
+- Replace the powered-off witness with a fresh installation, using a new address.
+  Confirm both peers continue serving live tags, then all three members become healthy.
+- Verify the shared login, PLC writes and a subsequent planned switchover.
+- Reboot the replacement during joining and reopen progress; confirm it resumes
+  without duplicate members. Repeat with a reused witness address.
+- Interrupt a peer during replacement. Confirm safe loss of authority when quorum
+  cannot be met, and continued replacement by the confirmed active peer once both
+  peers are available again.
+- With distinct addresses only, boot the retired witness and confirm it does not
+  regain membership or disrupt the pair. Do not reenroll the surviving peers.

@@ -911,7 +911,7 @@ private:
             }
             if (request.body.size() > 16 * 1024 * 1024) throw std::invalid_argument("Peer request exceeds the size limit.");
             if (request.method == "POST") {
-                const std::set<std::string> setupPaths{"/accounts-action", "/activation-check", "/activation-guard", "/activation-start", "/replacement-admission"};
+                const std::set<std::string> setupPaths{"/accounts-action", "/activation-check", "/activation-guard", "/activation-start", "/replacement-admission", "/witness-replacement-peer"};
                 if (remote && setupPaths.count(request.path)) {
                     if (request.body.empty() || request.body.size() > 128 * 1024) throw std::invalid_argument("Invalid peer setup request.");
                     const auto result = unixRequest(controlSocket_, "POST", request.path, Json::parse(request.body));

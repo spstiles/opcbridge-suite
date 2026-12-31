@@ -39,6 +39,7 @@ test('tag write proxy checks session permission before sending privileged writes
   const responseHeaders = {};
   const res = { setHeader: (name, value) => { responseHeaders[name] = value; } };
   const proxyCtx = vm.createContext({
+    ...require('../redundancy-edit-access'),
     URL,
     Buffer,
     editAccess: () => ({ allowed: true }),
@@ -121,7 +122,7 @@ test('tag write proxy checks session permission before sending privileged writes
 
 test('direct-address Workspace mutations are rejected while local alarm settings still proxy', async () => {
   let body = {}; const results = []; const forwarded = [];
-  const context = vm.createContext({ URL, Buffer, path: require('node:path'), crypto: { randomUUID: () => 'test' },
+  const context = vm.createContext({ ...require('../redundancy-edit-access'), URL, Buffer, path: require('node:path'), crypto: { randomUUID: () => 'test' },
     ADMIN_TOKEN: '', WRITE_TOKEN: '', editAccess: () => ({ allowed: false, shared_address: '192.168.217.140' }),
     editError: require('../redundancy-edit-access').editError,
     readBody: async () => Buffer.from(JSON.stringify(body)), sendJson: (_res, status) => results.push(status),

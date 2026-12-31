@@ -104,6 +104,10 @@ inline bool replacementRoleEligible(const Json &records, const std::string &memb
     if (plan.is_null()) return true;
     const auto phase = plan.value("phase", "");
     if (phase == "prepared" || phase == "cancelled" || phase == "completed") return true;
+    if (plan.value("kind", "") == "witness") {
+        if (plan.at("failed_member") != "witness" || (plan.at("source_member") != "peer1" && plan.at("source_member") != "peer2")) throw std::runtime_error("Invalid witness replacement identity.");
+        return member == "peer1" || member == "peer2";
+    }
     const auto source = plan.at("source_member").get<std::string>(), target = plan.at("failed_member").get<std::string>();
     if ((source != "peer1" && source != "peer2") || (target != "peer1" && target != "peer2") || source == target)
         throw std::runtime_error("Invalid replacement role identities.");

@@ -98,7 +98,7 @@ inline Json bootstrapRequest(const std::string &address, const std::optional<std
     const auto host = ipv4(address);
     std::string fingerprint, token;
     if (code) std::tie(fingerprint, token) = parsePairingCode(*code);
-    if (path != "/identity" && path != "/enroll" && path != "/replacement-enroll") throw std::invalid_argument("Unsupported enrollment action.");
+    if (path != "/identity" && path != "/enroll" && path != "/replacement-enroll" && path != "/witness-replacement-enroll") throw std::invalid_argument("Unsupported enrollment action.");
     if (path == "/replacement-enroll" && !code) throw std::invalid_argument("Replacement enrollment requires the new server's pairing code.");
     httplib::SSLClient client(host, port);
     if (code) {

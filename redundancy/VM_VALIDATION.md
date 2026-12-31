@@ -1,6 +1,6 @@
 # Redundancy VM validation and operating notes
 
-Status recorded 2026-12-29 on `feature/redundancy`.
+Status updated 2026-12-30 on `feature/redundancy`.
 
 Redundancy is still in development. This record captures the working Linux VM
 baseline and the checks confirmed during development. It is not release approval
@@ -93,6 +93,59 @@ The final direct-address policy result was confirmed after commit `390fdd8`.
 These notes do not claim an extended production soak, every PLC driver, every
 network partition, or every interrupted setup/merge stage has been tested in VMs.
 
+## Confirmed failed-peer replacement checks
+
+On 2026-12-30 the tester replaced the powered-off LMDE1 with a fresh LMDE4,
+keeping LMDE2 as the survivor and LMDE3 as the witness. The successful run followed
+the review-feedback fix `caafe01` and unsigned quorum member-ID fix `95a1ab1`.
+The survivor's cluster was retained; the other VMs were not reset or reenrolled.
+
+| Scenario | Confirmed result |
+| --- | --- |
+| Guided replacement | The tester reported that the cluster rebuilt successfully. |
+| Planned switch to replacement | LMDE4 became primary. |
+| Reboot replacement while primary | LMDE2 became active and tags continued updating after switchover. |
+| Replacement returns after reboot | LMDE4 returned in standby; the shared-IP session remained logged in. |
+| Account updates after replacement | A temporary SCADA user created at LMDE2 was able to log in through the shared IP after switching to LMDE4 and allowing synchronization. |
+| PLC write through replacement | With LMDE4 primary, a write through the shared IP to the existing disposable PLC test tag succeeded from the administrator session. |
+| Standby write after replacement | With LMDE4 primary, the same test-tag write through LMDE2's direct OPCBridge Dashboard was rejected: `PLC write denied: no confirmed active role.` |
+| Retired server boots again | After booting the original LMDE1 without reenrollment, its direct Dashboard rejected the test-tag write with `PLC write denied: no confirmed active role.` |
+| Cluster health with retired server online | While LMDE1 was still running, shared SCADA continued to report LMDE4 active, redundancy active and all configured members available. |
+| Full restart of rebuilt cluster | After rebooting LMDE2, LMDE3 and LMDE4, shared SCADA reported LMDE4 active, quorum confirmed and all three members available. Applied Workspace matched on both peers, HMI files/startup settings were in sync, and the test PLC had a good recent active read with 0% stale/bad. The existing shared-IP login remained accepted without signing in again. |
+
+In a second run, LMDE4 stayed active while a fresh LMDE2 replaced the previous
+LMDE2 at the same address, `192.168.217.145`. The tester rebooted the fresh LMDE2
+during HMI file restoration and confirmed restoration resumed after reboot.
+The operation then reported replacement completed, with Workspace, HMI files,
+user accounts and standby services ready. This confirms the opposite replacement
+direction, address reuse and recovery from a target reboot during HMI restoration.
+On 2026-12-31 the tester also confirmed LMDE2 became ready, a planned switchover
+made it active, live tags updated and the existing shared-IP login stayed signed
+in. The tester then confirmed a write to the disposable PLC test tag through
+the shared IP succeeded with LMDE2 active.
+
+These results do not yet confirm polling isolation of the retired VM, interruptions
+at other replacement stages, or quorum-loss recovery during replacement in VMs.
+The broader acceptance matrix remains in
+[REPLACEMENT.md](REPLACEMENT.md#vm-acceptance-checks).
+
+## Witness outage and replacement
+
+On 2026-12-31 the tester shut down LMDE3 and confirmed the pair continued working.
+This confirms the temporary-outage behavior with both OPCBridge peers available.
+It does not yet validate the new guided witness-replacement workflow. Its VM
+checks are listed in [REPLACEMENT.md](REPLACEMENT.md#witness-replacement-vm-checks).
+
+## Shared-address feature scope: pending VM checks
+
+The shared SCADA view now limits navigation and APIs to the pair's supported
+features. Automated checks cover shared/direct address detection, role-service
+outage fallback, standalone route rejection, config-file bypass attempts,
+permission-based tab visibility, stale selections and custom HMI port startup.
+This change still needs VM confirmation: compare shared and direct navigation,
+perform a switchover and confirm the shared feature list stays the same. Standalone
+services should remain available through the intended computer's direct address.
+
 ## Recovery and diagnosis
 
 - If the standby was offline, let it reconnect and inspect synchronization and
@@ -126,8 +179,9 @@ These are outstanding topics, not a commitment to implement all of them next:
 
 - Agree the remaining product scope and acceptance criteria before calling the
   feature ready for a real installation.
-- Define replacement/rebuild, decommissioning, address changes and practical
-  backup/restore procedures for enrolled systems.
+- Broaden replacement/rebuild validation beyond the first confirmed VM path;
+  define decommissioning, address changes and practical backup/restore procedures
+  for enrolled systems.
 - Review partition, total-outage, interrupted-operation and upgrade failure
   coverage against the intended installation. Automated tests and the VM checks
   above are separate forms of evidence.

@@ -3,6 +3,7 @@
 #include "replacement_coordinator.h"
 #include "replacement_target.h"
 #include "replacement_admission.h"
+#include "witness_replacement.h"
 #include <sys/file.h>
 
 namespace opcbridge::redundancy {
@@ -25,6 +26,11 @@ public:
 
     Json dispatch(const std::string &path, const Json &body)
     {
+        if (path.rfind("/witness-replacement-", 0) == 0) {
+            WitnessReplacementDependencies dependencies;
+            dependencies.systemCommand = dependencies_.systemCommand;
+            return WitnessReplacement(root_, enrollment_, dependencies).dispatch(path, body);
+        }
         if (path == "/replacement-admission") {
             ReplacementAdmissionDependencies admission;
             admission.systemCommand = dependencies_.systemCommand; admission.wait = dependencies_.wait;
@@ -53,6 +59,10 @@ public:
 
     void maintenance()
     {
+        if (fs::exists(root_ / "enrollment/witness-replacement-running.json")) {
+            WitnessReplacementDependencies dependencies; dependencies.systemCommand = dependencies_.systemCommand;
+            WitnessReplacement(root_, enrollment_, dependencies).maintenance();
+        }
         if (!fs::exists(root_ / "enrollment/replacement-running.json")) return;
         ReplacementCoordinator replacement(root_, runtime_, enrollment_); replacement.maintenance();
     }

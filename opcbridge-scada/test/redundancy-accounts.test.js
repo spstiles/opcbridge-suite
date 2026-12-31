@@ -110,7 +110,7 @@ test('card refresh keeps Workspace merging unavailable until shared account veri
       'configureRedundancyStart', 'configureRedundancyAddresses', 'configureRedundancyWitnessNote']
       .map(name => [name, { hidden: true }]));
     const context = vm.createContext({
-      state: {}, updateWorkspaceTabVisibility() {}, refreshTopLinks() {},
+      state: {}, updateSharedScopeUi() {}, updateWorkspaceTabVisibility() {}, refreshTopLinks() {},
       els, hasPerm: () => true, document: { getElementById: () => null }, canEditConfig: () => true, canAccessConfigureTab: () => true,
       apiGet: async route => route.endsWith('/enrollment')
         ? { enrolled: true, accounts: { shared_login_verified: verified } }
@@ -289,7 +289,7 @@ test('next-step actions appear only after confirmed activation and retain accoun
       'redundancyNextSteps', 'redundancySharedScadaLink', 'configureWorkspaceSetupNext']
       .map(name => [name, { hidden: true }]));
     const context = vm.createContext({
-      state: {}, updateWorkspaceTabVisibility() {}, refreshTopLinks() {},
+      state: {}, updateSharedScopeUi() {}, updateWorkspaceTabVisibility() {}, refreshTopLinks() {},
       els, hasPerm: () => true, document: { getElementById: () => null }, canEditConfig: () => true, canAccessConfigureTab: () => true,
       sharedScadaUrl: () => 'http://192.0.2.50:3010/', resumeRedundantWorkspaceSetup: async () => {},
       apiGet: async route => route.endsWith('/enrollment')

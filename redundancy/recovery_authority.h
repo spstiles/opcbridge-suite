@@ -100,7 +100,7 @@ public:
             throw std::invalid_argument("Protected recovery credentials are unavailable.");
         auto current = readJson(file); validate(current, expectedCa);
         const auto own = readJson(root_ / "peer/etcd.json").at("name").get<std::string>();
-        if ((member != "peer1" && member != "peer2") || own == member || current.at("ca_private_key") != material.at("ca_private_key"))
+        if ((member != "peer1" && member != "peer2" && member != "witness") || own == member || current.at("ca_private_key") != material.at("ca_private_key"))
             throw std::invalid_argument("Replacement cannot change the survivor's signing identity.");
         for (const auto name : {"peer1", "peer2", "witness"}) {
             const auto before = current.at("member_certificates").at(name), after = material.at("member_certificates").at(name);
@@ -113,7 +113,7 @@ public:
     }
     Json issue(const std::string &member, const std::string &address, const std::string &expectedCa) const
     {
-        if (member != "peer1" && member != "peer2") throw std::invalid_argument("Only an OPCBridge server can be replaced.");
+        if (member != "peer1" && member != "peer2" && member != "witness") throw std::invalid_argument("Choose an enrolled quorum member to replace.");
         const auto host = ipv4(address);
         in_addr ip{}; inet_pton(AF_INET, host.c_str(), &ip); const auto number = ntohl(ip.s_addr);
         if ((number >> 24) == 0 || (number >> 24) == 127 || (number >> 28) >= 14) throw std::invalid_argument("Use the replacement server's network address.");

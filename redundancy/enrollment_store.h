@@ -38,7 +38,8 @@ inline Json validateBundle(const std::string &instance, const Json &body, bool r
     if (config.at("name") != member || config.at("data-dir") != "/var/lib/opcbridge-quorum/" + instance)
         throw std::invalid_argument("Invalid quorum identity or storage path.");
     if (config.at("initial-cluster-state") != (replacement ? "existing" : "new") ||
-        (replacement && (instance != "peer" || body.value("purpose", "") != "replacement")) || !config.at("initial-cluster-token").is_string())
+        (replacement && !((instance == "peer" && body.value("purpose", "") == "replacement") ||
+                         (instance == "witness" && body.value("purpose", "") == "witness-replacement"))) || !config.at("initial-cluster-token").is_string())
         throw std::invalid_argument("Unsupported quorum configuration.");
     const auto hosts = members(config);
     const std::set<std::string> unique{hosts.at("peer1"), hosts.at("peer2"), hosts.at("witness")};

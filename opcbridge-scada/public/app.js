@@ -1254,6 +1254,7 @@ function setTtsStatus(msg) {
 	}
 
 const state = {
+  sharedView: document.body?.dataset?.sharedScope === 'true',
   cfg: null,
   auth: null,
   userAuthTimer: null,
@@ -1620,7 +1621,7 @@ function canAccessConfigureTab() {
 }
 
 function canAccessLogsTab() {
-  return hasPerm('suite.view_logs');
+  return !state.sharedView && hasPerm('suite.view_logs');
 }
 
 function canAccessWorkspaceTab() {
@@ -1629,7 +1630,7 @@ function canAccessWorkspaceTab() {
 
 function canAccessAlarmsEventsTab() {
   // Requires both: editing config (alarms/events) + managing server (notification behavior / outputs).
-  return hasPerm('opcbridge.edit_config') && hasPerm('suite.manage_server');
+  return !state.sharedView && hasPerm('opcbridge.edit_config') && hasPerm('suite.manage_server');
 }
 
 function canAccessMqttTab() {
@@ -1637,30 +1638,30 @@ function canAccessMqttTab() {
 }
 
 function canAccessLogicTab() {
-  return hasPerm('opcbridge.edit_config');
+  return !state.sharedView && hasPerm('opcbridge.edit_config');
 }
 
 function canAccessFlowTab() {
-  return hasPerm('suite.manage_server');
+  return !state.sharedView && hasPerm('suite.manage_server');
 }
 
 function canAccessLoggerTab() {
-  return hasPerm('suite.manage_server');
+  return !state.sharedView && hasPerm('suite.manage_server');
 }
 
 function canAccessHistorianTab() {
-  return hasPerm('suite.manage_server');
+  return !state.sharedView && hasPerm('suite.manage_server');
 }
 
 function canAccessReportsTab() {
-  return hasPerm('reports.access') || hasPerm('reports.create') || hasPerm('reports.administer');
+  return !state.sharedView && (hasPerm('reports.access') || hasPerm('reports.create') || hasPerm('reports.administer'));
 }
 
 function canCreateReports() {
   return hasPerm('reports.create') || hasPerm('reports.administer');
 }
 
-function canAccessDataEntryTab() { return hasPerm('data_entry.access') || hasPerm('data_entry.administer'); }
+function canAccessDataEntryTab() { return !state.sharedView && (hasPerm('data_entry.access') || hasPerm('data_entry.administer')); }
 function canAdministerDataEntry() { return hasPerm('data_entry.administer'); }
 
 function reportPermissions(report) {
@@ -1712,6 +1713,27 @@ function isAlarmsEventsPropertiesEditorOpen() {
   if (!active || !el.contains(active)) return false;
   const tag = String(active.tagName || '').toUpperCase();
   return tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || tag === 'BUTTON' || active.isContentEditable === true;
+}
+
+function updateSharedScopeUi() {
+  const access = state.redundancyEditAccess;
+  state.sharedView = access?.via_shared_address === true ||
+    (access?.via_shared_address == null && document.body?.dataset?.sharedScope === 'true');
+  document.body.classList.toggle('shared-scope', state.sharedView);
+  const brand = document.getElementById('brandTitle');
+  if (brand && !REPORTS_PORTAL_MODE) brand.textContent = state.sharedView ? 'OPCBridge SCADA · Redundant system'
+    : `OPCBridge SCADA${state.nodeHostname ? ` · ${state.nodeHostname}` : ''}`;
+  const title = document.querySelector('#tab-configure > h2');
+  if (title) title.textContent = state.sharedView ? 'Configure Redundancy' : 'Configure Server';
+  const configure = document.querySelector('.tabs [data-tab="configure"]');
+  if (configure) configure.textContent = state.sharedView ? 'Configure Redundancy' : 'Configure Server';
+  const hint = document.querySelector('#tab-configure > .hint');
+  if (hint) hint.textContent = state.sharedView
+    ? 'Manage the redundant pair here. Use a computer’s direct address for its standalone services and server settings.'
+    : 'Manage connections, project backups, security, and notifications. Use the shortcuts to jump to a section.';
+  for (const refresh of [updateAlarmsEventsTabVisibility, updateLogicTabVisibility, updateFlowTabVisibility,
+    updateLoggerTabVisibility, updateHistorianTabVisibility, updateReportsTabVisibility,
+    updateDataEntryTabVisibility, updateLogsTabVisibility]) refresh();
 }
 
 function updateUsersTabVisibility() {
@@ -11950,7 +11972,7 @@ function setTab(id) {
   if (next === 'historian' && !canAccessHistorianTab()) {
     id = 'overview';
   }
-  if (next === 'reports' && !canAccessReportsTab() && !REPORTS_PORTAL_MODE) {
+  if (next === 'reports' && (state.sharedView || (!canAccessReportsTab() && !REPORTS_PORTAL_MODE))) {
     id = 'overview';
   }
   if (next === 'data_entry' && !canAccessDataEntryTab()) id = 'overview';
@@ -12009,6 +12031,7 @@ function setTab(id) {
   }
   if (id === 'configure') {
     void refreshRedundancyStatus();
+    if (state.sharedView) return;
     ensureAuthAdminPanelLoaded();
     loadSoundSettings().catch(() => {});
     loadSmtpSettings().catch(() => {});
@@ -17166,7 +17189,7 @@ async function loadAuthAdminPanel() {
 }
 
 function ensureAuthAdminPanelLoaded() {
-  if (!canAccessConfigureTab()) return;
+  if (state.sharedView || !canAccessConfigureTab()) return;
   if (state.authAdminLoaded || state.authAdminLoadInFlight) return;
   loadAuthAdminPanel().catch(() => {});
 }
@@ -17357,7 +17380,7 @@ function wireConfigureNavigationUi() {
   });
   shortcuts.forEach(button => button.addEventListener('click', () => {
     const section = document.getElementById(button.dataset.configureTarget);
-    if (!section || section.hidden || section.style.display === 'none') return;
+    if (!section || section.hidden || section.style.display === 'none' || (state.sharedView && section.id !== 'configure-redundancy')) return;
     const top = section.getBoundingClientRect().top - content.getBoundingClientRect().top + content.scrollTop;
     content.scrollTo({ top, behavior: 'instant' });
     section.focus({ preventScroll: true });
@@ -17370,7 +17393,7 @@ function wireConfigureNavigationUi() {
     requestAnimationFrame(() => {
       pending = false;
       const top = content.getBoundingClientRect().top;
-      const visible = sections.filter(section => !section.hidden && section.style.display !== 'none');
+      const visible = sections.filter(section => !section.hidden && section.style.display !== 'none' && (!state.sharedView || section.id === 'configure-redundancy'));
       let current = visible[0];
       for (const section of visible) {
         if (section.getBoundingClientRect().top <= top + 40) current = section;
@@ -17378,7 +17401,7 @@ function wireConfigureNavigationUi() {
       if (current) markActive(current.id);
     });
   }, { passive: true });
-  markActive(sections[0]?.id);
+  markActive(state.sharedView ? 'configure-redundancy' : sections[0]?.id);
 }
 
 function configureServerTabIsActive() {
@@ -29007,7 +29030,7 @@ function refreshAlarmStatus() {
 async function refreshAll() {
   const started = Date.now();
   try {
-    void refreshAlarmStatus();
+    if (!state.sharedView) void refreshAlarmStatus();
     if (els.overviewRedundancyStatus) void refreshRedundancyStatus();
     const [health, metrics, reloadStatus] = await Promise.all([
       loadOpcbridgeHealth(),
@@ -29022,6 +29045,7 @@ async function refreshAll() {
     const tags = await loadVisibleLiveTags();
     renderLiveTags(tags);
 
+if (!state.sharedView) {
 const [active, history, all, notificationLog] = await Promise.all([
   apiGet('/api/alarms/alarm/api/alarms/active').catch(() => ({ ok: false, alarms: [] })),
   apiGet('/api/alarms/alarm/api/alarms/history?limit=200&types=active,return').catch(() => ({ ok: false, events: [] })),
@@ -29044,6 +29068,8 @@ try {
 
 setAlarmRuntimeWarningUi(computeAlarmRuntimeWarning(state.alarmsStatusLast));
 
+}
+
 // If the user is browsing alarms/events in Workspace, refresh that view.
 const sid = String(state.selectedNodeId || '');
 if (sid.includes('alarms') || sid.includes('alarm')) {
@@ -29064,7 +29090,7 @@ if (isPanelActive('tab-alarms_events') && !isAlarmsEventsPropertiesEditorOpen())
     const overall = String(health?.status || 'unknown');
     const elapsed = Date.now() - started;
     if (els.statusLine) {
-      els.statusLine.innerHTML = `OPCBridge: ${badge(overall)} · alarms: ${badge(state.alarmsStatusLast?.unavailable ? 'unavailable' : state.alarmsStatusLast?.ok ? 'ok' : 'unknown')} · refresh ${elapsed}ms`;
+      els.statusLine.innerHTML = `OPCBridge: ${badge(overall)}${state.sharedView ? '' : ` · alarms: ${badge(state.alarmsStatusLast?.unavailable ? 'unavailable' : state.alarmsStatusLast?.ok ? 'ok' : 'unknown')}`} · refresh ${elapsed}ms`;
     }
   } catch (err) {
     if (els.statusLine) els.statusLine.textContent = `Refresh pending: ${err.message}`;
@@ -29169,10 +29195,13 @@ async function refreshRedundancyStatus() {
         : Promise.resolve(null)
     ]);
     state.redundancyEditAccess = roleState.edit_access;
+    updateSharedScopeUi();
     updateWorkspaceTabVisibility();
     refreshTopLinks();
     renderRedundancyHealth(roleState);
     const { configured, status, services, workspace, screen_sync, shared_address } = roleState;
+    const replaceWitness = document.getElementById('configureReplaceWitness');
+    if (replaceWitness) replaceWitness.hidden = !configured || !hasPerm('suite.manage_server');
     const replaceServer = document.getElementById('configureReplaceServer');
     if (replaceServer) replaceServer.hidden = !configured || !['suite.manage_server', 'auth.manage_users', 'opcbridge.edit_config', 'hmi.edit_screens'].every(permission => hasPerm(permission));
     element.hidden = !configured;
@@ -29261,29 +29290,32 @@ async function refreshRedundancyStatus() {
   }
 }
 
-async function openReplacementSetup() {
+async function openReplacementSetup(witness = false) {
+  const title = witness ? 'Replace witness' : 'Replace failed server';
+  const api = witness ? '/api/redundancy/witness-replacement' : '/api/redundancy/replacement';
   if (document.getElementById('replacementSetup')) return;
   try {
     const state = await apiGet('/api/redundancy/status');
-    if (!state.shared_address || !state.status?.quorum_ok || !state.status.active_node) throw new Error('Wait for a confirmed active server before replacing a failed server.');
+    if (!state.shared_address || !state.status?.quorum_ok || !state.status.active_node) throw new Error('Wait for a confirmed active server before replacing a member.');
     if (window.location.hostname !== state.shared_address) {
-      const link = new URL(sharedScadaUrl(state.shared_address)); link.searchParams.set('tab', 'configure'); link.searchParams.set('setup', 'replace-server');
+      const link = new URL(sharedScadaUrl(state.shared_address)); link.searchParams.set('tab', 'configure'); link.searchParams.set('setup', witness ? 'replace-witness' : 'replace-server');
       window.location.assign(link.href); return;
     }
   } catch (error) { els.configureRedundancyStatus.textContent = error.message; return; }
   const overlay = document.createElement('div'); overlay.id = 'replacementSetup'; overlay.className = 'modal-overlay workspace-connection-preview';
-  overlay.innerHTML = `<section class="modal workspace-tag-information" role="dialog" aria-modal="true" aria-label="Replace failed server">
-    <div class="modal-titlebar"><div class="modal-title">Replace failed server</div><button class="btn" data-close>Close</button></div>
+  overlay.innerHTML = `<section class="modal workspace-tag-information" role="dialog" aria-modal="true" aria-label="${title}">
+    <div class="modal-titlebar"><div class="modal-title">${title}</div><button class="btn" data-close>Close</button></div>
     <div class="workspace-tag-information-body">
-      <p>Leave the failed server powered off. Install OPCBridge on a fresh replacement and obtain its pairing code from Configure Server → Redundancy. The replacement can use the old address or a new address on the same network.</p>
-      <p>The survivor remains active and becomes the account source for the pair, preserving its current accounts. Its applied Workspace and saved HMI files will be restored on the replacement. Screen editing pauses during restoration. The witness must be available.</p>
+      ${witness ? `<p>Keep the old witness powered off. Install the current witness software on a fresh replacement. It can use the old address or a new address reachable from both servers.</p>
+      <p>Both OPCBridge servers must be available. They keep their Workspace, HMI files and user accounts. The replacement joins as a non-voting learner and becomes a voting member after it catches up.</p>` : `<p>Leave the failed server powered off. Install OPCBridge on a fresh replacement and obtain its pairing code from Configure Server → Redundancy. The replacement can use the old address or a new address on the same network.</p>
+      <p>The survivor remains active and becomes the account source for the pair, preserving its current accounts. Its applied Workspace and saved HMI files will be restored on the replacement. Screen editing pauses during restoration. The witness must be available.</p>`}
       <div data-inputs class="form">
         <div class="form-row"><label for="replacementAddress">Replacement IP address</label><input id="replacementAddress" inputmode="decimal" autocomplete="off"></div>
-        <div class="form-row"><label for="replacementCode">Replacement pairing code</label><input id="replacementCode" type="password" autocomplete="off"></div>
+        ${witness ? '' : '<div class="form-row"><label for="replacementCode">Replacement pairing code</label><input id="replacementCode" type="password" autocomplete="off"></div>'}
         <button class="btn" data-preview>Review replacement</button>
       </div>
       <p data-review></p>
-      <div class="row-actions"><button class="btn primary" data-start hidden>Replace failed server</button><button class="btn" data-cancel hidden>Discard preparation</button><button class="btn" data-retry hidden>Retry current step</button></div>
+      <div class="row-actions"><button class="btn primary" data-start hidden>${title}</button><button class="btn" data-cancel hidden>Discard preparation</button><button class="btn" data-retry hidden>Retry current step</button></div>
       <p data-status role="status" aria-live="polite">Checking for an existing replacement…</p>
       <p data-error role="alert" hidden></p>
     </div></section>`;
@@ -29295,19 +29327,28 @@ async function openReplacementSetup() {
   const show = response => {
     const plan = response.replacement;
     if (!plan) {
-      if (!failure && !operation) get('[data-status]').textContent = 'Enter the replacement address and pairing code to review the change.';
+      if (!failure && !operation) get('[data-status]').textContent = witness ? 'Enter the replacement witness address to review the change.' : 'Enter the replacement address and pairing code to review the change.';
+      return;
+    }
+    if ((plan.kind === 'witness') !== witness) {
+      get('[data-status]').textContent = terminal(plan.phase)
+        ? (witness ? 'Enter the replacement witness address to review the change.' : 'Enter the replacement address and pairing code to review the change.')
+        : 'A different member replacement is recorded. Open its replacement window to inspect it.';
+      get('[data-inputs]').hidden = !terminal(plan.phase);
+      for (const selector of ['[data-start]', '[data-cancel]', '[data-retry]']) get(selector).hidden = true;
+      operation = ''; phase = '';
       return;
     }
     if (operation && plan.operation_id === operation && plan.phase !== phase) clearFailure();
     operation = plan.operation_id; phase = plan.phase;
-    get('[data-review]').textContent = `${plan.source_hostname} stays active. ${plan.failed_hostname} will be replaced by ${plan.replacement_hostname} (${plan.replacement_address}). The old server will be retired from this pair.`;
+    get('[data-review]').textContent = witness ? `${plan.failed_hostname} (${plan.failed_address}) will be replaced by ${plan.replacement_hostname} (${plan.replacement_address}). Both OPCBridge servers remain in the pair.` : `${plan.source_hostname} stays active. ${plan.failed_hostname} will be replaced by ${plan.replacement_hostname} (${plan.replacement_address}). The old server will be retired from this pair.`;
     get('[data-inputs]').hidden = phase !== 'preview' && !terminal(phase);
     get('[data-start]').hidden = !['preview', 'prepared'].includes(phase);
     get('[data-cancel]').hidden = phase !== 'prepared';
     get('[data-retry]').hidden = !response.progress || response.progress.state !== 'paused' || terminal(phase);
-    get('[data-status]').textContent = response.progress?.message || (phase === 'preview' ? 'Review the servers above, then choose Replace failed server.'
-      : phase === 'prepared' ? 'Preparation is saved. Choose Replace failed server to begin.'
-      : phase === 'completed' ? 'Replacement completed. Both servers are ready for redundancy.'
+    get('[data-status]').textContent = response.progress?.message || (phase === 'preview' ? `Review the ${witness ? 'members' : 'servers'} above, then choose ${title}.`
+      : phase === 'prepared' ? `Preparation is saved. Choose ${title} to begin.`
+      : phase === 'completed' ? (witness ? 'Witness replacement completed. All three members are available.' : 'Replacement completed. Both servers are ready for redundancy.')
       : phase === 'cancelled' ? 'Preparation discarded.' : 'Replacement is in progress. You can close this window; restoration continues in the background.');
   };
   const showAction = response => {
@@ -29320,7 +29361,7 @@ async function openReplacementSetup() {
     statusReading = true;
     const capturedOperation = operation;
     try {
-      const response = await apiGet('/api/redundancy/replacement/status', { timeoutMs: 10000 });
+      const response = await apiGet(`${api}/status`, { timeoutMs: 10000 });
       if (!closed && !busy && capturedOperation === operation && (phase !== 'preview' || response.replacement?.operation_id === operation)) show(response);
     } catch (error) { if (!closed && !busy && capturedOperation === operation && !failure) get('[data-status]').textContent = `Status unavailable: ${error.message}. Refreshing status does not restart the replacement.`; }
     finally { statusReading = false; }
@@ -29339,22 +29380,24 @@ async function openReplacementSetup() {
     finally { busy = false; for (const button of overlay.querySelectorAll('button')) button.disabled = false; }
   };
   get('[data-preview]').onclick = () => run('Checking the replacement and quorum…', async () => {
-    const response = await apiPostJson('/api/redundancy/replacement/preview', { replacement_address: get('#replacementAddress').value.trim(), pairing_code: get('#replacementCode').value.trim() });
-    showAction(response); get('#replacementCode').value = '';
+    const response = await apiPostJson(`${api}/preview`, { replacement_address: get('#replacementAddress').value.trim(), ...(witness ? {} : { pairing_code: get('#replacementCode').value.trim() }) });
+    showAction(response); if (!witness) get('#replacementCode').value = '';
   });
-  get('[data-start]').onclick = () => run('Starting the replacement. Keep the old server powered off…', async () => {
-    if (phase === 'preview') showAction(await apiPostJson('/api/redundancy/replacement/prepare', { operation_id: operation }));
-    get('[data-status]').textContent = 'Starting the replacement. Keep the old server powered off…';
-    showAction(await apiPostJson('/api/redundancy/replacement/execute', { operation_id: operation }));
+  get('[data-start]').onclick = () => run(`Starting the replacement. Keep the old ${witness ? 'witness' : 'server'} powered off…`, async () => {
+    if (phase === 'preview') showAction(await apiPostJson(`${api}/prepare`, { operation_id: operation }));
+    get('[data-status]').textContent = `Starting the replacement. Keep the old ${witness ? 'witness' : 'server'} powered off…`;
+    showAction(await apiPostJson(`${api}/execute`, { operation_id: operation }));
   });
-  get('[data-retry]').onclick = () => run('Retrying the current replacement step…', async () => showAction(await apiPostJson('/api/redundancy/replacement/advance', { operation_id: operation })));
-  get('[data-cancel]').onclick = () => run('Discarding preparation…', async () => showAction(await apiPostJson('/api/redundancy/replacement/cancel', { operation_id: operation })));
+  get('[data-retry]').onclick = () => run('Retrying the current replacement step…', async () => showAction(await apiPostJson(`${api}/advance`, { operation_id: operation })));
+  get('[data-cancel]').onclick = () => run('Discarding preparation…', async () => showAction(await apiPostJson(`${api}/cancel`, { operation_id: operation })));
   const timer = setInterval(() => { void status(); }, 3000);
   get('[data-close]').onclick = () => { closed = true; clearInterval(timer); overlay.remove(); void refreshRedundancyStatus(); };
   await status();
 }
 
 function wireRedundancyAddressSetup() {
+  document.getElementById('configureReplaceWitness')?.addEventListener('click', () => { void openReplacementSetup(true); });
+  if (new URLSearchParams(window.location.search).get('setup') === 'replace-witness') void openReplacementSetup(true);
   document.getElementById('configureReplaceServer')?.addEventListener('click', () => { void openReplacementSetup(); });
   if (new URLSearchParams(window.location.search).get('setup') === 'replace-server') void openReplacementSetup();
   const start = els.configureRedundancyStart;
@@ -29767,7 +29810,7 @@ async function refreshVisible() {
   state.refreshVisibleInFlight = true;
   const started = Date.now();
   try {
-    void refreshAlarmStatus();
+    if (!state.sharedView) void refreshAlarmStatus();
     if (isPanelActive('tab-overview') || isPanelActive('tab-configure')) void refreshRedundancyStatus();
     const [health, metrics, reloadStatus] = await Promise.all([
       loadOpcbridgeHealth(),
@@ -29827,7 +29870,7 @@ async function refreshVisible() {
     const overall = String(health?.status || 'unknown');
     const elapsed = Date.now() - started;
     if (els.statusLine) {
-      els.statusLine.innerHTML = `OPCBridge: ${badge(overall)} · alarms: ${badge(state.alarmsStatusLast?.unavailable ? 'unavailable' : state.alarmsStatusLast?.ok ? 'ok' : 'unknown')} · refresh ${elapsed}ms`;
+      els.statusLine.innerHTML = `OPCBridge: ${badge(overall)}${state.sharedView ? '' : ` · alarms: ${badge(state.alarmsStatusLast?.unavailable ? 'unavailable' : state.alarmsStatusLast?.ok ? 'ok' : 'unknown')}`} · refresh ${elapsed}ms`;
     }
   } catch (err) {
     if (els.statusLine) els.statusLine.textContent = `Refresh pending: ${err.message}`;
@@ -29845,6 +29888,9 @@ async function loadBootstrapConfig() {
   const cfg = await apiGet('/api/config');
   state.cfg = cfg?.config;
   state.redundancyEditAccess = cfg?.edit_access;
+  state.nodeHostname = cfg?.node_hostname || '';
+  updateSharedScopeUi();
+  if (state.sharedView) fillScadaSettings(state.cfg);
   updateWorkspaceTabVisibility();
   state.auth = cfg?.auth;
   state.versions = {
@@ -29865,7 +29911,7 @@ async function loadBootstrapConfig() {
     const authStr = state.auth
       ? ` · admin_token=${state.auth.admin_token_configured ? 'yes' : 'no'} write_token=${state.auth.write_token_configured ? 'yes' : 'no'}`
       : '';
-    els.buildLine.textContent = `refresh=${r}ms · ${verStr}${verStr ? ' · ' : ''}OPCBridge @ ${o.scheme}://${o.host}:${o.port} · alarms @ ${a.scheme}://${a.host}:${a.port} · hmi @ ${h.scheme}://${h.host}:${h.port}${authStr}`;
+    els.buildLine.textContent = `refresh=${r}ms · ${verStr}${verStr ? ' · ' : ''}OPCBridge @ ${o.scheme}://${o.host}:${o.port}${state.sharedView ? '' : ` · alarms @ ${a.scheme}://${a.host}:${a.port}`} · hmi @ ${h.scheme}://${h.host}:${h.port}${authStr}`;
   }
 }
 
@@ -29884,6 +29930,7 @@ async function refreshUserAuthLine({ initial = false } = {}) {
       window.location.replace('/reports');
       return;
     }
+    updateSharedScopeUi();
     updateConfigureTabVisibility();
     updateAuthAdminPanelVisibility();
     updateWorkspaceTabVisibility();
@@ -32484,7 +32531,7 @@ async function main() {
   if (new URLSearchParams(window.location.search).get('tab') === 'users') setTab('users');
   if (new URLSearchParams(window.location.search).get('tab') === 'configure' && canAccessConfigureTab()) setTab('configure');
 
-  try {
+  if (!state.sharedView) try {
     await loadScadaSettings();
     await loadAuthAdminPanel();
     await loadSoundSettings();
@@ -32497,7 +32544,7 @@ async function main() {
     // ignore
   }
 
-  try {
+  if (!state.sharedView) try {
     await refreshMqttCaStatus();
   } catch {
     // ignore
@@ -32526,7 +32573,7 @@ async function main() {
     refreshWorkspaceTab();
   }, 0);
 
-  window.setTimeout(preloadLoggerTagPickerCache, 500);
+  if (!state.sharedView) window.setTimeout(preloadLoggerTagPickerCache, 500);
 }
 
 main();

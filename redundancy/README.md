@@ -97,9 +97,54 @@ are rejected before retirement rather than silently replaced.
 
 The modal shows progress below the actions and can be reopened after refresh.
 Restoration continues without an open browser. See [REPLACEMENT.md](REPLACEMENT.md)
-for recovery details and the VM acceptance checks. This still requires VM
-validation; do not treat automated checks as deployment acceptance. Do not
+for recovery details and the VM acceptance checks. The first replacement path,
+planned takeover, replacement reboot and subsequent account synchronization
+have been confirmed in VMs. A second run confirmed replacement in the opposite
+direction at the same address, including resumed HMI restoration after rebooting
+the replacement during copying. Broader failure coverage remains. See
+[VM_VALIDATION.md](VM_VALIDATION.md#confirmed-failed-peer-replacement-checks).
+Do not treat these VM results as deployment acceptance. Do not
 reenroll the surviving pair to replace a failed server.
+
+## Shared and direct SCADA addresses
+
+The shared address presents the redundant pair: **Overview**, **Configure
+Redundancy**, **Workspace**, **Users**, and the **HMI** link. Configure Redundancy
+shows the Redundancy card; standalone server settings, notification outputs,
+service ports and backups remain at each computer's direct address. Shared user
+management remains available, while changing a node's identity-source settings
+requires its direct address or the guided pair setup.
+
+Alarms & Events, Flows, Automation, Data Logger, Historian, Reports, Data Entry,
+Logs and HMI Audit are currently node-local. Their tabs and API routes are
+unavailable at the shared address, including public report links. The Overview
+shows shared components without querying standalone service health. These
+features retain their normal permissions and behavior at direct addresses.
+Workspace editing remains restricted to the shared address once redundancy is
+enabled, and the HMI link continues pointing to that address.
+
+The backend identifies shared access from the accepted socket address, with
+installed role settings as a fallback during role-service outages. Host and
+forwarded headers cannot change this scope. Generic config-file access at the
+shared address is limited to connection/tag files, so old links cannot edit
+standalone configuration on whichever peer happens to be active. The interface
+labels direct SCADA with its hostname and shared SCADA as the redundant system.
+
+## Witness recovery and replacement
+
+If the original witness returns with its enrollment/data intact, let it rejoin.
+The tester confirmed that shutting down LMDE3 left the two peers operating.
+For a permanently failed witness, use **Configure Server → Redundancy → Replace
+witness** from the shared address. Install the current witness software on a fresh
+replacement, then enter its address and review/confirm the change. Both peers
+must be available. The replacement can reuse the old address or use a new one;
+no witness pairing code, Workspace merge or HMI merge is needed.
+
+The coordinator retires the old member, updates both peers, adds a learner and
+waits for catch-up/promotion before confirming health. Progress survives browser
+closure and is checkpointed on both peers for restart/failover recovery. This
+workflow still requires VM testing; see
+[the witness replacement procedure](REPLACEMENT.md#replacing-a-failed-witness).
 
 ## Development validation
 
