@@ -638,8 +638,12 @@ install_deps() {
     pkgs+=(python3 python3-olefile)
   fi
 
-  if printf '%s\n' "${COMPONENTS[@]}" | grep -qx 'logger'; then
+  # Flow and Logger both include libcurl headers. The curl CLI alone is insufficient.
+  if printf '%s\n' "${COMPONENTS[@]}" | grep -Eq '^(logger|flow)$'; then
     pkgs+=(libcurl4-openssl-dev)
+  fi
+
+  if printf '%s\n' "${COMPONENTS[@]}" | grep -qx 'logger'; then
     if [[ "$WITH_ODBC" -eq 1 ]]; then
       pkgs+=(unixodbc unixodbc-dev odbcinst)
       if [[ -z "$ODBC_DRIVER" || "$ODBC_DRIVER" == "freetds" ]]; then
@@ -879,6 +883,12 @@ maybe_prompt_install_deps() {
     fi
     if [[ "$WITH_PJSIP" -eq 1 ]]; then
       have_cmd pjsua || missing+=("pjproject/pjsua (re-run installer with --deps, or disable with --no-pjsip)")
+    fi
+  fi
+
+  if [[ "$BUILD" -eq 1 ]] && printf '%s\n' "${COMPONENTS[@]}" | grep -Eq '^(logger|flow)$'; then
+    if ! have_cmd pkg-config || ! pkg-config --exists libcurl; then
+      missing+=("libcurl4-openssl-dev (Flow/Logger build headers)")
     fi
   fi
 
