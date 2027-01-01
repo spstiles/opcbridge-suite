@@ -23,7 +23,7 @@ function editError(access) {
 module.exports = { editAccess, editError };
 
 // The shared address represents the pair, not the currently active computer.
-const sharedTabs = Object.freeze(['overview', 'configure', 'workspace', 'users']);
+const sharedTabs = Object.freeze(['overview', 'configure', 'workspace', 'users', 'flow', 'logic']);
 function isSharedAccess(access) { return Boolean(access?.enabled && access?.allowed && access?.shared_address); }
 function localFeatureError() {
   return { ok: false, code: 'direct_address_required',
@@ -32,7 +32,7 @@ function localFeatureError() {
 function sharedApiAllowed(pathname) {
   if (pathname.startsWith('/api/opcbridge/')) return sharedCoreAllowed(pathname.slice('/api/opcbridge'.length));
   if (/^\/reports(?:\/|$)/.test(pathname)) return false;
-  if (/^\/api\/(?:alarms|logger|reporter|historian|reports|data-entry|flow|logs|hmi-audit|backups|project)(?:\/|$)/.test(pathname)) return false;
+  if (/^\/api\/(?:alarms|logger|reporter|historian|reports|data-entry|logs|hmi-audit|backups|project)(?:\/|$)/.test(pathname)) return false;
   if (/^\/api\/scada(?:\/|$)/.test(pathname)) return false;
   return true;
 }

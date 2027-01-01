@@ -1,6 +1,7 @@
 #define CPPHTTPLIB_OPENSSL_SUPPORT
 #include "../../redundancy/peer_service.h"
 #include <iostream>
+#include <future>
 
 using namespace opcbridge::redundancy;
 static int checks = 0;
@@ -25,6 +26,18 @@ struct LocalApplication {
     int pausedAccountSyncs = 0;
     Json syncBase{{"files", Json::object()}, {"startup_known", false}, {"startup", ""}};
     std::atomic<bool> failMergeInstall{false}, failMergeSeal{false}, allowWrites{true}, operatorOnly{false};
+    Json referenceWorkspace{{"connections", Json::array()}, {"tags", Json::array()}};
+    Json controlConfiguration = emptyControlConfiguration();
+    Json loadedControlConfiguration = emptyControlConfiguration();
+    std::map<std::string, bool> controlPaused;
+    std::map<std::string, std::string> controlOperation;
+    int controlProofPort = 0;
+    std::string controlWorkspaceDigest = std::string(64, 'a');
+    std::atomic<bool> controlWorkspaceReady{true};
+    std::atomic<bool> failControlFlowWrite{false}, failControlFlowResume{false};
+    std::atomic<bool> holdControlPause{false}, controlPauseHeld{false};
+    std::atomic<int> controlRuntimeWrites{0}, controlRuntimeReloads{0};
+    std::atomic<bool> failControlRead{false};
     Json mergeCatalog() const {
         Json files = Json::object();
         for (const auto &entry : screens) files["screens/" + entry.first] = sha256(entry.second);
@@ -51,10 +64,12 @@ struct LocalApplication {
             jsonReply(response, {{"ok", true}});
         });
         server.Get("/workspace/config", [&](const auto &, auto &response) {
-            jsonReply(response, {{"ok", true}, {"complete", true}, {"connections", Json::array()}, {"tags", Json::array()}});
+            std::lock_guard<std::mutex> lock(mutex);
+            auto result = referenceWorkspace; result["ok"] = true; result["complete"] = true; jsonReply(response, result);
         });
         server.Get("/redundancy/workspace-revision", [&](const auto &, auto &response) {
-            jsonReply(response, {{"digest", std::string(64, 'a')}, {"ready_for_takeover", true}});
+            std::lock_guard<std::mutex> lock(mutex);
+            jsonReply(response, {{"digest", controlWorkspaceDigest}, {"ready_for_takeover", controlWorkspaceReady.load()}});
         });
         server.Post("/redundancy/replacement-workspace", [&](const auto &request, auto &response) {
             if (request.get_header_value("X-OPCBridge-Enrollment") != "test-capability") { jsonReply(response, {{"ok", false}}, 403); return; }
@@ -81,9 +96,48 @@ struct LocalApplication {
         });
         server.Get("/auth/status", [&](const auto &request, auto &response) {
             const bool valid = request.get_header_value("Cookie") == "OPCBRIDGE_ADMIN_TOKEN=r1-" + std::string(64, 'b');
-            auto permissions = valid && !operatorOnly ? Json::array({"opcbridge.edit_config", "hmi.edit_screens"}) : Json::array();
+            auto permissions = valid && !operatorOnly ? Json::array({"opcbridge.edit_config", "hmi.edit_screens", "suite.manage_server"}) : Json::array();
             if (valid && allowWrites) permissions.push_back("opcbridge.write_tags");
             jsonReply(response, {{"ok", true}, {"user_logged_in", valid}, {"user", {{"username", "admin"}, {"permissions", permissions}}}});
+        });
+        server.Get("/redundancy/automation-config", [&](const auto &request, auto &response) {
+            if (request.get_header_value("Cookie") != "OPCBRIDGE_ADMIN_TOKEN=r1-" + std::string(64, 'b')) { jsonReply(response, {{"ok", false}}, 403); return; }
+            std::lock_guard<std::mutex> lock(mutex);
+            jsonReply(response, {{"ok", true}, {"automation", controlConfiguration.at("automation")}});
+        });
+        server.Get("/configuration", [&](const auto &, auto &response) {
+            if (failControlRead) { jsonReply(response, {{"ok", false}, {"error", "Saved Flow configuration could not be read."}}, 500); return; }
+            std::lock_guard<std::mutex> lock(mutex);
+            jsonReply(response, {{"ok", true}, {"drafts", controlConfiguration.at("drafts")}, {"deployed", controlConfiguration.at("deployed")}});
+        });
+        server.Post("/redundancy/control-runtime", [&](const auto &request, auto &response) {
+            try {
+                if (request.get_header_value("Cookie") != "OPCBRIDGE_ADMIN_TOKEN=r1-" + std::string(64, 'b')) { jsonReply(response, {{"ok", false}}, 403); return; }
+                const auto proof = requireSuccess(loopbackRequest(controlProofPort, "POST", "/control-runtime-proof", Json::parse(request.body), {{"Cookie", request.get_header_value("Cookie")}}));
+                const auto component = proof.at("component").template get<std::string>(), action = proof.at("action").template get<std::string>();
+                const auto operation = proof.at("operation_id").template get<std::string>();
+                if (component == "flow" && action == "pause" && holdControlPause.load()) {
+                    controlPauseHeld = true;
+                    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+                    while (holdControlPause.load() && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+                std::lock_guard<std::mutex> lock(mutex);
+                if (action == "pause") { controlPaused[component] = true; controlOperation[component] = operation; }
+                else if (action == "write" || action == "reload") {
+                    if (!controlPaused[component] || controlOperation[component] != operation) throw std::runtime_error("Runtime was not paused");
+                    if (action == "write" && component == "flow" && failControlFlowWrite.exchange(false)) throw std::runtime_error("Injected Flow write failure");
+                    auto &destination = action == "write" ? controlConfiguration : loadedControlConfiguration;
+                    if (component == "automation") destination["automation"] = proof.at("configuration");
+                    else { destination["drafts"] = proof.at("configuration").at("drafts"); destination["deployed"] = proof.at("configuration").at("deployed"); }
+                    if (action == "write") ++controlRuntimeWrites; else ++controlRuntimeReloads;
+                } else if (action == "resume" || action == "cancel") {
+                    if (component == "flow" && failControlFlowResume.exchange(false)) throw std::runtime_error("Injected Flow release failure");
+                    if (controlPaused[component] && controlOperation[component] != operation) throw std::runtime_error("The runtime pause belongs to another operation");
+                    controlPaused[component] = false;
+                }
+                Json loaded = component == "automation" ? loadedControlConfiguration.at("automation") : Json{{"drafts", loadedControlConfiguration.at("drafts")}, {"deployed", loadedControlConfiguration.at("deployed")}};
+                jsonReply(response, {{"ok", true}, {"protocol", 1}, {"operation_id", operation}, {"fenced", controlPaused[component]}, {"loaded", loaded}});
+            } catch (const std::exception &error) { jsonReply(response, {{"ok", false}, {"error", error.what()}}, 409); }
         });
         server.Post("/redundancy/workspace-prepare", [&](const auto &request, auto &response) {
             if (request.get_header_value("Cookie") != "OPCBRIDGE_ADMIN_TOKEN=r1-" + std::string(64, 'b')) { jsonReply(response, {{"ok", false}}, 403); return; }
@@ -299,7 +353,9 @@ int main()
         second = std::make_unique<PeerService>(cluster / "peer2", socket, applicationB->port, applicationB->port, records, transaction, leaseRequest);
         first->setRoleStatusPath(temporary / "role1.json"); second->setRoleStatusPath(temporary / "role2.json");
         first->setScadaPort(applicationA->port); second->setScadaPort(applicationB->port);
+        first->setFlowPort(applicationA->port); second->setFlowPort(applicationB->port);
         first->bind(0, 0); second->bind(0, 0);
+        applicationA->controlProofPort = first->statusPort(); applicationB->controlProofPort = second->statusPort();
         first->setPeerPort(second->port()); second->setPeerPort(first->port());
         firstThread = std::thread([&] { first->listen(); }); secondThread = std::thread([&] { second->listen(); });
         const auto call = [&](const std::string &method, const std::string &path, const Json &body = Json(nullptr), const httplib::Headers &headers = httplib::Headers{}) {
@@ -355,6 +411,98 @@ int main()
             httplib::Client client("127.0.0.1", first->statusPort());
             return httpRequest(client, method, path, body, sharedCookie, 40);
         };
+        check(loopbackRequest(first->statusPort(), "GET", "/control-merge-preview").status == 403);
+        check(loopbackRequest(second->statusPort(), "GET", "/control-merge-preview", nullptr, sharedCookie).status != 200);
+        applicationA->operatorOnly = true;
+        check(mergeCall("GET", "/control-merge-preview").status == 403);
+        applicationA->operatorOnly = false;
+        {
+            std::lock_guard<std::mutex> lock(applicationA->mutex);
+            applicationA->controlConfiguration["automation"]["scripts"] = Json::array({{{"id", "first-control"}, {"name", "First control"}, {"source", "setTag('PLC', 'Output', 1);"}}});
+        }
+        {
+            std::lock_guard<std::mutex> lock(applicationB->mutex);
+            applicationB->controlConfiguration["automation"]["blocks"] = Json::array({{{"id", "second-control"}, {"name", "Second control"}, {"setup_source", "var n=0;"}, {"loop_source", "n++;"}}});
+        }
+        for (auto application : {applicationA.get(), applicationB.get()}) {
+            std::lock_guard<std::mutex> lock(application->mutex);
+            application->referenceWorkspace = {{"connections", Json::array({{{"id", "PLC"}, {"name", "Test PLC"}, {"driver", "ab_eip"}}})},
+                {"tags", Json::array({{{"connection_id", "PLC"}, {"name", "Output"}}})}};
+        }
+        const auto controlPreview = requireSuccess(mergeCall("GET", "/control-merge-preview"));
+        check(controlPreview.at("apply_available") == true);
+        check(controlPreview.at("catalogs").at("peer1").at("items").at("scripts").at(0).at("name") == "First control");
+        check(controlPreview.at("catalogs").at("peer2").at("items").at("blocks").at(0).at("name") == "Second control");
+        Json controlProposal{{"expected_revisions", {{"peer1", controlPreview.at("catalogs").at("peer1").at("revision")},
+            {"peer2", controlPreview.at("catalogs").at("peer2").at("revision")}}}, {"automation_settings_peer", "peer1"},
+            {"scripts", Json::array({{{"target_id", "first-control"}, {"source", {{"peer", "peer1"}, {"id", "first-control"}}}}})},
+            {"blocks", Json::array({{{"target_id", "second-control"}, {"source", {{"peer", "peer2"}, {"id", "second-control"}}}}})}, {"flows", Json::array()}};
+        const auto controlCandidate = requireSuccess(mergeCall("POST", "/control-merge-preview", controlProposal)).at("candidate");
+        check(controlCandidate.at("configuration").at("automation").at("scripts").size() == 1);
+        check(controlCandidate.at("configuration").at("automation").at("blocks").size() == 1);
+        check(applicationA->controlConfiguration.at("automation").at("blocks").empty()); // Preview is read-only.
+        applicationB->failControlRead = true;
+        check(mergeCall("GET", "/control-merge-preview").status != 200);
+        applicationB->failControlRead = false;
+        {
+            std::lock_guard<std::mutex> lock(applicationB->mutex);
+            applicationB->controlConfiguration["automation"]["blocks"][0]["loop_source"] = "n+=2;";
+        }
+        check(mergeCall("POST", "/control-merge-preview", controlProposal).status != 200);
+        quorum = false;
+        check(mergeCall("GET", "/control-merge-preview").status != 200);
+        quorum = true;
+        const auto setupPreview = requireSuccess(mergeCall("GET", "/control-merge-preview"));
+        controlProposal["expected_revisions"] = {{"peer1", setupPreview.at("catalogs").at("peer1").at("revision")}, {"peer2", setupPreview.at("catalogs").at("peer2").at("revision")}};
+        const std::string controlId = "33345678-1234-1234-1234-123456789abc";
+        check(loopbackRequest(first->statusPort(), "POST", "/control-merge-apply", {{"action", "begin"}, {"operation_id", controlId}, {"selection", controlProposal}}).status == 403);
+        check(requireSuccess(mergeCall("POST", "/control-merge-apply", {{"action", "begin"}, {"operation_id", controlId}, {"selection", controlProposal}})).at("phase") == "preparing");
+        const auto controlStep = [&] { return mergeCall("POST", "/control-merge-apply", {{"action", "step"}, {"operation_id", controlId}}); };
+        check(requireSuccess(controlStep()).at("phase") == "prepared");
+        check(applicationA->controlRuntimeWrites == 0 && applicationB->controlRuntimeWrites == 0);
+        applicationB->controlWorkspaceReady = false;
+        check(controlStep().status != 200);
+        check(requireSuccess(mergeCall("GET", "/control-merge-apply")).at("plan").at("phase") == "prepared");
+        applicationB->controlWorkspaceReady = true;
+        applicationA->holdControlPause = true;
+        auto runningControlStep = std::async(std::launch::async, controlStep);
+        eventually([&] { return applicationA->controlPauseHeld.load(); });
+        const auto concurrentStep = controlStep();
+        applicationA->holdControlPause = false;
+        check(concurrentStep.status == 409);
+        check(requireSuccess(runningControlStep.get()).at("phase") == "committed");
+        check(!requireSuccess(mergeCall("GET", "/control-merge-preview")).at("plan").is_null());
+        { std::lock_guard<std::mutex> lock(applicationB->mutex); applicationB->controlWorkspaceDigest = std::string(64, 'b'); }
+        check(controlStep().status != 200);
+        check(applicationA->controlRuntimeWrites == 0 && applicationB->controlRuntimeWrites == 0);
+        { std::lock_guard<std::mutex> lock(applicationB->mutex); applicationB->controlWorkspaceDigest = std::string(64, 'a'); }
+        applicationB->failControlFlowWrite = true;
+        check(controlStep().status != 200);
+        check(requireSuccess(mergeCall("GET", "/control-merge-apply")).at("plan").at("phase") == "committed");
+        check(applicationB->controlPaused["flow"] && applicationB->controlPaused["automation"]);
+        check(mergeCall("POST", "/control-merge-apply", {{"action", "cancel"}, {"operation_id", controlId}}).status != 200);
+        check(requireSuccess(controlStep()).at("phase") == "applied");
+        const int reloadsAfterInstall = applicationA->controlRuntimeReloads + applicationB->controlRuntimeReloads;
+        applicationA->failControlFlowResume = true;
+        check(controlStep().status != 200);
+        check(requireSuccess(controlStep()).at("phase") == "completed");
+        check(applicationA->controlRuntimeReloads + applicationB->controlRuntimeReloads == reloadsAfterInstall); // Lost release must not reset setup state.
+        check(applicationA->controlConfiguration == applicationB->controlConfiguration);
+        check(applicationA->loadedControlConfiguration == applicationA->controlConfiguration && applicationB->loadedControlConfiguration == applicationB->controlConfiguration);
+        check(!applicationA->controlPaused["flow"] && !applicationA->controlPaused["automation"] && !applicationB->controlPaused["flow"] && !applicationB->controlPaused["automation"]);
+        const auto editCatalogs = requireSuccess(mergeCall("GET", "/control-merge-preview")).at("catalogs");
+        Json flowEdit{{"expected_revisions", {{"peer1", editCatalogs["peer1"]["revision"]}, {"peer2", editCatalogs["peer2"]["revision"]}}},
+            {"component", "flow"}, {"action", "save_draft"}, {"definition", {{"id", "editor-draft"}, {"name", "Saved editor draft"}, {"enabled", true}, {"mode", "active"}, {"nodes", Json::array()}, {"edges", Json::array()}}}};
+        const auto editPreview = requireSuccess(mergeCall("POST", "/control-merge-preview", {{"change", flowEdit}}));
+        check(editPreview.at("candidate").at("configuration").at("drafts").size() == 1);
+        check(applicationA->controlConfiguration.at("drafts").empty());
+        const auto editOperation = "92345678-1234-1234-1234-123456789abc";
+        check(requireSuccess(mergeCall("POST", "/control-merge-apply", {{"action", "edit"}, {"operation_id", editOperation}, {"change", flowEdit}})).at("phase") == "preparing");
+        for (const auto *phase : {"prepared", "committed", "applied", "completed"})
+            check(requireSuccess(mergeCall("POST", "/control-merge-apply", {{"action", "step"}, {"operation_id", editOperation}})).at("phase") == phase);
+        check(applicationA->controlConfiguration.at("drafts").size() == 1 && applicationB->controlConfiguration.at("drafts").size() == 1);
+        check(applicationA->controlConfiguration.at("deployed").empty());
+        check(mergeCall("POST", "/control-merge-preview", {{"change", flowEdit}}).status != 200); // A stale editor cannot overwrite the accepted edit.
         check(loopbackRequest(first->statusPort(), "GET", "/hmi-merge-preview").status == 403);
         applicationA->set("Only first.screen", "first screen");
         applicationB->set("Only second.screen", "second screen");

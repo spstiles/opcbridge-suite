@@ -42,13 +42,13 @@ int main(int argc, char **argv)
         }
         if (argc < 2 || std::string(argv[1]) == "--help") {
             std::cout << "Usage: opcbridge-redundancy-services enrollment --instance peer|witness [--root PATH] [--runtime PATH] [--group NAME]\n"
-                         "       opcbridge-redundancy-services peer [--directory PATH] [--control-socket PATH] [--hmi-port PORT]\n";
+                         "       opcbridge-redundancy-services peer [--directory PATH] [--control-socket PATH] [--hmi-port PORT] [--flow-port PORT]\n";
             return argc < 2 ? 2 : 0;
         }
         const std::string mode = argv[1];
         const std::set<std::string> allowed = mode == "enrollment"
             ? std::set<std::string>{"--instance", "--root", "--runtime", "--group", "--listen", "--port", "--system-units"}
-            : mode == "peer" ? std::set<std::string>{"--directory", "--control-socket", "--hmi-port", "--sync-port", "--status-port"}
+            : mode == "peer" ? std::set<std::string>{"--directory", "--control-socket", "--hmi-port", "--flow-port", "--sync-port", "--status-port"}
             : std::set<std::string>{};
         if (allowed.empty()) throw std::invalid_argument("Unknown native redundancy service mode.");
         std::map<std::string, std::string> options;
@@ -82,6 +82,7 @@ int main(int argc, char **argv)
         } else {
             PeerService service(option(options, "--directory", "/etc/opcbridge-quorum/peer"),
                 option(options, "--control-socket", "/run/opcbridge-enrollment/control.sock"), integerOption(options, "--hmi-port", 3000));
+            service.setFlowPort(integerOption(options, "--flow-port", 8098));
             service.bind(integerOption(options, "--sync-port", 2381), integerOption(options, "--status-port", 2382));
             serve(service);
         }

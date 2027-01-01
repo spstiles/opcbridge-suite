@@ -8,6 +8,8 @@ struct AutomationDependencies {
     bool complete = true;
     std::string reason = "literal_dependencies";
     std::set<std::pair<std::string, std::string>> reads;
+    std::set<std::pair<std::string, std::string>> references;
+    std::set<std::pair<std::string, std::string>> writes;
     void uncertain(const std::string &why) {
         if (complete) reason = why;
         complete = false;
@@ -99,6 +101,8 @@ inline AutomationDependencies automation_read_dependencies(const std::string &so
         }
         const auto &cid = tokens[i + 2].text, &tag = tokens[i + 4].text;
         if (cid.empty() || tag.empty()) { result.uncertain("empty_tag_reference"); continue; }
+        result.references.emplace(cid, tag);
+        if (name == "settag") result.writes.emplace(cid, tag);
         // hasTag is discovery, and setTag's destination is write-only. Continue
         // scanning its value expression so nested tag()/quality() inputs count.
         if ((name == "tag" || name == "quality") && cid != "_system") result.reads.emplace(cid, tag);

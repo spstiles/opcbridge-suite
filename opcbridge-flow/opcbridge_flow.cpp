@@ -1,6 +1,11 @@
 #include "httplib.h"
 #include "consumer_demand_client.h"
 #include "execution_demand.h"
+#include "redundancy_io_authority_file.h"
+#include "control_execution_gate.h"
+#include "../redundancy/control_config.h"
+#include "../redundancy/control_runtime_protocol.h"
+#include <openssl/crypto.h>
 #include "nlohmann/json.hpp"
 
 #include <curl/curl.h>
@@ -17,6 +22,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <iostream>
 #include <map>
@@ -154,6 +160,15 @@ static std::string url_encode(const std::string& value) {
     return output;
 }
 
+using ExecutionTicket = RedundancyIoAuthorityFile::Ticket;
+static RedundancyIoAuthorityFile executionAuthorityFile(std::getenv("OPCBRIDGE_REDUNDANCY_AUTHORITY_FILE"), true);
+static std::optional<ExecutionTicket> admit_execution() {
+    return executionAuthorityFile.enabled() ? executionAuthorityFile.admit() : std::optional<ExecutionTicket>{ExecutionTicket{0}};
+}
+static bool execution_ticket_valid(ExecutionTicket ticket) {
+    return executionAuthorityFile.enabled() ? executionAuthorityFile.canDispatch(ticket) : ticket.revision == 0;
+}
+
 struct ServiceConfig {
     std::string listen_host = "127.0.0.1";
     int listen_port = 8098;
@@ -201,6 +216,8 @@ struct QueuedEvent {
     int hops = 0;
     std::string input_port;
     uint64_t input_epoch = 0; // Reject tag-input events from a replaced deployment.
+    ExecutionTicket authority{0}; // Keep admission through delayed and chained events.
+    ControlExecutionGate::Generation execution_generation = 0;
 };
 
 static bool event_writable(const FlowEvent& event, std::string& reason) {
@@ -356,7 +373,7 @@ static std::string replace_all(std::string text, const std::string& from, const 
 }
 
 static std::optional<json> json_path_value(const json& root, const std::string& path) {
-    if (path.empty()) return root;
+    if (path.empty()) return std::optional<json>{std::in_place, root};
     const json* current = &root;
     std::string token;
     for (size_t i = 0; i <= path.size(); ++i) {
@@ -380,7 +397,7 @@ static std::optional<json> json_path_value(const json& root, const std::string& 
             } catch (...) { return std::nullopt; }
         } else token += ch;
     }
-    return *current;
+    return std::optional<json>{std::in_place, *current};
 }
 
 class FlowService {
@@ -395,19 +412,23 @@ class FlowService {
     };
 public:
     FlowService(ServiceConfig config, std::string drafts_path, std::string deployed_path,
-                std::string state_path, std::string write_token, std::string admin_token)
-        : config_(std::move(config)), drafts_path_(std::move(drafts_path)),
+                std::string state_path, std::string write_token, std::string admin_token,
+                std::function<std::optional<ExecutionTicket>()> admit = admit_execution,
+                std::function<bool(ExecutionTicket)> allowed = execution_ticket_valid)
+        : admit_(std::move(admit)), allowed_(std::move(allowed)), config_(std::move(config)), drafts_path_(std::move(drafts_path)),
           deployed_path_(std::move(deployed_path)), state_path_(std::move(state_path)),
           write_token_(std::move(write_token)), admin_token_(std::move(admin_token)) {}
 
     ~FlowService() { stop(); }
 
     void start() {
+        restore_execution_pause();
         load_all();
         start_mqtt();
         stop_.store(false);
         demand_.start("opcbridge-flow", [this] {
             std::set<std::string> tags;
+            if (!can_execute()) return ConsumerDemandClient::Scopes{};
             {
                 std::lock_guard<std::mutex> lock(mu_);
                 for (const auto &entry : deployed_) {
@@ -441,6 +462,8 @@ public:
     }
 
     void stop_mqtt() {
+        std::lock_guard<std::mutex> lifecycle(mqtt_lifecycle_mu_);
+        mqtt_started_ = false;
         std::map<std::string, std::unique_ptr<MqttBroker>> brokers;
         {
             std::lock_guard<std::mutex> lock(mqtt_mu_);
@@ -482,6 +505,7 @@ public:
         }
         return {{"ok", true}, {"service", "opcbridge-flow"}, {"version", OPCBRIDGE_FLOW_VERSION},
             {"component_version", OPCBRIDGE_FLOW_VERSION}, {"suite_version", OPCBRIDGE_SUITE_VERSION},
+            {"execution", {{"authorized", can_execute()}, {"paused", execution_gate_.paused()}, {"policy", "confirmed-active-or-standalone"}}},
             {"draft_flows", draft_count}, {"deployed_flows", deployed_count},
             {"running_flows", running}, {"failed_flows", failed},
             {"demand_observation", demand_.status()},
@@ -497,28 +521,39 @@ public:
     }
 
     json save_draft(json flow) {
+        std::lock_guard<std::mutex> configuration(configuration_mu_);
+        if (execution_gate_.paused()) return {{"ok", false}, {"error", "Flow editing is paused for configuration installation."}};
         std::string error;
         if (!normalize_and_validate(flow, error, false)) return {{"ok", false}, {"error", error}};
+        std::map<std::string, json> next;
         {
             std::lock_guard<std::mutex> lock(mu_);
-            drafts_[flow["id"].get<std::string>()] = flow;
+            next = drafts_; next[flow["id"].get<std::string>()] = flow;
         }
-        if (!save_collection(drafts_path_, drafts_, error)) return {{"ok", false}, {"error", error}};
+        if (!save_collection(drafts_path_, next, error)) return {{"ok", false}, {"error", error}};
+        { std::lock_guard<std::mutex> lock(mu_); drafts_ = std::move(next); }
         return {{"ok", true}, {"flow", flow}};
     }
 
     json remove_draft(const std::string& id) {
+        std::lock_guard<std::mutex> configuration(configuration_mu_);
+        if (execution_gate_.paused()) return {{"ok", false}, {"error", "Flow editing is paused for configuration installation."}};
+        std::map<std::string, json> next;
         {
             std::lock_guard<std::mutex> lock(mu_);
             if (deployed_.count(id)) return {{"ok", false}, {"error", "Disable the deployed flow before deleting it"}};
-            if (!drafts_.erase(id)) return {{"ok", false}, {"error", "Flow not found"}};
+            next = drafts_;
+            if (!next.erase(id)) return {{"ok", false}, {"error", "Flow not found"}};
         }
         std::string error;
-        if (!save_collection(drafts_path_, drafts_, error)) return {{"ok", false}, {"error", error}};
+        if (!save_collection(drafts_path_, next, error)) return {{"ok", false}, {"error", error}};
+        { std::lock_guard<std::mutex> lock(mu_); drafts_ = std::move(next); }
         return {{"ok", true}};
     }
 
     json deploy(const std::string& id) {
+        std::lock_guard<std::mutex> configuration(configuration_mu_);
+        if (execution_gate_.paused()) return {{"ok", false}, {"error", "Flow editing is paused for configuration installation."}};
         json candidate;
         {
             std::lock_guard<std::mutex> lock(mu_);
@@ -567,6 +602,8 @@ public:
     }
 
     json disable(const std::string& id) {
+        std::lock_guard<std::mutex> configuration(configuration_mu_);
+        if (execution_gate_.paused()) return {{"ok", false}, {"error", "Flow editing is paused for configuration installation."}};
         std::map<std::string, json> next;
         {
             std::lock_guard<std::mutex> lock(mu_);
@@ -593,7 +630,91 @@ public:
         return {{"ok", true}};
     }
 
+    // Export saved definitions, never transient node state or an in-memory draft
+    // whose disk save failed. Configuration operations share this boundary.
+    json configuration() const {
+        std::lock_guard<std::mutex> configuration(configuration_mu_);
+        auto result = saved_configuration(); result["ok"] = true; return result;
+    }
+
+    void pause_execution(const std::string &operation = "local") {
+        std::lock_guard<std::mutex> configuration(configuration_mu_);
+        if (!pause_operation_.empty() && pause_operation_ != operation && execution_gate_.paused())
+            throw std::runtime_error("Another operation owns the Flow installation pause.");
+        pause_operation_ = operation; // A failed write must remain retryable by this operation.
+        try { persist_execution_pause(operation, true); }
+        catch (...) { execution_gate_.pause(); throw; }
+        execution_gate_.pause(); // Drains in-flight HTTP/MQTT/email dispatches.
+        { std::lock_guard<std::mutex> lock(queue_mu_); queue_.clear(); delayed_queue_.clear(); }
+        stop_mqtt();
+    }
+    bool execution_fenced() const { return execution_gate_.fenced(); }
+    void resume_execution(const std::string &operation = "local") {
+        std::lock_guard<std::mutex> configuration(configuration_mu_);
+        if (!pause_operation_.empty() && pause_operation_ != operation) throw std::runtime_error("The Flow installation operation changed.");
+        if (flow_configuration_revision(saved_configuration()) != flow_configuration_revision(loaded_configuration()))
+            throw std::runtime_error("Saved Flow definitions do not match the loaded runtime.");
+        persist_execution_pause(operation, false);
+        execution_gate_.resume(); cv_.notify_all();
+    }
+    void cancel_execution_pause(const std::string &operation) {
+        std::lock_guard<std::mutex> configuration(configuration_mu_);
+        if (!execution_gate_.paused()) return;
+        if (pause_operation_ != operation) throw std::runtime_error("Another operation owns the Flow installation pause.");
+        if (flow_configuration_revision(saved_configuration()) != flow_configuration_revision(loaded_configuration()))
+            throw std::runtime_error("Flow definitions must verify before cancelling the pause.");
+        persist_execution_pause(operation, false); execution_gate_.resume(); cv_.notify_all();
+    }
+    json loaded_configuration() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return {{"drafts", map_values(drafts_)}, {"deployed", map_values(deployed_)}};
+    }
+    void validate_install_configuration(const json &configuration) const { (void)validate_install_collection(configuration); }
+    void write_install_configuration(const json &configuration, const std::string &operation = "local") {
+        std::lock_guard<std::mutex> serialized(configuration_mu_);
+        if (!execution_gate_.fenced() || pause_operation_ != operation) throw std::runtime_error("Flow execution must confirm this operation's pause before installing definitions.");
+        const auto validated = validate_install_collection(configuration);
+        const auto save = [](const std::string &path, const json &items) {
+            const auto parent = fs::path(path).parent_path(); if (!parent.empty()) fs::create_directories(parent);
+            opcbridge::redundancy::writeJson(path, {{"flows", items}});
+        };
+        save(drafts_path_, validated.at("drafts")); save(deployed_path_, validated.at("deployed"));
+    }
+    void reload_install_configuration(const json &configuration, const std::string &operation = "local") {
+        std::lock_guard<std::mutex> serialized(configuration_mu_);
+        if (!execution_gate_.fenced() || pause_operation_ != operation) throw std::runtime_error("Flow execution must confirm this operation's pause before reloading definitions.");
+        const auto validated = validate_install_collection(configuration);
+        if (flow_configuration_revision(saved_configuration()) != flow_configuration_revision(validated))
+            throw std::runtime_error("Saved Flow definitions changed before reload.");
+        { std::lock_guard<std::mutex> lock(mu_);
+          // Saving editor-only drafts must not reset running graphs, retained
+          // node inputs or diagnostic state. The installation pause still
+          // fences old queued events; no input is emitted by this reload.
+          if (map_values(deployed_) == validated.at("deployed")) {
+              drafts_.clear();
+              for (const auto &item : validated.at("drafts")) drafts_[item.at("id").get<std::string>()] = item;
+              return;
+          }
+          drafts_.clear(); deployed_.clear(); runtime_.clear(); input_epoch_.clear();
+          next_poll_ms_.clear(); lifecycle_wait_started_.clear(); last_input_values_.clear();
+          combine_inputs_.clear(); boolean_inputs_.clear(); json_inputs_.clear(); compute_inputs_.clear();
+          rate_limit_state_.clear(); trigger_generation_.clear(); email_state_.clear();
+          for (const auto &item : validated.at("drafts")) drafts_[item.at("id").get<std::string>()] = item;
+          for (const auto &item : validated.at("deployed")) {
+              const auto id = item.at("id").get<std::string>(); deployed_[id] = item; input_epoch_[id] = 1;
+              auto &runtime = runtime_[id]; runtime.status = item.value("enabled", true) ? "running" : "disabled";
+              runtime.deployed_ms = item.value("deployed_ms", 0LL);
+              for (const auto &node : item.at("nodes")) runtime.nodes[node.at("id").get<std::string>()];
+          }
+        }
+        { std::lock_guard<std::mutex> lock(queue_mu_); queue_.clear(); delayed_queue_.clear(); }
+    }
+
     json inject(const std::string& id, const std::string& node_id, const json& value) {
+        const auto ticket = admit_();
+        if (!ticket || !allowed_(*ticket)) return {{"ok", false}, {"error", "Flow execution paused: no confirmed active role."}};
+        ExecutionScope scope(this, *ticket);
+        if (!can_execute()) return {{"ok", false}, {"error", "Flow execution paused for configuration installation."}};
         {
             std::lock_guard<std::mutex> lock(mu_);
             auto flow = deployed_.find(id);
@@ -606,11 +727,95 @@ public:
         event.present = !value.is_null(); event.value = value;
         event.quality = value.is_null() ? "bad_null" : "good";
         event.timestamp_ms = now_ms(); event.source = "manual_test";
-        enqueue({id, node_id, event, 0, ""});
+        if (!enqueue({id, node_id, event, 0, ""})) return {{"ok", false}, {"error", "Flow execution paused: active authority changed."}};
         return {{"ok", true}, {"message", "Test event queued"}};
     }
 
 private:
+    static std::string flow_configuration_revision(const json &value) {
+        auto document = opcbridge::redundancy::emptyControlConfiguration();
+        document["drafts"] = value.at("drafts"); document["deployed"] = value.at("deployed");
+        return opcbridge::redundancy::controlRevision(document);
+    }
+    json saved_configuration() const {
+        const auto read = [](const std::string &path) {
+            if (!fs::exists(path)) return json::array();
+            std::ifstream input(path); if (!input) throw std::runtime_error("Could not read saved Flow configuration");
+            const auto document = json::parse(input);
+            if (!document.is_object() || !document.contains("flows") || !document.at("flows").is_array()) throw std::runtime_error("Saved Flow configuration is invalid");
+            return document.at("flows");
+        };
+        return {{"drafts", read(drafts_path_)}, {"deployed", read(deployed_path_)}};
+    }
+    json validate_install_collection(const json &value) const {
+        if (!value.is_object() || value.size() != 2) throw std::runtime_error("Both saved Flow collections are required.");
+        json result = json::object();
+        for (const std::string section : {"drafts", "deployed"}) {
+            if (!value.at(section).is_array()) throw std::runtime_error("Invalid Flow installation collection.");
+            std::map<std::string, json> items;
+            for (const auto &item : value.at(section)) {
+                auto candidate = item; std::string error;
+                if (!normalize_and_validate(candidate, error, section == "deployed")) throw std::runtime_error(error);
+                if (!candidate.at("enabled").is_boolean() || !candidate.at("mode").is_string() ||
+                    (candidate.contains("deployed_ms") && (!candidate.at("deployed_ms").is_number_integer() || candidate.at("deployed_ms") < 0 || candidate.at("deployed_ms") > INT64_MAX)))
+                    throw std::runtime_error("Invalid Flow installation runtime metadata.");
+                if (candidate != item) throw std::runtime_error("A Flow definition needs normalization before installation.");
+                if (!items.emplace(candidate.at("id").get<std::string>(), candidate).second) throw std::runtime_error("Duplicate Flow installation ID.");
+            }
+            result[section] = map_values(items);
+        }
+        return result;
+    }
+    void persist_execution_pause(const std::string &operation, bool paused) const {
+        if (operation.empty() || operation.size() > 128) throw std::runtime_error("A Flow installation operation is required.");
+        const auto parent = fs::path(state_path_).parent_path(); if (!parent.empty()) fs::create_directories(parent);
+        opcbridge::redundancy::writeJson(state_path_ + ".control-pause.json", {{"operation_id", operation}, {"paused", paused}});
+    }
+    void restore_execution_pause() {
+        const auto path = state_path_ + ".control-pause.json"; struct stat info{};
+        if (lstat(path.c_str(), &info)) {
+            if (errno == ENOENT) return;
+            execution_gate_.pause(); throw std::runtime_error("Could not read the Flow installation pause.");
+        }
+        execution_gate_.pause(); // Invalid/unreadable state must fail closed.
+        if (!S_ISREG(info.st_mode) || info.st_uid != geteuid() || (info.st_mode & 077)) throw std::runtime_error("Unsafe Flow installation pause file.");
+        const auto record = opcbridge::redundancy::readJson(path);
+        if (!record.at("paused").is_boolean() || !record.at("operation_id").is_string() || record.at("operation_id").get<std::string>().empty())
+            throw std::runtime_error("Invalid Flow installation pause file.");
+        pause_operation_ = record.at("operation_id").get<std::string>();
+        if (!record.at("paused").get<bool>()) execution_gate_.resume();
+    }
+    struct ExecutionScope {
+        FlowService *owner;
+        ExecutionTicket ticket;
+        ExecutionScope *previous;
+        ControlExecutionGate::Generation generation;
+        ControlExecutionGate::Lease lease;
+        inline static thread_local ExecutionScope *current = nullptr;
+        ExecutionScope(FlowService *service, ExecutionTicket value, std::optional<ControlExecutionGate::Generation> queued = std::nullopt)
+            : owner(service), ticket(value), previous(current),
+              generation(queued ? *queued : previous && previous->owner == service ? previous->generation : service->execution_gate_.admit().value_or(0)),
+              lease(service->execution_gate_.enter(generation)) { current = this; }
+        ~ExecutionScope() { current = previous; }
+    };
+    std::optional<ExecutionTicket> current_ticket() const {
+        if (ExecutionScope::current && ExecutionScope::current->owner == this) return ExecutionScope::current->ticket;
+        return admit_();
+    }
+    std::optional<ControlExecutionGate::Generation> current_generation() const {
+        if (ExecutionScope::current && ExecutionScope::current->owner == this) return ExecutionScope::current->generation;
+        return execution_gate_.admit();
+    }
+    bool can_execute() const {
+        const auto ticket = current_ticket(); const auto generation = current_generation();
+        return ticket && allowed_(*ticket) && generation && execution_gate_.allowed(*generation);
+    }
+    bool stamp(QueuedEvent &event) const {
+        const auto ticket = current_ticket();
+        const auto generation = current_generation();
+        if (!ticket || !allowed_(*ticket) || !generation || !execution_gate_.allowed(*generation)) return false;
+        event.authority = *ticket; event.execution_generation = *generation; return true;
+    }
     static json map_values(const std::map<std::string, json>& values) {
         json output = json::array();
         for (const auto& entry : values) output.push_back(entry.second);
@@ -812,15 +1017,18 @@ private:
         return true;
     }
 
-    void enqueue(QueuedEvent event) {
+    bool enqueue(QueuedEvent event) {
+        if (!stamp(event)) return false;
         {
             std::lock_guard<std::mutex> lock(queue_mu_);
             queue_.push_back(std::move(event));
         }
         cv_.notify_one();
+        return true;
     }
 
     bool enqueue_delayed(QueuedEvent event, long long due_ms) {
+        if (!stamp(event)) return false;
         {
             std::lock_guard<std::mutex> lock(queue_mu_);
             if (delayed_queue_.size() >= 10000) return false;
@@ -831,6 +1039,7 @@ private:
     }
 
     bool replace_trigger_timer(QueuedEvent event, long long due_ms) {
+        if (!stamp(event)) return false;
         {
             std::lock_guard<std::mutex> lock(queue_mu_);
             for (auto item = delayed_queue_.begin(); item != delayed_queue_.end();) {
@@ -857,6 +1066,29 @@ private:
     void worker_loop() {
         long long last_state_save = 0;
         while (!stop_.load()) {
+            const auto ticket = admit_();
+            const auto generation = execution_gate_.admit();
+            if (!ticket || !allowed_(*ticket) || !generation) {
+                if (mqtt_started_.load()) stop_mqtt();
+                // Old work must never be replayed under a later election grant.
+                {
+                    std::lock_guard<std::mutex> lock(queue_mu_);
+                    const auto stale = [this](const QueuedEvent &event) {
+                        return !allowed_(event.authority) || !execution_gate_.allowed(event.execution_generation);
+                    };
+                    // stop_mqtt may span a resume/election. Retain events
+                    // admitted under the new grant while it was stopping.
+                    queue_.erase(std::remove_if(queue_.begin(), queue_.end(), stale), queue_.end());
+                    for (auto event = delayed_queue_.begin(); event != delayed_queue_.end();)
+                        if (stale(event->second)) event = delayed_queue_.erase(event); else ++event;
+                }
+                std::unique_lock<std::mutex> lock(wait_mu_);
+                cv_.wait_for(lock, std::chrono::milliseconds(100), [this] { return stop_.load(); });
+                continue;
+            }
+            ExecutionScope execution(this, *ticket, *generation);
+            if (!can_execute()) continue;
+            if (!mqtt_started_.load()) start_mqtt();
             poll_inputs();
             std::deque<QueuedEvent> events;
             {
@@ -900,7 +1132,10 @@ private:
                 }
             }
         }
-        for (const auto& task : tasks) poll_tag(task.flow_id, task.node_id, *task.config, task.epoch);
+        for (const auto& task : tasks) {
+            if (!can_execute()) break;
+            poll_tag(task.flow_id, task.node_id, *task.config, task.epoch);
+        }
     }
 
     void poll_tag(const std::string& flow_id, const std::string& node_id, const json& cfg, uint64_t epoch) {
@@ -944,6 +1179,7 @@ private:
                 "&tag=" + url_encode(tag) + "&limit=1";
             response = http_request("GET", url, "", 3000);
         }
+        if (!can_execute()) return;
         FlowEvent event; event.timestamp_ms = now_ms(); event.source = "opcbridge:" + conn + ":" + tag;
         if (!response.transport_ok || response.status != 200) {
             event.quality = "bad_source";
@@ -1001,6 +1237,9 @@ private:
     }
 
     void process_event(const QueuedEvent& queued) {
+        if (!allowed_(queued.authority)) return;
+        ExecutionScope execution(this, queued.authority, queued.execution_generation);
+        if (!can_execute()) return;
         if (queued.hops > config_.max_event_hops) { set_flow_error(queued.flow_id, "Maximum event hops exceeded"); return; }
         json flow, node;
         {
@@ -1434,6 +1673,7 @@ private:
             } else {
                 const std::string connection_id = cfg.value("connection_id", "");
                 std::lock_guard<std::mutex> mqtt_lock(mqtt_mu_);
+                if (!can_execute()) { reject_node(queued.flow_id, queued.node_id, "MQTT publish suppressed: active authority expired."); return; }
                 auto broker_it = mqtt_brokers_.find(connection_id);
                 if (broker_it == mqtt_brokers_.end()) { error = "MQTT connection not found: " + connection_id; }
                 else if (!broker_it->second->connected.load()) { error = "MQTT connection is not connected: " + connection_id; }
@@ -1457,6 +1697,7 @@ private:
     }
 
     bool write_opc_tag(const json& cfg, const json& value, std::string& error) const {
+        if (!can_execute()) { error = "Tag write suppressed: active authority expired."; return false; }
         json body = {{"connection_id", cfg.value("connection_id", "")}, {"name", cfg.value("tag_name", "")},
                      {"value", scalar_text(value)}, {"token", write_token_}};
         const HttpResult response = http_request("POST", config_.opcbridge_base_url + "/write", body.dump(), 5000);
@@ -1494,6 +1735,7 @@ private:
         }
         if (addresses.empty()) { error = "Email recipient is empty"; return false; }
         for (const auto& address : addresses) {
+            if (!can_execute()) { error = "Email suppressed: active authority expired."; return false; }
             const json request = {{"token", admin_token_}, {"to", address}, {"subject", subject}, {"body", body}};
             const HttpResult response = http_request("POST", config_.alarms_base_url + "/alarm/api/email/send", request.dump(), 120000);
             if (!response.transport_ok) { error = response.error; return false; }
@@ -1553,6 +1795,9 @@ private:
     }
 
     void start_mqtt() {
+        std::lock_guard<std::mutex> lifecycle(mqtt_lifecycle_mu_);
+        if (mqtt_started_.load() || !can_execute()) return;
+        mqtt_started_ = true;
         mosquitto_lib_init();
         if (!fs::exists(config_.connections_dir)) return;
         for (const auto& entry : fs::directory_iterator(config_.connections_dir)) {
@@ -1634,6 +1879,7 @@ private:
     }
 
     void refresh_mqtt_subscriptions(const std::string& connection_id = "") {
+        if (!can_execute()) return;
         if (connection_id.empty()) {
             std::vector<std::string> ids;
             {
@@ -1672,6 +1918,10 @@ private:
     }
 
     void on_mqtt_message(const std::string& connection_id, const mosquitto_message* message) {
+        const auto ticket = admit_();
+        if (!ticket || !allowed_(*ticket)) return;
+        ExecutionScope execution(this, *ticket);
+        if (!can_execute()) return;
         if (!message || !message->topic) return;
         std::vector<std::tuple<std::string, std::string, json>> targets;
         {
@@ -1716,11 +1966,18 @@ private:
         }
     }
 
+    std::function<std::optional<ExecutionTicket>()> admit_;
+    std::function<bool(ExecutionTicket)> allowed_;
+    ControlExecutionGate execution_gate_;
+    std::mutex mqtt_lifecycle_mu_;
+    mutable std::mutex configuration_mu_;
+    std::atomic<bool> mqtt_started_{false};
     ConsumerDemandClient demand_;
     ExecutionDemand<json> input_demand_;
     std::map<std::string, uint64_t> input_epoch_;
     ServiceConfig config_;
     std::string drafts_path_, deployed_path_, state_path_, write_token_, admin_token_;
+    std::string pause_operation_;
     mutable std::mutex mu_, queue_mu_, wait_mu_, mqtt_mu_;
     std::condition_variable cv_;
     std::atomic<bool> stop_{true};
@@ -1747,6 +2004,32 @@ private:
 static void send_json(httplib::Response& response, int status, const json& body) {
     response.status = status;
     response.set_content(body.dump(2), "application/json");
+}
+
+static void bind_flow_control_runtime(httplib::Server &server, FlowService &service, const std::string &token) {
+    server.Post("/control-runtime", [&service, token](const httplib::Request &request, httplib::Response &response) {
+        const auto supplied = request.get_header_value("X-OPCBridge-Control-Token");
+        if (request.remote_addr != "127.0.0.1" || token.empty() || supplied.size() != token.size() || CRYPTO_memcmp(supplied.data(), token.data(), token.size()) != 0) {
+            send_json(response, 403, {{"ok", false}, {"error", "Local control service authentication is required."}}); return;
+        }
+        try {
+            if (request.body.size() > 2 * 1024 * 1024) throw std::runtime_error("Control request is too large.");
+            const auto proof = json::parse(request.body);
+            const auto action = proof.at("action").get<std::string>(), operation = proof.at("operation_id").get<std::string>();
+            if (proof.at("protocol") != 1 || proof.at("component") != "flow" ||
+                !std::regex_match(operation, std::regex("[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}")) ||
+                !opcbridge::redundancy::controlRuntimePhaseAllowed(proof.at("phase"), action)) throw std::runtime_error("Invalid Flow control authorization.");
+            if (action == "validate") service.validate_install_configuration(proof.at("configuration"));
+            else if (action == "pause") service.pause_execution(operation);
+            else if (action == "write") service.write_install_configuration(proof.at("configuration"), operation);
+            else if (action == "reload") service.reload_install_configuration(proof.at("configuration"), operation);
+            else if (action == "resume") service.resume_execution(operation);
+            else if (action == "cancel") service.cancel_execution_pause(operation);
+            else if (action != "status") throw std::runtime_error("Unsupported Flow control step.");
+            send_json(response, 200, {{"ok", true}, {"protocol", 1}, {"operation_id", operation}, {"fenced", service.execution_fenced()},
+                {"loaded", service.loaded_configuration()}});
+        } catch (const std::exception &error) { send_json(response, 409, {{"ok", false}, {"error", error.what()}}); }
+    });
 }
 
 int main(int argc, char** argv) {
@@ -1782,8 +2065,13 @@ int main(int argc, char** argv) {
     service.start();
 
     httplib::Server server;
+    bind_flow_control_runtime(server, service, admin_token ? admin_token : "");
     server.Get("/health", [&](const httplib::Request&, httplib::Response& response) { send_json(response, 200, service.health()); });
     server.Get("/flows", [&](const httplib::Request&, httplib::Response& response) { send_json(response, 200, service.flows()); });
+    server.Get("/configuration", [&](const httplib::Request&, httplib::Response& response) {
+        try { send_json(response, 200, service.configuration()); }
+        catch (const std::exception& ex) { send_json(response, 500, {{"ok", false}, {"error", ex.what()}}); }
+    });
     server.Post("/flows", [&](const httplib::Request& request, httplib::Response& response) {
         try { json result = service.save_draft(json::parse(request.body)); send_json(response, result.value("ok", false) ? 200 : 400, result); }
         catch (const std::exception& ex) { send_json(response, 400, {{"ok", false}, {"error", ex.what()}}); }

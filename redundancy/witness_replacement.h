@@ -129,12 +129,13 @@ private:
         }
     }
     void store(Json plan, const Json &previous, const Json &records) {
+        if (controlPlanPending(records)) throw std::runtime_error("Finish or cancel Flow and Automation installation before replacing the witness.");
         const auto role = currentRole(etcd_);
         if (role.owner != own() || !ownsRevision(records.value(activeRoleKey, Json::object()), own(), role.revision)) throw std::runtime_error("The active role changed.");
         plan["authority_revision"] = role.revision; plan["updated_ms"] = dependencies_.now();
         std::vector<std::string> compares{"mod(\"" + std::string(activeRoleKey) + "\") = \"" + std::to_string(role.revision) + "\"",
             "mod(\"" + std::string(replacementKey) + "\") = \"" + std::to_string(recordRevision(previous)) + "\""};
-        for (const auto key : {planKey, "/opcbridge/lab/role/hmi-plan", handoffKey}) compares.push_back("mod(\"" + std::string(key) + "\") = \"" + std::to_string(recordRevision(records.value(key, Json::object()))) + "\"");
+        for (const auto key : {planKey, "/opcbridge/lab/role/hmi-plan", handoffKey, controlPlanKey}) compares.push_back("mod(\"" + std::string(key) + "\") = \"" + std::to_string(recordRevision(records.value(key, Json::object()))) + "\"");
         if (!etcd_.transaction(compares, {"put " + std::string(replacementKey) + " " + base64Encode(plan.dump())})) throw std::runtime_error("Quorum or the replacement operation changed. Refresh its status.");
     }
     Json inspect(const Json &body) {

@@ -133,16 +133,24 @@ The broader acceptance matrix remains in
 
 On 2026-12-31 the tester shut down LMDE3 and confirmed the pair continued working.
 This confirms the temporary-outage behavior with both OPCBridge peers available.
-It does not yet validate the new guided witness-replacement workflow. Its VM
-checks are listed in [REPLACEMENT.md](REPLACEMENT.md#witness-replacement-vm-checks).
+Further witness-replacement VM checks are listed in
+[REPLACEMENT.md](REPLACEMENT.md#witness-replacement-vm-checks).
 
 The first replacement attempt used fresh LMDE1 to replace LMDE3 and stopped at
 final verification: “Waiting for the promoted witness to become available.”
 The verifier incorrectly defaulted an omitted `isLearner` JSON field to true;
 etcd omits this false field for voters. The regression reproduces the stall with
-the previous verifier and passes after correcting the default. Completion on
-the VMs still needs confirmation after updating the peers and resuming the saved
-operation; the replacement witness should not be reinstalled or reenrolled.
+the previous verifier and passes after correcting the default. After installing
+fix `ce75c43`, the tester confirmed the saved replacement completed successfully.
+This confirms the first guided witness replacement, from LMDE3 to fresh LMDE1.
+The tester subsequently confirmed a planned switchover through the shared IP,
+continued live tag updates, preservation of the existing login and a successful
+write to the disposable PLC test tag. The tester also rebooted the new witness,
+LMDE1, with both peers running: the shared HMI remained current and redundancy
+returned to healthy after the witness came back. Booting the retired LMDE3 witness
+at its original, distinct address also passed: the pair remained healthy and
+LMDE3 did not regain membership. Interrupted replacement and reused witness
+address checks remain outstanding.
 
 ## Shared-address feature scope: pending VM checks
 

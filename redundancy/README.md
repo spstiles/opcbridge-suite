@@ -146,6 +146,18 @@ closure and is checkpointed on both peers for restart/failover recovery. This
 workflow still requires VM testing; see
 [the witness replacement procedure](REPLACEMENT.md#replacing-a-failed-witness).
 
+## Flow and Automation redundancy in development
+
+Execution fencing now covers Automation evaluation and memory writes, Flow tag
+writes/MQTT/email, and stale queued output work. Standalone operation remains
+available without a role grant. Configuration comparison, preparation and the
+coordinated install backend are in place. The setup UI, ongoing synchronization
+and runtime-state takeover remain unfinished, so Flows and Automation remain unavailable at
+the shared address. See [EXECUTION.md](EXECUTION.md) for the implemented boundary,
+remaining work and tests.
+See [CONTROL_CONFIGURATION.md](CONTROL_CONFIGURATION.md) for the configuration
+preparation boundary and integration work still required.
+
 ## Development validation
 
 ```sh

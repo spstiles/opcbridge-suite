@@ -130,21 +130,30 @@ extern "C" {
 #endif
 
 #include "redundancy_system_tags.h"
+#include "control_execution_gate.h"
+#include "automation_install.h"
+#include "../redundancy/control_runtime_protocol.h"
 using json = nlohmann::json;
 
 static const RedundancySessions redundancySessions(std::getenv("OPCBRIDGE_SHARED_SESSION_SOCKET"),
                                                    std::getenv("OPCBRIDGE_SHARED_SESSION_HOST"));
-static RedundancyIoAuthorityFile redundancyIo(std::getenv("OPCBRIDGE_REDUNDANCY_AUTHORITY_FILE"));
+static RedundancyIoAuthorityFile redundancyIo(std::getenv("OPCBRIDGE_REDUNDANCY_AUTHORITY_FILE"), true);
+static ControlExecutionGate controlExecutionGate;
 
 struct RedundancyIoScope {
     using Ticket = RedundancyIoAuthorityFile::Ticket;
     static thread_local const RedundancyIoScope *current;
     const RedundancyIoScope *previous;
     std::optional<Ticket> ticket;
+    ControlExecutionGate::Generation execution_generation;
+    ControlExecutionGate::Lease execution;
 
-    explicit RedundancyIoScope(std::optional<Ticket> queued = std::nullopt)
+    explicit RedundancyIoScope(std::optional<Ticket> queued = std::nullopt,
+                              std::optional<ControlExecutionGate::Generation> generation = std::nullopt)
         : previous(current), ticket(previous ? previous->ticket :
-              (queued ? queued : (redundancyIo.enabled() ? redundancyIo.admit() : std::nullopt)))
+              (queued ? queued : (redundancyIo.enabled() ? redundancyIo.admit() : std::nullopt))),
+          execution_generation(previous ? previous->execution_generation : generation.value_or(controlExecutionGate.admit().value_or(0))),
+          execution(controlExecutionGate.enter(execution_generation))
     {
         current = this;
     }
@@ -155,23 +164,47 @@ thread_local const RedundancyIoScope *RedundancyIoScope::current = nullptr;
 
 static bool plc_io_authorized()
 {
-    if (!redundancyIo.enabled()) return true;
     const auto *scope = RedundancyIoScope::current;
+    if (scope ? !controlExecutionGate.allowed(scope->execution_generation) : !controlExecutionGate.admit()) return false;
+    if (!redundancyIo.enabled()) return true;
     return scope ? (scope->ticket && redundancyIo.canDispatch(*scope->ticket)) : redundancyIo.admit().has_value();
+}
+
+// Zero records admission while standalone (or without authority). Queued work
+// must preserve that fact instead of acquiring a future election grant.
+static RedundancyIoScope::Ticket capture_dispatch_authority()
+{
+    if (RedundancyIoScope::current)
+        return RedundancyIoScope::current->ticket.value_or(RedundancyIoScope::Ticket{0});
+    return redundancyIo.enabled() ? redundancyIo.admit().value_or(RedundancyIoScope::Ticket{0}) : RedundancyIoScope::Ticket{0};
+}
+static ControlExecutionGate::Generation capture_execution_generation()
+{
+    return RedundancyIoScope::current ? RedundancyIoScope::current->execution_generation : controlExecutionGate.admit().value_or(0);
+}
+static bool control_configuration_edit_allowed(const RedundancyIoScope &lease, httplib::Response &response)
+{
+    if (lease.execution) return true;
+    response.status = 409;
+    response.set_content(json{{"ok", false}, {"error", "Configuration editing is paused for control installation."}}.dump(), "application/json");
+    return false;
 }
 
 static int32_t authorized_plc_create(const char *attributes, int timeout)
 {
+    RedundancyIoScope dispatch;
     return plc_io_authorized() ? plc_tag_create(attributes, timeout) : PLCTAG_ERR_NOT_ALLOWED;
 }
 
 static int authorized_plc_read(int32_t handle, int timeout)
 {
+    RedundancyIoScope dispatch;
     return plc_io_authorized() ? plc_tag_read(handle, timeout) : PLCTAG_ERR_NOT_ALLOWED;
 }
 
 static int authorized_plc_write(int32_t handle, int timeout)
 {
+    RedundancyIoScope dispatch;
     return plc_io_authorized() ? plc_tag_write(handle, timeout) : PLCTAG_ERR_NOT_ALLOWED;
 }
 
@@ -716,6 +749,8 @@ struct MqttPublishJob {
     TagSnapshot snap;
     TagSnapshot prev;
     bool hadPrev = false;
+    RedundancyIoScope::Ticket authority = capture_dispatch_authority();
+    ControlExecutionGate::Generation execution_generation = capture_execution_generation();
 };
 
 static MqttConfig g_mqttCfg;
@@ -840,8 +875,10 @@ struct LogicRuntimeState {
 };
 
 static std::mutex g_logicMutex;
+static std::mutex g_logicLoadMutex;
 static ExecutionDemand<LogicScriptConfig> g_logicExecutionDemand;
 static LogicRuntimeState g_logicState;
+static json g_logicLoadedConfiguration = nullptr;
 
 static std::function<bool(const std::string &,
                           const std::string &,
@@ -1278,6 +1315,8 @@ static bool mqtt_connection_known_from_inputs(const std::string &connId) {
 static bool mqtt_publish_topic_value(const std::string &conn_id,
                                      const std::string &topic,
                                      const std::string &payload) {
+    RedundancyIoScope dispatch;
+    if (!plc_io_authorized()) return false;
     const std::string t = trim_copy(topic);
     if (t.empty()) return false;
     if (!g_mqtt || !g_mqttCfg.enabled) return false;
@@ -6827,6 +6866,7 @@ bool write_tag_by_name(std::vector<DriverContext> &drivers,
     if (errorOut) errorOut->clear();
 
     ConnectionConfig conn;
+    if (!authorityScope.execution) return fail("Write paused for control configuration installation.");
     TagConfig cfg;
     int32_t handle = PLCTAG_ERR_NOT_FOUND;
     bool scaling_linear = false;
@@ -6913,6 +6953,11 @@ bool write_tag_by_name(std::vector<DriverContext> &drivers,
             }
         }
     }
+
+    if ((to_lower_copy(trim_copy(conn.driver)) == "mqtt" || g_mqttKnownConnectionIds.count(conn_id) ||
+         g_mqttPublicationTopicsByConn.count(conn_id) ||
+         mqtt_connection_known_from_inputs(conn_id)) && !plc_io_authorized())
+        return fail("MQTT write denied: no confirmed active role.");
 
     if (!found) {
         auto pubIt = g_mqttPublicationTopicsByConn.find(conn_id);
@@ -8816,7 +8861,13 @@ bool load_mqtt_inputs(const std::string &configDir) {
     }
 }
 
-bool load_logic_config(const std::string &configDir, bool force = false) {
+bool load_logic_config(const std::string &configDir, bool force = false, bool installationRead = false) {
+    std::lock_guard<std::mutex> serialized(g_logicLoadMutex);
+    std::optional<RedundancyIoScope> execution;
+    if (!installationRead) {
+        execution.emplace();
+        if (!execution->execution) return false;
+    }
     const auto started = std::chrono::steady_clock::now();
     const int64_t nowMs = system_wall_now_ms();
     const std::string path = joinPath(configDir, "logic.json");
@@ -8844,6 +8895,7 @@ bool load_logic_config(const std::string &configDir, bool force = false) {
                 std::lock_guard<std::mutex> lock(g_logicMutex);
                 next.revision = g_logicState.revision + 1;
                 g_logicState = std::move(next);
+                g_logicLoadedConfiguration = {{"version", 2}, {"scripts", json::array()}, {"blocks", json::array()}};
             }
             std::cout << "[logic] logic.json not found; logic runtime scaffold loaded with 0 scripts.\n";
             return true;
@@ -8948,6 +9000,9 @@ bool load_logic_config(const std::string &configDir, bool force = false) {
             std::lock_guard<std::mutex> lock(g_logicMutex);
             next.revision = g_logicState.revision + 1;
             g_logicState = std::move(next);
+            // A legacy load may skip invalid or duplicate entries. It must not
+            // claim to have loaded the complete saved collection in that case.
+            g_logicLoadedConfiguration = scriptCount == scripts.size() + blocks.size() ? j : json(nullptr);
         }
         std::cout << "[logic] Loaded " << scriptCount
                   << " script definition(s) from " << path
@@ -8962,6 +9017,7 @@ bool load_logic_config(const std::string &configDir, bool force = false) {
             std::lock_guard<std::mutex> lock(g_logicMutex);
             next.revision = g_logicState.revision + 1;
             g_logicState = std::move(next);
+            g_logicLoadedConfiguration = nullptr;
         }
         std::cerr << "[logic] Error loading logic.json: " << ex.what() << "\n";
         return false;
@@ -10443,6 +10499,7 @@ static LogicReferenceValidation apply_logic_memory_writes(
     std::mutex &mqttQueueMutex)
 {
     LogicReferenceValidation out;
+    if (!plc_io_authorized()) { out.error = "Automation paused: no confirmed active role."; return out; }
     std::vector<std::string> errors;
     std::vector<std::array<std::string, 3>> calls;
     std::string callError;
@@ -10452,6 +10509,7 @@ static LogicReferenceValidation apply_logic_memory_writes(
     }
 
     for (const auto &call : calls) {
+        if (!plc_io_authorized()) { out.error = "Automation paused: active authority expired."; return out; }
         std::string conn;
         std::string name;
         std::string argError;
@@ -10522,6 +10580,7 @@ static LogicReferenceValidation apply_logic_memory_writes(
                 continue;
             }
 
+            if (!plc_io_authorized()) { out.error = "Automation paused: active authority expired."; return out; }
             std::string writeErr;
             if (!write_tag_by_name(drivers, conn, name, valueText, tagTable, driverMutex, &writeErr)) {
                 if (errors.size() < 5) errors.push_back("Write failed: " + conn + ":" + name + (writeErr.empty() ? "" : " - " + writeErr));
@@ -10567,6 +10626,7 @@ static LogicReferenceValidation apply_logic_memory_writes(
         }
 
         // Reuse the canonical write path (same behavior as POST /write).
+        if (!plc_io_authorized()) { out.error = "Automation paused: active authority expired."; return out; }
         std::string writeErr;
         if (!write_tag_by_name(drivers, conn, name, valueText, tagTable, driverMutex, &writeErr)) {
             if (errors.size() < 5) errors.push_back("Write failed: " + conn + ":" + name + (writeErr.empty() ? "" : " - " + writeErr));
@@ -10887,6 +10947,8 @@ static void logic_run_validation_cycle(const std::set<std::string> &tagKeys,
                                        std::mutex *uaQueueMutex,
                                        std::deque<MqttPublishJob> *mqttQueue,
                                        std::mutex *mqttQueueMutex) {
+    RedundancyIoScope executionAuthority;
+    if (!plc_io_authorized()) return;
     std::vector<size_t> due;
     uint64_t revision = 0;
     {
@@ -10907,6 +10969,7 @@ static void logic_run_validation_cycle(const std::set<std::string> &tagKeys,
     if (due.empty()) return;
 
     for (size_t idx : due) {
+        if (!plc_io_authorized()) break;
         const auto started = std::chrono::steady_clock::now();
         int64_t nowMs = system_wall_now_ms();
         std::string engine;
@@ -11084,6 +11147,7 @@ static void logic_run_validation_cycle(const std::set<std::string> &tagKeys,
         }
 
         const int64_t durationMs = steady_elapsed_ms(started);
+        if (!plc_io_authorized()) break;
         if (ok && kind == "block") {
             retainedVars = variables;
         }
@@ -11575,9 +11639,11 @@ std::string mqtt_sanitize(const std::string &s) {
 void mqtt_publish_raw(const std::string &topic,
                       const std::string &payload)
 {
+    RedundancyIoScope dispatch;
     if (!g_mqtt) return;
 
     std::lock_guard<std::mutex> lock(g_mqttMutex);
+    if (!plc_io_authorized()) return;
 
     int rc = mosquitto_publish(
         g_mqtt,
@@ -15063,6 +15129,85 @@ static json collect_polling_demand(const std::vector<DriverContext> &drivers,
     return root;
 }
 
+static void validate_automation_install_configuration(
+    const json &configuration, const std::set<std::string> &tags,
+    const std::set<std::string> &writable, const std::set<std::string> &systems,
+    const std::set<std::string> &mqttConnections = {})
+{
+    auto bundle = opcbridge::redundancy::emptyControlConfiguration(); bundle["automation"] = configuration;
+    (void)opcbridge::redundancy::normalizeControlConfiguration(bundle);
+    std::string error;
+    if (!validate_logic_json(configuration.dump(), error)) throw std::runtime_error(error);
+    for (const std::string section : {"scripts", "blocks"}) for (const auto &item : configuration.at(section)) {
+        const auto id = item.at("id").get<std::string>();
+        if (trim_copy(id) != id) throw std::runtime_error("Automation IDs cannot contain leading or trailing whitespace.");
+        if (item.contains("enabled") && !item.at("enabled").is_boolean()) throw std::runtime_error("Automation enabled must be boolean.");
+        if (item.contains("interval_ms") && (!item.at("interval_ms").is_number_integer() || item.at("interval_ms") < 0 || item.at("interval_ms") > INT_MAX))
+            throw std::runtime_error("Invalid Automation execution interval.");
+        if (!item.value("enabled", false)) continue; // Disabled work in progress remains disabled.
+        const auto engine = to_lower_copy(trim_copy(item.value("engine", std::string("javascript"))));
+        if (!engine.empty() && engine != "javascript") throw std::runtime_error("Unsupported Automation engine.");
+        const auto sources = section == "scripts" ? std::vector<std::string>{item.at("source")} :
+            std::vector<std::string>{item.at("setup_source"), item.at("loop_source")};
+        for (const auto &source : sources) {
+            if (!validate_logic_source_text(source, error)) throw std::runtime_error(error);
+            const auto stripped = strip_logic_comments(source);
+            const auto references = validate_logic_read_references(stripped, tags, systems, {}, {});
+            if (references.missing_tags) throw std::runtime_error("Automation references tags that are missing from the merged Workspace.");
+            std::vector<std::array<std::string, 3>> calls;
+            if (!logic_collect_settag_calls(stripped, calls, error)) throw std::runtime_error(error);
+            for (const auto &call : calls) {
+                std::string connection, name;
+                if (!parse_logic_literal_value(call[0], connection, error) || !parse_logic_literal_value(call[1], name, error))
+                    throw std::runtime_error("Automation write targets must use literal connection and tag names.");
+                if (connection == "_system") throw std::runtime_error("Automation cannot write system tags.");
+                if (!writable.count(make_tag_key(connection, name)) && !(mqttConnections.count(connection) && !name.empty()))
+                    throw std::runtime_error("Automation references a missing or read-only write target in the merged Workspace.");
+            }
+        }
+    }
+}
+
+static void validate_flow_install_references(const json &configuration, const std::set<std::string> &tags,
+    const std::set<std::string> &writable, const std::set<std::string> &systems, const std::set<std::string> &mqttConnections)
+{
+    for (const auto &flow : configuration.at("deployed")) {
+        if (!flow.value("enabled", true)) continue;
+        for (const auto &node : flow.at("nodes")) {
+            const auto type = node.value("type", std::string{}); const auto cfg = node.value("config", json::object());
+            const auto label = flow.value("name", std::string("Flow")) + " / " + node.value("label", type);
+            if (type == "opc_tag_input" || type == "opc_tag_write") {
+                const auto connection = cfg.value("connection_id", std::string{}), name = cfg.value("tag_name", std::string{});
+                const auto key = make_tag_key(connection, name);
+                const bool valid = type == "opc_tag_input" ? (connection == "_system" ? systems.count(name) : tags.count(key)) :
+                    writable.count(key) || (mqttConnections.count(connection) && !name.empty());
+                if (!valid) throw std::runtime_error(label + ": the tag binding is missing or not writable in the merged Workspace.");
+            } else if (type == "mqtt_publish" || type == "mqtt_subscribe") {
+                if (!mqttConnections.count(cfg.value("connection_id", std::string{})))
+                    throw std::runtime_error(label + ": the MQTT connection is missing from the merged Workspace.");
+            }
+        }
+    }
+}
+
+static std::unique_ptr<AutomationInstallRuntime> make_automation_install_runtime(
+    const std::string &root, AutomationInstallRuntime::Validate validate)
+{
+    return std::make_unique<AutomationInstallRuntime>(root, controlExecutionGate, std::move(validate), [] {
+        std::lock_guard<std::mutex> lock(g_logicMutex);
+        if (!g_logicState.config_loaded || !g_logicState.last_load_ok || g_logicLoadedConfiguration.is_null())
+            throw std::runtime_error("Automation has not loaded a complete configuration.");
+        return g_logicLoadedConfiguration;
+    }, [root] {
+        if (!load_logic_config(root, true, true)) throw std::runtime_error("Automation definitions did not reload.");
+        std::lock_guard<std::mutex> lock(g_logicMutex);
+        for (auto &script : g_logicState.scripts) {
+            script.setup_initialized = false; script.retained_vars.clear(); script.last_run_ms = 0;
+            script.last_error.clear();
+        }
+    });
+}
+
 	int main(int argc, char **argv) {
 	    try {
 	        auto processStartTime = std::chrono::system_clock::now();
@@ -15193,6 +15338,25 @@ static json collect_polling_demand(const std::vector<DriverContext> &drivers,
 
         // ----------------- Config & drivers -----------------
 		        std::string configDir = configDirOverride.empty() ? findConfigDir() : configDirOverride;
+            auto automationInstaller = make_automation_install_runtime(configDir, [&](const json &configuration) {
+                if (!g_mqttDrivers || !g_mqttDriverMutex || !g_mqttTagTable) throw std::runtime_error("The Automation Workspace is not ready.");
+                std::set<std::string> tags, writable, systems, mqttConnections;
+                {
+                    std::lock_guard<std::mutex> lock(*g_mqttDriverMutex);
+                    for (const auto &driver : *g_mqttDrivers) {
+                        if (to_lower_copy(trim_copy(driver.conn.driver)) == "mqtt") mqttConnections.insert(driver.conn.id);
+                        for (const auto &tag : driver.tags) {
+                            const auto key = make_tag_key(driver.conn.id, tag.cfg.logical_name); tags.insert(key);
+                            if (tag.cfg.writable) writable.insert(key);
+                        }
+                    }
+                    for (const auto &mapping : g_mqttInputs) if (!mapping.write_to_plc) tags.insert(make_tag_key(mapping.connection_id, mapping.tag_name));
+                    for (const auto &entry : *g_mqttTagTable) tags.insert(entry.first);
+                }
+                for (const auto &row : collect_runtime_system_tags(processStartTime, mqttMode)) systems.insert(row.name);
+                validate_automation_install_configuration(configuration, tags, writable, systems, mqttConnections);
+            });
+            automationInstaller->restore(); // Before driver creation, polling or Automation execution.
 	        std::string connDir = joinPath(configDir, "connections");
 	        std::string tagDir  = joinPath(configDir, "tags");
 
@@ -15316,7 +15480,7 @@ static json collect_polling_demand(const std::vector<DriverContext> &drivers,
         bool writeTokenFromEnv = false;
         std::string writeToken;
 
-        if (!load_logic_config(configDir, true)) {
+        if (!load_logic_config(configDir, true, true)) {
             std::cerr << "[logic] Failed to load logic config; runtime scaffold will report the error.\n";
         }
 
@@ -24964,6 +25128,8 @@ window.addEventListener("load", startAutoRefresh);
             });
 
 	            svr.Post("/reload", [&](const httplib::Request &req, httplib::Response &res) {
+                    std::optional<RedundancyIoScope> editLease(std::in_place);
+                    if (!control_configuration_edit_allowed(*editLease, res)) return;
 	                json resp;
 	                try {
 	                    json body = json::parse(req.body);
@@ -25003,6 +25169,8 @@ window.addEventListener("load", startAutoRefresh);
 		                        g_reloadState.opcua_sync = OpcUaSyncResult{};
 	                        g_reloadCv.notify_all();
 
+	                        // The worker owns the execution lease for the reload itself.
+                            editLease.reset();
 	                        // Wait for completion (up to 30s)
 	                        bool finished = g_reloadCv.wait_for(lk, std::chrono::seconds(30), [&]() {
 	                            return g_reloadState.done;
@@ -25047,6 +25215,8 @@ window.addEventListener("load", startAutoRefresh);
 	            });
 
 		            svr.Post("/reload/connection", [&](const httplib::Request &req, httplib::Response &res) {
+                        std::optional<RedundancyIoScope> editLease(std::in_place);
+                        if (!control_configuration_edit_allowed(*editLease, res)) return;
 		                json resp;
 		                try {
 		                    json body = json::parse(req.body.empty() ? "{}" : req.body);
@@ -25089,6 +25259,7 @@ window.addEventListener("load", startAutoRefresh);
 		                        g_reloadState.error.clear();
 		                        g_reloadState.opcua_sync = OpcUaSyncResult{};
 		                        g_reloadCv.notify_all();
+                                editLease.reset();
 
 		                        bool finished = g_reloadCv.wait_for(lk, std::chrono::seconds(30), [&]() {
 		                            return g_reloadState.done;
@@ -26382,6 +26553,99 @@ window.addEventListener("load", startAutoRefresh);
 					res.set_content(root.dump(2), "application/json");
 				});
 
+                    // Local redundancy catalog access uses the shared account
+                    // session and reads saved definitions, not retained values.
+                    svr.Post("/redundancy/control-runtime", [&](const httplib::Request &req, httplib::Response &res) {
+                        auto send = [&](int code, const json &body) { res.status = code; res.set_content(body.dump(), "application/json"); };
+                        if (!redundancyIo.enabled() || req.remote_addr != "127.0.0.1") {
+                            send(404, {{"ok", false}, {"error", "Local control installation is unavailable."}}); return;
+                        }
+                        AdminSessionInfo session;
+                        if (!RedundancySessions::isSharedToken(get_cookie_value(req, "OPCBRIDGE_ADMIN_TOKEN")) || !get_session_from_request(req, session, false) ||
+                            !session_has_permission(session, "opcbridge.edit_config") || !session_has_permission(session, "suite.manage_server")) {
+                            send(403, {{"ok", false}, {"error", "Shared configuration editing and server management permissions are required."}}); return;
+                        }
+                        try {
+                            if (req.body.size() > 2 * 1024 * 1024) throw std::runtime_error("Control installation request is too large.");
+                            const auto request = json::parse(req.body);
+                            const auto port = [](const char *name, int fallback) {
+                                const auto text = std::getenv(name); if (!text || !*text) return fallback;
+                                const auto value = std::stoi(text); if (value < 1 || value > 65535) throw std::runtime_error("Invalid local control service port."); return value;
+                            };
+                            httplib::Client peerStatus("127.0.0.1", port("OPCBRIDGE_REDUNDANCY_STATUS_PORT", 2382));
+                            peerStatus.set_connection_timeout(3); peerStatus.set_read_timeout(15);
+                            const auto authorized = peerStatus.Post("/control-runtime-proof", {{"Cookie", req.get_header_value("Cookie")}}, request.dump(), "application/json");
+                            if (!authorized || authorized->status != 200 || authorized->body.size() > 2 * 1024 * 1024)
+                                throw std::runtime_error("Could not confirm the committed control operation and active authority.");
+                            const auto proof = json::parse(authorized->body);
+                            if (!proof.value("ok", false) || proof.at("protocol") != 1 || proof.at("operation_id") != request.at("operation_id") ||
+                                proof.at("candidate_revision") != request.at("candidate_revision") || proof.at("authority") != request.at("authority") ||
+                                proof.at("component") != request.at("component") || proof.at("action") != request.at("action"))
+                                throw std::runtime_error("The control operation changed during authorization.");
+                            const auto action = proof.at("action").get<std::string>(), operation = proof.at("operation_id").get<std::string>();
+                            if (proof.at("component") == "flow") {
+                                if (action == "validate" || action == "write" || action == "reload") {
+                                    std::set<std::string> tags, writable, systems, mqttConnections;
+                                    {
+                                        std::lock_guard<std::mutex> lock(driverMutex);
+                                        for (const auto &driver : drivers) {
+                                            if (to_lower_copy(trim_copy(driver.conn.driver)) == "mqtt") mqttConnections.insert(driver.conn.id);
+                                            for (const auto &tag : driver.tags) {
+                                                const auto key = make_tag_key(driver.conn.id, tag.cfg.logical_name); tags.insert(key);
+                                                if (tag.cfg.writable) writable.insert(key);
+                                            }
+                                        }
+                                        for (const auto &mapping : g_mqttInputs) if (!mapping.write_to_plc) tags.insert(make_tag_key(mapping.connection_id, mapping.tag_name));
+                                        for (const auto &entry : tagTable) tags.insert(entry.first);
+                                    }
+                                    for (const auto &row : collect_runtime_system_tags(processStartTime, mqttMode)) systems.insert(row.name);
+                                    validate_flow_install_references(proof.at("configuration"), tags, writable, systems, mqttConnections);
+                                }
+                                const auto token = std::getenv("OPCBRIDGE_ADMIN_SERVICE_TOKEN");
+                                if (!token || !*token) throw std::runtime_error("Local Flow service authentication is unavailable.");
+                                httplib::Client flow("127.0.0.1", port("OPCBRIDGE_FLOW_API_PORT", 8098));
+                                flow.set_connection_timeout(3); flow.set_read_timeout(180); flow.set_write_timeout(15);
+                                const auto result = flow.Post("/control-runtime", {{"X-OPCBridge-Control-Token", token}}, proof.dump(), "application/json");
+                                if (!result || result->body.size() > 2 * 1024 * 1024) throw std::runtime_error("The local Flow control runtime did not respond.");
+                                if (result->status == 404) throw std::runtime_error("Update the local Flow runtime before installing redundant control definitions.");
+                                send(result->status, json::parse(result->body)); return;
+                            }
+                            if (proof.at("component") != "automation") throw std::runtime_error("Unknown control runtime component.");
+                            if (action == "validate") automationInstaller->validate(proof.at("configuration"));
+                            else if (action == "pause") automationInstaller->pause(operation);
+                            else if (action == "write") automationInstaller->write(operation, proof.at("configuration"));
+                            else if (action == "reload") automationInstaller->reload(operation, proof.at("configuration"));
+                            else if (action == "resume") automationInstaller->resume(operation);
+                            else if (action == "cancel") automationInstaller->cancel(operation);
+                            else if (action != "status") throw std::runtime_error("Unsupported Automation installation step.");
+                            json loaded;
+                            { std::lock_guard<std::mutex> lock(g_logicMutex); loaded = g_logicLoadedConfiguration; }
+                            send(200, {{"ok", true}, {"protocol", 1}, {"operation_id", operation}, {"fenced", automationInstaller->fenced()}, {"loaded", loaded}});
+                        } catch (const std::exception &error) { send(409, {{"ok", false}, {"error", error.what()}}); }
+                    });
+                    svr.Get("/redundancy/automation-config", [&](const httplib::Request &req, httplib::Response &res) {
+                        auto send = [&](int code, const json &body) {
+                            res.status = code; res.set_content(body.dump(), "application/json");
+                        };
+                        if (!redundancyIo.enabled() || req.remote_addr != "127.0.0.1") {
+                            send(404, {{"ok", false}, {"error", "Redundancy configuration is unavailable."}}); return;
+                        }
+                        AdminSessionInfo session;
+                        if (!RedundancySessions::isSharedToken(get_cookie_value(req, "OPCBRIDGE_ADMIN_TOKEN")) ||
+                            !get_session_from_request(req, session, false) || !session_has_permission(session, "opcbridge.edit_config")) {
+                            send(403, {{"ok", false}, {"error", "Shared configuration editing permission is required."}}); return;
+                        }
+                        try {
+                            std::lock_guard<std::mutex> lock(driverMutex);
+                            const auto path = joinPath(configDir, "logic.json");
+                            auto config = fs::exists(path) ? load_json_with_comments(path) : json{{"version", 2}, {"scripts", json::array()}, {"blocks", json::array()}};
+                            std::string error;
+                            if (!validate_logic_json(config.dump(), error)) throw std::runtime_error(error);
+                            send(200, {{"ok", true}, {"automation", config}});
+                        } catch (const std::exception &error) {
+                            send(500, {{"ok", false}, {"error", error.what()}});
+                        }
+                    });
 					// GET /workspace/config -> read-only workspace config (connections + tags), no admin required
 					svr.Get("/workspace/config", [&](const httplib::Request &, httplib::Response &res) {
 						json root;
@@ -27150,6 +27414,10 @@ window.addEventListener("load", startAutoRefresh);
 			// Upload or overwrite a config file
 			// Body: { "token": "...", "path": "connections/microplc03.json", "content": "..." }
 			svr.Post("/config/file", [&](const httplib::Request &req, httplib::Response &res) {
+                RedundancyIoScope editLease;
+                if (!editLease.execution) {
+                    res.status = 409; res.set_content(json{{"ok", false}, {"error", "Configuration editing is paused for control installation."}}.dump(), "application/json"); return;
+                }
                 if (!is_admin_request(req)) {
                     json err;
                     err["ok"] = false;
@@ -27342,7 +27610,7 @@ window.addEventListener("load", startAutoRefresh);
 						resp["ok"]   = true;
 						resp["path"] = relPath;
 						if (kind == ConfigFileKind::LOGIC) {
-							resp["logic_reloaded"] = load_logic_config(configDir, true);
+							resp["logic_reloaded"] = load_logic_config(configDir, true, true);
 						}
 						res.status   = 200;
 						res.set_content(resp.dump(2), "application/json");
@@ -27358,6 +27626,10 @@ window.addEventListener("load", startAutoRefresh);
 			// Delete a config file
 			// Body: { "token": "...", "path": "connections/microplc03.json" }
 			svr.Post("/config/delete", [&](const httplib::Request &req, httplib::Response &res) {
+                RedundancyIoScope editLease;
+                if (!editLease.execution) {
+                    res.status = 409; res.set_content(json{{"ok", false}, {"error", "Configuration editing is paused for control installation."}}.dump(), "application/json"); return;
+                }
                 if (!is_admin_request(req)) {
                     json err;
                     err["ok"] = false;
@@ -28013,6 +28285,8 @@ window.addEventListener("load", startAutoRefresh);
 
 			// POST /config/tags  -> overwrite tag config files from a flat tag list
 				svr.Post("/config/tags", [&](const httplib::Request &req, httplib::Response &res) {
+                        RedundancyIoScope editLease;
+                        if (!control_configuration_edit_allowed(editLease, res)) return;
                 if (!is_admin_request(req)) {
                     json err;
                     err["ok"] = false;
@@ -28169,6 +28443,8 @@ window.addEventListener("load", startAutoRefresh);
 				// the CSV are intentionally ignored so tag lists remain portable between systems.
 				// Upserts/deletes rows into the canonical tags/<connection_id>.json file.
 				svr.Post("/config/tags/import_csv", [&](const httplib::Request &req, httplib::Response &res) {
+                        RedundancyIoScope editLease;
+                        if (!control_configuration_edit_allowed(editLease, res)) return;
 					if (!is_admin_request(req)) {
 						json err;
 						err["ok"] = false;
@@ -28551,6 +28827,8 @@ window.addEventListener("load", startAutoRefresh);
 			// Does NOT auto-reload; user can click Reload in UI after.
 			// ------------------------------------------------------------
 				svr.Post("/config/bundle", [&](const httplib::Request &req, httplib::Response &res) {
+                        RedundancyIoScope editLease;
+                        if (!control_configuration_edit_allowed(editLease, res)) return;
                 if (!is_admin_request(req)) {
                     json err;
                     err["ok"] = false;
@@ -32288,6 +32566,7 @@ window.addEventListener("load", startAutoRefresh);
 	            std::string name;
 	            std::string value;
                 std::optional<RedundancyIoScope::Ticket> authority;
+                ControlExecutionGate::Generation execution_generation = 0;
 	            std::chrono::steady_clock::time_point enqueued_at;
 	            bool queued = false;
 	            bool in_progress = false;
@@ -32322,15 +32601,16 @@ window.addEventListener("load", startAutoRefresh);
 	                if (errorOut) *errorOut = "missing connection or tag name";
 	                return false;
 	            }
-	            auto authority = redundancyIo.enabled() ? redundancyIo.admit() : std::nullopt;
-	            if (redundancyIo.enabled() && !authority) {
-	                if (!is_memory_connection_id(c)) {
-	                    if (errorOut) *errorOut = "PLC write denied: no confirmed active role.";
-	                    return false;
-	                }
-	                // Local memory writes do not acquire a later PLC grant.
-	                authority = RedundancyIoScope::Ticket{0};
-	            }
+	            std::optional<RedundancyIoScope::Ticket> authority{capture_dispatch_authority()};
+                const auto executionGeneration = capture_execution_generation();
+                if (!controlExecutionGate.allowed(executionGeneration)) {
+                    if (errorOut) *errorOut = "Automation paused for control configuration installation.";
+                    return false;
+                }
+                if (redundancyIo.enabled() && (!authority || !redundancyIo.canDispatch(*authority))) {
+                    if (errorOut) *errorOut = "Automation write denied: no confirmed active role.";
+                    return false;
+                }
 	            const std::string key = make_tag_key(c, n);
 	            {
 	                std::lock_guard<std::mutex> lock(logicAsyncWriteMutex);
@@ -32339,6 +32619,7 @@ window.addEventListener("load", startAutoRefresh);
 	                entry.name = n;
 	                entry.value = value;
 	                entry.authority = authority;
+                    entry.execution_generation = executionGeneration;
 	                entry.enqueued_at = std::chrono::steady_clock::now();
 	                if (!entry.queued && !entry.in_progress) {
 	                    entry.queued = true;
@@ -32384,9 +32665,12 @@ window.addEventListener("load", startAutoRefresh);
 
 	                std::string writeErr;
 	                PlcWriteTiming timing;
-	                const bool ok = write_tag_by_name(
-	                    drivers, job.conn, job.name, job.value, tagTable, driverMutex, &writeErr, &timing, 0, job.authority
-	                );
+                RedundancyIoScope writeAuthority(job.authority, job.execution_generation);
+                const bool permitted = plc_io_authorized();
+                if (!permitted) writeErr = "Automation write denied: its active authority expired.";
+                const bool ok = permitted && write_tag_by_name(
+                    drivers, job.conn, job.name, job.value, tagTable, driverMutex, &writeErr, &timing, 0, job.authority
+                );
 	                const uint64_t totalExecutionMs = static_cast<uint64_t>(std::max<int64_t>(0,
 	                    std::chrono::duration_cast<std::chrono::milliseconds>(
 	                        std::chrono::steady_clock::now() - writeStarted
@@ -32415,7 +32699,8 @@ window.addEventListener("load", startAutoRefresh);
 	                    const auto revision = [](const std::optional<RedundancyIoScope::Ticket> &authority) {
 	                        return authority ? authority->revision : 0;
 	                    };
-	                    if (it->second.value != job.value || revision(it->second.authority) != revision(job.authority)) {
+	                    if (it->second.value != job.value || revision(it->second.authority) != revision(job.authority) ||
+                            it->second.execution_generation != job.execution_generation) {
 	                        if (!it->second.queued) {
 	                            it->second.queued = true;
 	                            logicAsyncWriteReady.push_back(key);
@@ -32559,17 +32844,22 @@ window.addEventListener("load", startAutoRefresh);
             }
 	            // Handle /reload requests (triggered by the HTTP thread) in the main thread.
 		            bool doReload = false;
+                    std::optional<RedundancyIoScope> reloadExecution;
 		            uint64_t requestedGen = 0;
 		            std::string requestedTargetConn;
                     bool recoverEthernetIpTransport = false;
 		            {
 		                std::lock_guard<std::mutex> lk(g_reloadMutex);
-		                if (g_reloadState.requested && !g_reloadState.in_progress) {
+		                if (g_reloadState.requested && !g_reloadState.in_progress && !controlExecutionGate.paused()) {
+                            reloadExecution.emplace();
+                            if (!reloadExecution->execution) { reloadExecution.reset(); }
+                            else {
 		                    g_reloadState.in_progress = true;
 		                    doReload = true;
 		                    requestedGen = g_reloadState.gen;
 		                    requestedTargetConn = g_reloadState.target_connection_id;
                             recoverEthernetIpTransport = g_reloadState.recover_ethernetip_transport;
+                            }
 		                }
 		            }
 
@@ -32904,6 +33194,8 @@ window.addEventListener("load", startAutoRefresh);
 	                }
 
 	                for (auto &j : local) {
+                        RedundancyIoScope publicationAuthority(j.authority, j.execution_generation);
+                        if (!plc_io_authorized()) continue;
 	                    bool pub = mqtt_publish_snapshot(
 	                        j.snap,
 	                        j.hadPrev ? &j.prev : nullptr

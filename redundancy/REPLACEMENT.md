@@ -372,15 +372,20 @@ replacement pauses rather than risking the remaining quorum.
 ### Witness replacement VM checks
 
 The tester confirmed on 2026-12-31 that shutting down LMDE3 left the two-peer
-installation working. The new replacement workflow still needs VM validation:
+installation working. Replacing LMDE3 with fresh LMDE1 subsequently completed
+after fix `ce75c43` corrected final verification of an omitted learner flag.
+The tester then confirmed a planned switchover, continued live tag updates,
+shared-login continuity and a successful disposable PLC test-tag write.
+Rebooting the new LMDE1 witness with both peers running also passed: the shared
+HMI stayed current and redundancy returned to healthy after witness recovery.
+Booting retired LMDE3 at its original, distinct address also passed: it did not
+regain membership or disrupt the healthy pair.
+The remaining VM acceptance coverage includes:
 
-- Replace the powered-off witness with a fresh installation, using a new address.
-  Confirm both peers continue serving live tags, then all three members become healthy.
-- Verify the shared login, PLC writes and a subsequent planned switchover.
+- Repeat shared-login, PLC write and planned-switchover checks after the additional
+  recovery scenarios below.
 - Reboot the replacement during joining and reopen progress; confirm it resumes
   without duplicate members. Repeat with a reused witness address.
 - Interrupt a peer during replacement. Confirm safe loss of authority when quorum
   cannot be met, and continued replacement by the confirmed active peer once both
   peers are available again.
-- With distinct addresses only, boot the retired witness and confirm it does not
-  regain membership or disrupt the pair. Do not reenroll the surviving peers.

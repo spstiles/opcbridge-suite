@@ -434,6 +434,7 @@ private:
     }
     static void ensureNoOtherOperation(const Json &records)
     {
+        if (controlPlanPending(records)) throw std::invalid_argument("Finish or cancel Flow and Automation installation before replacing a server.");
         for (const auto key : {planKey, "/opcbridge/lab/role/hmi-plan"}) {
             const auto plan = readWorkspacePlan(records.value(key, Json::object()));
             if (!plan.is_null() && (plan.value("phase", "") == "committed" || plan.value("phase", "") == "preparing"))
@@ -555,7 +556,7 @@ private:
         std::vector<std::string> compares{
             "mod(\"" + std::string(activeRoleKey) + "\") = \"" + std::to_string(proposal.at("authority_revision").get<std::int64_t>()) + "\"",
             "mod(\"" + std::string(replacementKey) + "\") = \"" + std::to_string(recordRevision(previousRecord)) + "\""};
-        for (const auto key : {planKey, "/opcbridge/lab/role/hmi-plan", handoffKey}) compares.push_back("mod(\"" + std::string(key) + "\") = \"" + std::to_string(recordRevision(records.value(key, Json::object()))) + "\"");
+        for (const auto key : {planKey, "/opcbridge/lab/role/hmi-plan", handoffKey, controlPlanKey}) compares.push_back("mod(\"" + std::string(key) + "\") = \"" + std::to_string(recordRevision(records.value(key, Json::object()))) + "\"");
         if (!etcd_.transaction(compares, {"put " + std::string(replacementKey) + " " + base64Encode(proposal.dump())}))
             throw std::runtime_error("The active role or configuration operation changed. Refresh replacement status.");
     }

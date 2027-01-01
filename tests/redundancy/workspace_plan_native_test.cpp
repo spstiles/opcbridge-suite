@@ -21,7 +21,7 @@ int main()
         };
         const auto saved = recordWorkspacePlan(intent, "peer1", activeKey, records, transaction);
         check(saved.at("phase") == "validated");
-        check(transactions == 1 && lastCompares.size() == 3 && lastWrites.size() == 1);
+        check(transactions == 1 && lastCompares.size() == 4 && lastWrites.size() == 1);
         check(lastCompares.front() == "mod(\"/opcbridge/lab/role/active\") = \"7\"");
         check(lastCompares.back() == "mod(\"/opcbridge/lab/role/replacement\") = \"0\"");
         records[planKey] = {{"value", base64Encode(base64Encode(saved.dump()))}, {"mod_revision", "8"}};
@@ -34,6 +34,10 @@ int main()
         rejected([&] { commitWorkspacePlan(intent, "peer1", activeKey, records, transaction); });
         check(transactions == 1);
         records.erase(replacementKey);
+        records[controlPlanKey] = {{"value", base64Encode(base64Encode(Json{{"phase", "prepared"}}.dump()))}, {"mod_revision", 13}};
+        rejected([&] { recordWorkspacePlan(intent, "peer1", activeKey, records, transaction); });
+        rejected([&] { commitWorkspacePlan(intent, "peer1", activeKey, records, transaction); });
+        records.erase(controlPlanKey);
         auto committed = commitWorkspacePlan(intent, "peer1", activeKey, records, transaction);
         check(committed.at("phase") == "committed");
         check(lastCompares.back() == "mod(\"/opcbridge/lab/role/replacement\") = \"0\"");

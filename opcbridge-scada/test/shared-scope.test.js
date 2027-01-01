@@ -26,7 +26,7 @@ test('shared address blocks standalone pages and APIs before handlers run, for r
   const from = server.indexOf('  const sharedEditAccess = editAccess(req);');
   const to = server.indexOf('  async function requireViewLogsPerm()', from);
   for (const pathname of ['/reports', '/reports/', '/api/reports/public', '/api/logger/config', '/api/reporter/reports',
-    '/api/historian/query', '/api/data-entry/save', '/api/flow/flows', '/api/alarms/alarm/api/status',
+    '/api/historian/query', '/api/data-entry/save', '/api/alarms/alarm/api/status',
     '/api/logs/query', '/api/hmi-audit/csv', '/api/backups', '/api/project/restore', '/api/scada/config',
     '/api/opcbridge/systemd', '/api/opcbridge/config/alarms', '/api/opcbridge/config/audio/upload', '/api/opcbridge/config/bundle']) {
     for (const method of ['GET', 'POST', 'DELETE']) {
@@ -47,7 +47,7 @@ test('shared policy retains health, tag demand/write, Workspace, HMI, user accou
     '/api/opcbridge/workspace/config', '/api/opcbridge/config/files', '/api/opcbridge/config/tags',
     '/api/opcbridge/config/opcua/browse', '/api/opcbridge/auth/users', '/api/hmi/api/files',
     '/api/users/identity-sync', '/api/redundancy/witness-replacement/execute']) assert.equal(policy.sharedApiAllowed(path), true, path);
-  assert.deepEqual([...policy.sharedTabs], ['overview', 'configure', 'workspace', 'users']);
+  assert.deepEqual([...policy.sharedTabs], ['overview', 'configure', 'workspace', 'users', 'flow', 'logic']);
 });
 
 test('generic config file paths cannot bypass the shared scope; tag and connection files remain accessible', async () => {
@@ -79,9 +79,9 @@ test('shared UI exposes only pair features; direct addresses retain their normal
   vm.runInContext(client.slice(from, client.indexOf('function canCreateReports()', from)), context);
   const entry = client.indexOf('function canAccessDataEntryTab()');
   vm.runInContext(client.slice(entry, client.indexOf('function canAdministerDataEntry()', entry)), context);
-  const standalone = ['AlarmsEvents', 'Logs', 'Logic', 'Flow', 'Logger', 'Historian', 'Reports', 'DataEntry'];
+  const standalone = ['AlarmsEvents', 'Logs', 'Logger', 'Historian', 'Reports', 'DataEntry'];
   for (const name of standalone) assert.equal(context[`canAccess${name}Tab`](), false, name);
-  for (const name of ['Configure', 'Workspace', 'Users']) assert.equal(context[`canAccess${name}Tab`](), true, name);
+  for (const name of ['Configure', 'Workspace', 'Users', 'Logic', 'Flow']) assert.equal(context[`canAccess${name}Tab`](), true, name);
   context.state.sharedView = false;
   for (const name of standalone) assert.equal(context[`canAccess${name}Tab`](), true, name);
 });
@@ -118,4 +118,15 @@ test('shared bootstrap keeps a custom HMI port without fetching node-local serve
   vm.runInContext(client.slice(from, client.indexOf('async function refreshUserAuthLine(', from)), context);
   await context.loadBootstrapConfig();
   assert.equal(els.topLinkHmi.href, 'http://192.168.217.140:3100/');
+});
+test('direct SCADA cannot change Automation through generic file routes once redundancy is enabled',async()=>{
+ let body;const results=[],forwarded=[];
+ const context=vm.createContext({...policy,URL,Buffer,path:require('node:path'),crypto:{randomUUID:()=> 'test'},ADMIN_TOKEN:'',WRITE_TOKEN:'',
+  editAccess:()=>({enabled:true,allowed:false,shared_address:'192.168.217.140'}),readBody:async()=>Buffer.from(JSON.stringify(body)),
+  sendJson:(_res,status)=>results.push(status),http:{request:options=>({on(){},end(){forwarded.push(options.path);}})}});
+ const from=server.indexOf('function isAllowedOpcbridgePath(');vm.runInContext(server.slice(from,server.indexOf('const server = http.createServer',from)),context);
+ for(const [route,value] of [['file',{path:'logic.json',content:'{}'}],['delete',{path:'logic.json'}],['rename',{from:'logic.json',to:'old.json'}]]){
+  body=value;await context.proxy({url:'/api/opcbridge/config/'+route,method:'POST',headers:{}},{},{scheme:'http',host:'localhost',port:8080},'opcbridge');
+ }
+ assert.deepEqual(results,[403,403,403]);assert.equal(forwarded.length,0);
 });

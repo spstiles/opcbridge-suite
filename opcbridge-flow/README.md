@@ -76,3 +76,16 @@ interval. This lets long-interval inputs initialize after a wake without emittin
 null or bad value. Ordinary errors, older cores without lifecycle metadata, and
 mismatched tags keep their existing polling behavior. Verified inputs continue to
 use their configured freshness deadline instead of this cached-read retry.
+
+## Redundancy development
+
+The runtime now checks the installed redundancy role grant before executing
+inputs and outputs, including direct MQTT publications and email recipients.
+Queued and delayed events retain the authority revision that admitted them;
+they cannot replay under a newer grant. Standalone behavior is preserved.
+`/health` exposes `execution.authorized`.
+
+This is an execution-fencing foundation. Flow drafts/deployments and runtime
+state are not yet merged or synchronized between peers, and timed actions do
+not yet have takeover continuity. The shared-IP Flow tab remains unavailable.
+See [the execution development notes](../redundancy/EXECUTION.md).

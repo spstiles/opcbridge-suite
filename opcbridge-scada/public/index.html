@@ -254,6 +254,7 @@
             <button type="button" class="btn" id="configureRedundancyPairing">Show this server’s pairing code</button>
             <button type="button" class="btn primary" id="configureWorkspaceSetup" hidden>Set up redundant Workspace</button>
             <button type="button" class="btn" id="configureHmiSetup" hidden>Set up redundant HMI screens</button>
+            <button type="button" class="btn" id="configureControlSetup" hidden>Set up Flows and Automation</button>
             <button type="button" class="btn" id="configureWorkspaceImport" hidden>Preview connection import</button>
             <button type="button" class="btn" id="configureReplaceServer" hidden>Replace failed server</button>
             <button type="button" class="btn" id="configureReplaceWitness" hidden>Replace witness</button>
@@ -322,10 +323,11 @@
                 <p id="redundancyActivationResult" role="status" aria-live="polite" hidden></p>
               </fieldset>
               <div id="redundancyNextSteps" hidden>
-                <p><strong>Next: combine your Workspace and HMI configurations.</strong></p>
+                <p><strong>Next: combine your Workspace, HMI, Flows and Automation configurations.</strong></p>
                 <p>Continue using SCADA at <a id="redundancySharedScadaLink" target="_blank" rel="noopener"></a>.</p>
                 <button type="button" class="btn primary" id="configureWorkspaceSetupNext">Set up redundant Workspace</button>
                 <button type="button" class="btn" id="configureHmiSetupNext">Set up redundant HMI screens</button>
+                <button type="button" class="btn" id="configureControlSetupNext" hidden>Set up Flows and Automation</button>
                 <p class="hint">Continue at the shared address using your selected user accounts. Sign in there if prompted.</p>
               </div>
             </fieldset>
@@ -3198,6 +3200,7 @@
   <script src="logger-columns.js"></script>
   <script src="viewer-demand.js"></script>
   <script src="tag-validation.js"></script>
+  <script src="redundancy-control-setup.js?v=control-setup"></script>
   <script src="app.js?v=0.2.62-workspace-import-step-order"></script>
   <script src="backup-library-ui.js"></script>
 </body>

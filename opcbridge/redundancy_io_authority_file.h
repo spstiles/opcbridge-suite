@@ -9,6 +9,9 @@
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <atomic>
+#include <utility>
+#include <cerrno>
 
 // The lab role process publishes a short, root-owned grant on this host.
 // Only the absolute boot-time deadline can authorize dispatch.
@@ -16,13 +19,25 @@ class RedundancyIoAuthorityFile {
 public:
     using Ticket = RedundancyIoAuthority::Ticket;
 
-    explicit RedundancyIoAuthorityFile(const char *path) : path_(path ? path : "")
+    explicit RedundancyIoAuthorityFile(const char *path, bool detectInstalledRole = false,
+                                      std::string roleConfig = "/etc/opcbridge-quorum/role.env")
+        : path_(path && *path ? path : (detectInstalledRole ? "/run/opcbridge-io-grant" : "")),
+          explicitPath_(path && *path), detectInstalledRole_(detectInstalledRole), roleConfig_(std::move(roleConfig))
     {
         std::ifstream bootId("/proc/sys/kernel/random/boot_id");
         bootId >> bootId_;
     }
 
-    bool enabled() const { return !path_.empty(); }
+    bool enabled() const {
+        if (explicitPath_ || required_.load(std::memory_order_relaxed)) return true;
+        if (!detectInstalledRole_) return false;
+        struct stat info{};
+        // Once configured, disappearance or unreadable settings must never
+        // silently turn a running redundant service into standalone execution.
+        if (lstat(roleConfig_.c_str(), &info) == 0 || errno != ENOENT)
+            required_.store(true, std::memory_order_relaxed);
+        return required_.load(std::memory_order_relaxed);
+    }
 
     std::optional<Ticket> admit()
     {
@@ -85,6 +100,9 @@ private:
     }
 
     const std::string path_;
+    const bool explicitPath_, detectInstalledRole_;
+    const std::string roleConfig_;
+    mutable std::atomic<bool> required_{false};
     std::string bootId_;
     std::mutex refreshMutex_;
     std::uint64_t nextRefresh_ = 0;

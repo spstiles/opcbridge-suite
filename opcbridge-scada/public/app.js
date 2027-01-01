@@ -1638,11 +1638,11 @@ function canAccessMqttTab() {
 }
 
 function canAccessLogicTab() {
-  return !state.sharedView && hasPerm('opcbridge.edit_config');
+  return hasPerm('opcbridge.edit_config') && state.redundancyEditAccess?.allowed !== false && (!state.sharedView || hasPerm('suite.manage_server'));
 }
 
 function canAccessFlowTab() {
-  return !state.sharedView && hasPerm('suite.manage_server');
+  return hasPerm('suite.manage_server') && state.redundancyEditAccess?.allowed !== false && (!state.sharedView || hasPerm('opcbridge.edit_config'));
 }
 
 function canAccessLoggerTab() {
@@ -5391,11 +5391,44 @@ function renderFlowEditor() {
   renderFlowCanvas(); renderFlowInspector();
 }
 
+async function loadSharedControlCatalog() {
+  const response = await apiGet('/api/redundancy/control-preview', { timeoutMs: 45000 });
+  if (response.plan && !['completed', 'cancelled'].includes(response.plan.phase)) throw new Error('Finish the pending control operation in Configure Redundancy before editing.');
+  const first = response.catalogs?.peer1, second = response.catalogs?.peer2;
+  if (!first?.revision || first.revision !== second?.revision) throw new Error('Merge Flows and Automation in Configure Redundancy before editing them through the shared IP.');
+  return { configuration: first.configuration, revisions: {peer1: first.revision, peer2: second.revision} };
+}
+
+async function saveSharedControlEdit(component, change) {
+  if (state.controlEditInProgress) throw new Error('A control save is already running.');
+  const key = component === 'flow' ? 'flowControlRevisions' : 'logicControlRevisions';
+  if (!state[key]) throw new Error('Reload this editor before saving to both servers.');
+  state.controlEditInProgress = true;
+  try {
+    const plan = await window.RedundantControlSetup.edit({apiGet, apiPostJson}, {
+      ...JSON.parse(JSON.stringify(change)), component, expected_revisions: {...state[key]}
+    });
+    state[key] = {peer1: plan.candidate_revision, peer2: plan.candidate_revision};
+    return {ok: true};
+  } finally { state.controlEditInProgress = false; }
+}
+
+async function saveFlowChange(action, definitionOrId) {
+  if (state.sharedView) return saveSharedControlEdit('flow', action === 'save_draft' ? {action, definition: definitionOrId} : {action, id: definitionOrId});
+  const route = action === 'save_draft' ? '/api/flow/flows' : `/api/flow/flows/${encodeURIComponent(definitionOrId)}/${action}`;
+  return apiPostJson(route, action === 'save_draft' ? definitionOrId : {});
+}
+
 async function refreshFlowTab({ preserveDraft = false } = {}) {
   try {
     await loadConnectionsList();
     await loadWorkspaceConnectionObjects();
     const response = await apiGet('/api/flow/flows', { timeoutMs: 15000 });
+    if (state.sharedView && !(preserveDraft && flowCurrentDraft())) {
+      const shared = await loadSharedControlCatalog();
+      state.flowControlRevisions = shared.revisions;
+      response.drafts = shared.configuration.drafts; response.deployed = shared.configuration.deployed;
+    }
     // Periodic refreshes are for runtime values only. Replacing a clean draft
     // still destroys focused controls (and closes an open select menu), so the
     // canvas/editor must remain intact for the entire background refresh.
@@ -5422,7 +5455,7 @@ async function saveFlowDraft() {
   const draft = flowCurrentDraft(); if (!draft) return;
   draft.name = String(els.flowName?.value || '').trim(); draft.mode = els.flowMode?.value || 'monitor'; draft.enabled = Boolean(els.flowEnabled?.checked);
   flowSetStatus('Saving draft…');
-  const response = await apiPostJson('/api/flow/flows', draft);
+  const response = await saveFlowChange('save_draft', draft);
   if (!response?.ok) throw new Error(response?.error || 'Save failed');
   state.flowDirty = false; flowSetStatus('Draft saved. The deployed flow has not changed.');
   await refreshFlowTab();
@@ -5442,7 +5475,7 @@ async function deployFlowDraft() {
   }
   await saveFlowDraft();
   flowSetStatus(draft.mode === 'active' ? 'Validating and enabling active outputs…' : 'Validating and deploying in monitor mode…');
-  const response = await apiPostJson(`/api/flow/flows/${encodeURIComponent(draft.id)}/deploy`, {});
+  const response = await saveFlowChange('deploy', draft.id);
   if (!response?.ok) throw new Error(response?.error || 'Deploy failed');
   flowSetStatus(draft.mode === 'active'
     ? 'Flow deployed active. Outputs are enabled; deployment itself emitted no data.'
@@ -5454,11 +5487,11 @@ async function revertFlowToDeployed() {
   const draft = flowCurrentDraft(); if (!draft) return;
   const deployed = state.flowDeployed.find((flow) => String(flow.id) === String(draft.id));
   if (!deployed) { flowSetStatus('This flow has no deployed version to restore.', true); return; }
-  if (!window.confirm(`Revert “${draft.name || 'this flow'}” to its currently deployed version?\n\nAll draft changes made since the last deployment will be discarded. The running flow will not be interrupted.`)) return;
+  if (!window.confirm(`Revert “${draft.name || 'this flow'}” to its currently deployed version?\n\nAll draft changes made since the last deployment will be discarded. The deployed definition will not change.`)) return;
   const restored = JSON.parse(JSON.stringify(deployed));
   delete restored.deployed_ms;
   flowSetStatus('Restoring draft from the deployed flow…');
-  const response = await apiPostJson('/api/flow/flows', restored);
+  const response = await saveFlowChange('save_draft', restored);
   if (!response?.ok) throw new Error(response?.error || 'Revert failed');
   const index = state.flowDrafts.findIndex((flow) => String(flow.id) === String(restored.id));
   if (index >= 0) state.flowDrafts[index] = restored;
@@ -5540,8 +5573,8 @@ function wireFlowTabUi() {
   els.flowSaveBtn?.addEventListener('click', () => saveFlowDraft().catch((err) => flowSetStatus(err.message || err, true)));
   els.flowRevertBtn?.addEventListener('click', () => revertFlowToDeployed().catch((err) => flowSetStatus(err.message || err, true)));
   els.flowDeployBtn?.addEventListener('click', () => deployFlowDraft().catch((err) => flowSetStatus(err.message || err, true)));
-  els.flowDisableBtn?.addEventListener('click', async () => { try { const draft = flowCurrentDraft(); if (!draft) return; await apiPostJson(`/api/flow/flows/${encodeURIComponent(draft.id)}/disable`, {}); flowSetStatus('Deployed flow stopped.'); await refreshFlowTab(); } catch (err) { flowSetStatus(err.message || err, true); } });
-  els.flowDeleteBtn?.addEventListener('click', async () => { try { const draft = flowCurrentDraft(); if (!draft || !confirm(`Delete draft '${draft.name}'?`)) return; await apiPostJson(`/api/flow/flows/${encodeURIComponent(draft.id)}/delete`, {}); state.flowDirty = false; state.flowSelectedId = ''; await refreshFlowTab(); } catch (err) { flowSetStatus(err.message || err, true); } });
+  els.flowDisableBtn?.addEventListener('click', async () => { try { const draft = flowCurrentDraft(); if (!draft) return; await saveFlowChange('disable', draft.id); flowSetStatus('Deployed flow stopped.'); await refreshFlowTab(); } catch (err) { flowSetStatus(err.message || err, true); } });
+  els.flowDeleteBtn?.addEventListener('click', async () => { try { const draft = flowCurrentDraft(); if (!draft || !confirm(`Delete draft '${draft.name}'?`)) return; await saveFlowChange('delete', draft.id); state.flowDirty = false; state.flowSelectedId = ''; await refreshFlowTab(); } catch (err) { flowSetStatus(err.message || err, true); } });
   els.flowDeleteNodeBtn?.addEventListener('click', deleteSelectedFlowObject);
   els.flowSelectAllBtn?.addEventListener('click', () => {
     const draft = flowCurrentDraft(); if (!draft) return;
@@ -6216,6 +6249,7 @@ function setLogicStatus(msg) {
 function normalizeLogicScript(script = {}) {
   const id = String(script.id || '').trim();
   return {
+    ...script,
     type: 'script',
     id,
     name: String(script.name || id || '').trim(),
@@ -6229,6 +6263,7 @@ function normalizeLogicScript(script = {}) {
 function normalizeLogicBlock(block = {}) {
   const id = String(block.id || '').trim();
   return {
+    ...block,
     type: 'block',
     id,
     name: String(block.name || id || '').trim(),
@@ -6247,7 +6282,7 @@ function normalizeLogicConfig(cfg = {}) {
   const blocks = (Array.isArray(cfg.blocks) ? cfg.blocks : [])
     .map(normalizeLogicBlock)
     .filter((b) => b.id);
-  return { version: 2, scripts, blocks };
+  return { ...cfg, version: 2, scripts, blocks };
 }
 
 function currentLogicScript() {
@@ -6575,10 +6610,16 @@ async function refreshLogicValidationStatus(forceScriptId = '') {
 async function refreshLogicTab() {
   setLogicStatus('Loading...');
   try {
-    const raw = await apiGetText(`/api/opcbridge/config/file?path=${encodeURIComponent(LOGIC_CONFIG_PATH)}`);
-    const parsed = JSON.parse(raw || '{}');
+    let parsed;
+    if (state.sharedView) {
+      const shared = await loadSharedControlCatalog(); state.logicControlRevisions = shared.revisions; parsed = shared.configuration.automation;
+    } else {
+      const raw = await apiGetText(`/api/opcbridge/config/file?path=${encodeURIComponent(LOGIC_CONFIG_PATH)}`);
+      parsed = JSON.parse(raw || '{}');
+    }
     state.logicConfig = normalizeLogicConfig(parsed);
   } catch (err) {
+    if (state.sharedView) { state.logicControlRevisions = null; setLogicStatus(`Load failed: ${err.message || err}`); return; }
     state.logicConfig = normalizeLogicConfig({ scripts: [], blocks: [] });
     const msg = String(err?.message || err || '');
     if (msg && !msg.includes('404') && !msg.includes('Invalid or unsupported config path')) {
@@ -6668,13 +6709,13 @@ async function saveLogicTab() {
     ids.add(script.id);
   }
   setLogicStatus('Saving...');
-  await apiPostJson('/api/opcbridge/config/file', {
-    path: LOGIC_CONFIG_PATH,
-    content: prettyJson(state.logicConfig)
+  if (state.sharedView) await saveSharedControlEdit('automation', {action: 'save', definition: state.logicConfig});
+  else await apiPostJson('/api/opcbridge/config/file', {
+    path: LOGIC_CONFIG_PATH, content: prettyJson(state.logicConfig)
   });
   renderLogicTree();
   renderLogicEditor();
-  setLogicStatus('Saved');
+  setLogicStatus(state.sharedView ? 'Saved and verified on both servers.' : 'Saved');
 }
 
 function updateLogicEditorCursor() {
@@ -29151,12 +29192,13 @@ async function continueRedundantWorkspaceSetup() {
 async function resumeRedundantWorkspaceSetup(address) {
   const url = new URL(window.location.href);
   const setup = url.searchParams.get('setup');
-  if (url.hostname !== address || !['redundant-workspace', 'redundant-hmi'].includes(setup)) return;
+  if (url.hostname !== address || !['redundant-workspace', 'redundant-hmi', 'redundant-control'].includes(setup)) return;
   // Consume the navigation intent before opening so repeated status refreshes cannot duplicate the modal.
   url.searchParams.delete('setup');
   window.history.replaceState(null, '', url.href);
   setTab('configure');
-  if (setup === 'redundant-hmi') await openRedundantHmiSetup();
+  if (setup === 'redundant-control') await openRedundantControlSetup();
+  else if (setup === 'redundant-hmi') await openRedundantHmiSetup();
   else await openRedundantWorkspaceSetup();
 }
 
@@ -29224,6 +29266,14 @@ async function refreshRedundancyStatus() {
       const button = document.getElementById(id);
       if (button) {
         button.hidden = !configured || !canEditConfig() || !hasPerm('hmi.edit_screens');
+        button.disabled = !accountAccessReady;
+        button.title = accountAccessReason;
+      }
+    }
+    for (const id of ['configureControlSetup', 'configureControlSetupNext']) {
+      const button = document.getElementById(id);
+      if (button) {
+        button.hidden = !configured || !canEditConfig() || !hasPerm('suite.manage_server');
         button.disabled = !accountAccessReady;
         button.title = accountAccessReason;
       }
@@ -31578,6 +31628,26 @@ function redundantHmiDraft(catalog) {
   return { peers, files: [...files.values()].sort((a, b) => a.path.localeCompare(b.path, undefined, { numeric: true })) };
 }
 
+async function openRedundantControlSetup() {
+  if (!canEditConfig() || !hasPerm('suite.manage_server')) return;
+  await window.RedundantControlSetup.open({ apiGet, apiPostJson,
+    onComplete: () => { void refreshRedundancyStatus(); }
+  });
+}
+
+async function continueRedundantControlSetup() {
+  try {
+    const response = await apiGet('/api/redundancy/status');
+    if (!response.shared_address || !response.status?.quorum_ok || !response.status.active_node) throw new Error('Wait for a confirmed active server before setting up Flows and Automation.');
+    if (window.location.hostname !== response.shared_address) {
+      const url = new URL(sharedScadaUrl(response.shared_address));
+      url.searchParams.set('tab', 'configure'); url.searchParams.set('setup', 'redundant-control');
+      window.location.assign(url.href); return;
+    }
+    await openRedundantControlSetup();
+  } catch (error) { els.configureRedundancyStatus.textContent = error.message; }
+}
+
 async function continueRedundantHmiSetup() {
   try {
     const response = await apiGet('/api/redundancy/status');
@@ -32655,3 +32725,5 @@ document.getElementById('workspaceValidateTagsBtn')?.addEventListener('click', a
     controls(false);
   }catch(error){q('[data-status]').textContent=`Could not load tags: ${error.message}`;}
 });
+
+for (const id of ['configureControlSetup', 'configureControlSetupNext']) document.getElementById(id)?.addEventListener('click', continueRedundantControlSetup);

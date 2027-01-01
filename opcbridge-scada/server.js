@@ -3654,6 +3654,13 @@ async function proxy(req, res, target, prefixName) {
           /^(?:connections|tags)\//.test(path.posix.normalize(String(value || '').replace(/\\/g, '/'))));
       } catch { workspaceMutation = true; }
     }
+    if (access.enabled && ['/config/file', '/config/delete', '/config/rename'].includes(upstreamPathname)) {
+      let paths = [];
+      try { const body = JSON.parse(bodyBuf?.toString('utf8') || '{}'); paths = [body.path, body.from, body.to, body.source, body.destination].map(value => path.posix.normalize(String(value || '').replace(/\\/g, '/'))); } catch {}
+      if (paths.includes('logic.json')) {
+        sendJson(res, 403, { ok: false, error: 'Edit redundant Automation through its shared-IP editor.' }); return;
+      }
+    }
     if (!access.allowed && workspaceMutation) { sendJson(res, 403, editError(access)); return; }
   }
 
@@ -4097,6 +4104,35 @@ const server = http.createServer(async (req, res) => {
     upstream.on('timeout', () => upstream.destroy(new Error('upstream timeout')));
     upstream.on('error', (err) => sendJson(res, 502, { ok: false, error: String(err.message || err) }));
     upstream.end();
+    return;
+  }
+
+  if (['GET', 'POST'].includes(req.method) && ['/api/redundancy/control-preview', '/api/redundancy/control-apply'].includes(url.pathname)) {
+    try {
+      const applying = url.pathname.endsWith('/control-apply');
+      if (applying && !isSharedAccess(sharedEditAccess)) {
+        sendJson(res, 403, { error: 'Open SCADA at the shared IP to install redundant Flows and Automation.' }); return;
+      }
+      const auth = await fetchOpcbridgeAuthStatus(req, cfg);
+      if (!authStatusHasPerm(auth, 'opcbridge.edit_config') || !authStatusHasPerm(auth, 'suite.manage_server')) {
+        sendJson(res, 403, { error: 'Configuration editing and server management permissions are required.' }); return;
+      }
+      const cookie = String(req.headers.cookie || '').split(';').map(value => value.trim())
+        .find(value => /^OPCBRIDGE_ADMIN_TOKEN=r1-[0-9a-f]{64}$/.test(value));
+      if (!cookie) { sendJson(res, 403, { error: 'Sign in through the shared IP before setting up redundant Flows and Automation.' }); return; }
+      let body = null;
+      if (req.method === 'POST') {
+        if (String(req.headers['content-type'] || '').split(';')[0].trim() !== 'application/json') {
+          sendJson(res, 415, { error: 'Flow and Automation setup requires JSON.' }); return;
+        }
+        try { body = JSON.parse((await readBody(req, 2 * 1024 * 1024)).toString('utf8')); }
+        catch (error) { sendJson(res, 400, { error: 'Invalid Flow and Automation selection.' }); return; }
+        if (applying && ['begin', 'edit'].includes(body.action)) body.operation_id = crypto.randomUUID();
+      }
+      const result = await remoteUserDirectoryJson({ origin: 'http://127.0.0.1:2382', prefix: '' }, req.method,
+        applying ? '/control-merge-apply' : '/control-merge-preview', body, cookie, {}, applying ? 600000 : 60000);
+      sendJson(res, result.status || 502, result.json || { error: result.error || 'Flow and Automation setup service unavailable.' });
+    } catch (error) { sendJson(res, 502, { error: error.message }); }
     return;
   }
 
@@ -4566,7 +4602,7 @@ const server = http.createServer(async (req, res) => {
       isSharedAccess(sharedEditAccess) ? null : reporterApiRequest('GET', '/health', null, 3000),
       isSharedAccess(sharedEditAccess) ? null : historianApiRequest('GET', '/health', null, 3000),
       configuredServiceJsonRequest(cfg.hmi, '/api/version'),
-      isSharedAccess(sharedEditAccess) ? null : flowApiRequest('GET', '/health', null, 3000)
+      flowApiRequest('GET', '/health', null, 3000)
     ]);
     const component = (id, name, response, versionKeys = ['component_version', 'version']) => {
       const body = response?.json || {};
@@ -4602,7 +4638,7 @@ const server = http.createServer(async (req, res) => {
       { id: 'report', name: 'Report', version: readInstalledVersion(path.join(SUITE_PREFIX, 'report', 'VERSION')),
         suite_version: SUITE_VERSION, status: fs.existsSync(path.join(SUITE_PREFIX, 'report', 'opcbridge-report')) ? 'installed' : 'unavailable' }
     ];
-    sendJson(res, 200, { ok: true, suite_version: SUITE_VERSION, components: isSharedAccess(sharedEditAccess) ? components.filter(item => ['opcbridge', 'scada', 'hmi'].includes(item.id)) : components });
+    sendJson(res, 200, { ok: true, suite_version: SUITE_VERSION, components: isSharedAccess(sharedEditAccess) ? components.filter(item => ['opcbridge', 'scada', 'hmi', 'flow'].includes(item.id)) : components });
     return;
   }
 
@@ -4623,6 +4659,11 @@ const server = http.createServer(async (req, res) => {
     if (!['GET', 'POST', 'DELETE'].includes(method)) {
       sendJson(res, 405, { ok: false, error: 'Method not allowed' });
       return;
+    }
+    const inject = /^\/flows\/[A-Za-z0-9_-]+\/inject\/[A-Za-z0-9_-]+$/.test(upstreamPath);
+    if (!['GET', 'HEAD'].includes(method) && !inject && sharedEditAccess.enabled) {
+      if (!sharedEditAccess.allowed) { sendJson(res, 403, editError(sharedEditAccess)); return; }
+      sendJson(res, 409, { ok: false, error: 'Save redundant Flow changes through the coordinated control editor.' }); return;
     }
     const result = await flowApiRequest(method, upstreamPath, body, 15000);
     sendJson(res, result.ok ? 200 : (result.status >= 400 && result.status < 500 ? result.status : 502),

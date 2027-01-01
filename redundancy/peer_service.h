@@ -4,6 +4,12 @@
 #include "switchover.h"
 #include "hmi_sync.h"
 #include "replacement_hmi.h"
+#include "control_config.h"
+#include "control_references.h"
+#include "control_edit.h"
+#include "control_quorum.h"
+#include "control_runtime_protocol.h"
+#include "control_participant.h"
 #include <atomic>
 
 namespace opcbridge::redundancy {
@@ -50,6 +56,7 @@ public:
     void setRoleStatusPath(const fs::path &path) { roleStatusPath_ = path; }
     void setPeerPort(int port) { if (port < 1 || port > 65535) throw std::invalid_argument("Invalid peer port."); peerPort_ = port; }
     void setScadaPort(int port) { if (port < 1 || port > 65535) throw std::invalid_argument("Invalid SCADA port."); scadaPort_ = port; }
+    void setFlowPort(int port) { if (port < 1 || port > 65535) throw std::invalid_argument("Invalid Flow port."); flowPort_ = port; }
     void listen()
     {
         if (!remote_ || !local_) throw std::runtime_error("Peer service is not bound.");
@@ -322,6 +329,7 @@ private:
         auto active = role.owner;
         const auto records = etcd_.records();
         if (replacementPending(records)) return {{"ready", false}, {"reason", "A server replacement is in progress."}, {"active_node", role.owner}, {"revision", role.revision}};
+        if (controlPlanPending(records)) return {{"ready", false}, {"reason", "Flow and Automation installation is in progress."}, {"active_node", role.owner}, {"revision", role.revision}};
         if (active.empty() && allowVacant) {
             const auto handoff = parseHandoff(records.contains(handoffKey) ? base64Decode(records.at(handoffKey).at("value")) : "");
             if (handoff) active = handoff.target == "peer1" ? "peer2" : "peer1";
@@ -394,6 +402,7 @@ private:
             "version(\"" + std::string(handoffKey) + "\") = \"0\"",
             "mod(\"" + std::string(switchResultKey) + "\") = \"" + std::to_string(recordRevision(previous)) + "\""};
         compares.push_back("mod(\"" + std::string(replacementKey) + "\") = \"" + std::to_string(recordRevision(records.value(replacementKey, Json::object()))) + "\"");
+        compares.push_back("mod(\"" + std::string(controlPlanKey) + "\") = \"" + std::to_string(recordRevision(records.value(controlPlanKey, Json::object()))) + "\"");
         std::vector<std::string> writes{"put " + std::string(switchResultKey) + " " + base64Encode(result.dump())};
         std::string lease;
         if (ready) {
@@ -433,9 +442,11 @@ private:
         const auto rows = etcd_.records();
         if (currentRole(etcd_) != role || role.owner != member_) throw std::runtime_error("The active server changed. Reopen HMI setup.");
         if (replacementPending(rows)) throw std::runtime_error("Finish or cancel the server replacement before changing the HMI collection.");
+        if (controlPlanPending(rows)) throw std::runtime_error("Finish or cancel Flow and Automation installation before changing the HMI collection.");
         const auto previous = rows.value(hmiPlanKey, Json::object());
         if (!etcd_.transaction({"mod(\"" + std::string(activeRoleKey) + "\") = \"" + std::to_string(role.revision) + "\"",
                 "mod(\"" + std::string(hmiPlanKey) + "\") = \"" + std::to_string(recordRevision(previous)) + "\"",
+                "mod(\"" + std::string(controlPlanKey) + "\") = \"" + std::to_string(recordRevision(rows.value(controlPlanKey, Json::object()))) + "\"",
                 "mod(\"" + std::string(replacementKey) + "\") = \"" + std::to_string(recordRevision(rows.value(replacementKey, Json::object()))) + "\""},
                 {"put " + std::string(hmiPlanKey) + " " + base64Encode(next.dump())}))
             throw std::runtime_error("The HMI setup or active server changed. Reopen setup.");
@@ -469,6 +480,147 @@ private:
             {{"Cookie", cookie}}, 50, 56 * 1024 * 1024);
         if (result.status == 409) checkHmiRetry(result.body);
         return requireSuccess(result);
+    }
+    Json localControlCatalog(const std::string &cookie) const
+    {
+        const auto automation = requireSuccess(loopbackRequest(corePort_, "GET", "/redundancy/automation-config", nullptr, {{"Cookie", cookie}}, 10));
+        const auto flows = requireSuccess(loopbackRequest(flowPort_, "GET", "/configuration", nullptr, {}, 10));
+        return controlCatalog({{"automation", automation.at("automation")}, {"drafts", flows.at("drafts")}, {"deployed", flows.at("deployed")}});
+    }
+    void controlRuntimeAuthorization(const httplib::Request &request, httplib::Response &response) const
+    {
+        authorizeWorkspace(request); authorizeWorkspace(request, "suite.manage_server");
+        const auto role = currentRole(etcd_);
+        const auto body = Json::parse(request.body);
+        const auto plan = readControlPlan(etcd_.records());
+        const auto proof = controlRuntimeProof(plan, member_, {{"member", role.owner}, {"revision", role.revision}}, body);
+        const auto action = proof.at("action").get<std::string>();
+        if (plan.contains("workspace_revision") && action != "status" && action != "cancel") {
+            const auto workspace = localWorkspaceStatus();
+            const bool preparing = plan.at("phase") == "preparing" || plan.at("phase") == "prepared";
+            if (workspace.at("digest") != plan.at("workspace_revision"))
+                throw std::runtime_error(preparing ? "The applied Workspace changed. Cancel this preparation and review control setup again." :
+                    "The applied Workspace changed during installation. Restore the reviewed Workspace before resuming this operation.");
+            if (preparing && !workspace.value("ready_for_takeover", false))
+                throw std::runtime_error("A Workspace reload is pending. Wait for it to finish, then retry control setup.");
+        }
+        if (currentRole(etcd_) != role) throw std::runtime_error("The active control authority changed.");
+        jsonReply(response, proof);
+    }
+    Json controlParticipant(const std::string &action, const Json &body, const std::string &cookie, const ActiveRole &role)
+    {
+        std::unique_lock<std::mutex> participantLock(controlParticipantMutex_, std::try_to_lock);
+        if (!participantLock.owns_lock()) throw ServiceError(409, "A local control installation step is already running. Retry after it finishes.");
+        const auto plan = readControlPlan(etcd_.records());
+        if (plan.is_null() || body.at("operation_id") != plan.at("operation_id") || body.at("revision") != plan.at("candidate_revision") ||
+            body.at("configuration") != plan.at("candidate") || body.at("expected_revision") != plan.at("expected_revisions").at(member_))
+            throw std::runtime_error("The control installation collection changed.");
+        const auto runtime = [&, plan, role](const std::string &component, const std::string &step) {
+            Json payload{{"operation_id", plan.at("operation_id")}, {"candidate_revision", plan.at("candidate_revision")}, {"member", member_},
+                {"component", component}, {"action", step}, {"authority", {{"member", role.owner}, {"revision", role.revision}}}};
+            const auto result = requireSuccess(loopbackRequest(corePort_, "POST", "/redundancy/control-runtime", payload, {{"Cookie", cookie}}, 180));
+            if (result.value("protocol", 0) != 1 || result.at("operation_id") != plan.at("operation_id"))
+                throw std::runtime_error("Update the local control runtimes before installing redundant definitions.");
+            return result;
+        };
+        const auto authorize = [&, plan, role](const std::string &operation, const std::string &revision, const std::string &step) {
+            const auto records = etcd_.records(); const auto current = readControlPlan(records);
+            if (current.is_null() || operation != plan.at("operation_id") || revision != plan.at("candidate_revision") ||
+                current.at("operation_id") != operation || current.at("candidate_revision") != revision ||
+                !ownsRevision(records.value(activeRoleKey, Json::object()), role.owner, role.revision)) return false;
+            const auto phase = current.at("phase").get<std::string>();
+            if ((phase == "preparing" || phase == "prepared") && current.at("authority") != Json{{"member", role.owner}, {"revision", role.revision}}) return false;
+            if (step == "prepare") return phase == "preparing";
+            if (step == "pause") return phase == "prepared";
+            if (step == "install") return phase == "committed" || phase == "applied";
+            if (step == "release") return phase == "applied" || phase == "completed";
+            return step == "cancel" && (phase == "cancelling" || phase == "cancelled");
+        };
+        auto hooks = controlParticipantHooks(plan, [&] { return localControlCatalog(cookie); }, runtime, authorize);
+        ControlInstallStore store(directory_ / "control-install", std::move(hooks));
+        const auto operation = plan.at("operation_id").get<std::string>();
+        if (action == "prepare") return store.prepare(operation, body.at("expected_revision"), plan.at("candidate"));
+        if (action == "pause") return store.pause(operation);
+        if (action == "install") return store.install(operation);
+        if (action == "release") return store.release(operation);
+        if (action == "cancel") return store.cancel(operation, body);
+        throw std::invalid_argument("Unknown control installation step.");
+    }
+    void controlMergeApply(bool remote, const httplib::Request &request, httplib::Response &response)
+    {
+        authorizeWorkspace(request); authorizeWorkspace(request, "suite.manage_server");
+        const auto role = currentRole(etcd_); const auto cookie = request.get_header_value("Cookie");
+        if ((remote && role.owner != other_) || (!remote && role.owner != member_)) throw std::runtime_error("Use the confirmed active server at the shared IP for control installation.");
+        if (remote) {
+            if (request.method != "POST" || request.path != "/control-merge-step") throw std::runtime_error("Unsupported remote control installation request.");
+            const auto body = Json::parse(request.body);
+            jsonReply(response, controlParticipant(body.at("action"), body, cookie, role)); return;
+        }
+        if (request.path != "/control-merge-apply") throw std::runtime_error("Unsupported control installation request.");
+        if (request.method == "GET") { jsonReply(response, {{"ok", true}, {"plan", readControlPlan(etcd_.records())}}); return; }
+        std::unique_lock<std::mutex> lock(controlApplyMutex_, std::try_to_lock);
+        if (!lock.owns_lock()) throw ServiceError(409, "A control installation step is already running. Retry after it finishes.");
+        const auto participant = [&](const std::string &member, const std::string &action, const Json &payload) {
+            if (member == member_) return controlParticipant(action, payload, cookie, role);
+            auto body = payload; body["action"] = action;
+            return requireSuccess(peer("POST", "/control-merge-step", body, {{"Cookie", cookie}}, 240));
+        };
+        ControlApplyCoordinator coordinator(nativeControlApplyHooks(etcd_, member_, participant));
+        const auto body = Json::parse(request.body); const auto action = body.at("action").get<std::string>();
+        Json plan;
+        if (action == "begin" || action == "edit") {
+            Json catalogs{{member_, localControlCatalog(cookie)}, {other_, requireSuccess(peer("GET", "/control-merge-catalog", nullptr, {{"Cookie", cookie}}, 25))}};
+            const auto selection = body.at(action == "edit" ? "change" : "selection");
+            auto prepared = action == "edit" ? prepareControlEdit(catalogs, selection, wallTimeMillis()) : prepareMappedControlCollection(catalogs, selection);
+            const auto ownWorkspace = localWorkspaceStatus(), remoteWorkspace = requireSuccess(peer("GET", "/control-workspace-status", nullptr, {{"Cookie", cookie}}, 10));
+            if (!ownWorkspace.value("ready_for_takeover", false) || !remoteWorkspace.value("ready_for_takeover", false) || ownWorkspace.at("digest") != remoteWorkspace.at("digest"))
+                throw std::runtime_error("Merge and apply the same Workspace on both servers before installing Flows and Automation.");
+            const auto references = reviewedControlReferenceReport(prepared.at("configuration"), catalog(), selection.value("code_reference_reviews", Json::array()));
+            if (!references.at("complete").get<bool>())
+                throw std::runtime_error("Review and resolve Flow and Automation references against the merged Workspace before applying.");
+            prepared["workspace_revision"] = ownWorkspace.at("digest");
+            plan = coordinator.begin(body.at("operation_id"), prepared);
+        } else if (action == "step") plan = coordinator.step(body.at("operation_id"));
+        else if (action == "cancel") plan = coordinator.cancel(body.at("operation_id"));
+        else throw std::invalid_argument("Unknown control installation action.");
+        jsonReply(response, {{"ok", true}, {"plan", plan}, {"phase", plan.at("phase")}});
+    }
+    void controlMergePreview(bool remote, const httplib::Request &request, httplib::Response &response)
+    {
+        authorizeWorkspace(request);
+        authorizeWorkspace(request, "suite.manage_server"); // Same permission as the Flow editor.
+        const auto role = currentRole(etcd_);
+        if ((!remote && role.owner != member_) || (remote && role.owner != other_))
+            throw std::runtime_error("Open Flow and Automation setup through SCADA at the shared IP.");
+        const auto cookie = request.get_header_value("Cookie");
+        if (remote) {
+            if (request.method != "GET" || request.path != "/control-merge-catalog") throw std::invalid_argument("Unsupported control catalog request.");
+            const auto catalog = localControlCatalog(cookie);
+            if (currentRole(etcd_) != role) throw std::runtime_error("The active server changed. Reopen setup.");
+            jsonReply(response, catalog); return;
+        }
+        if (request.path != "/control-merge-preview" || (request.method != "GET" && request.method != "POST"))
+            throw std::invalid_argument("Unsupported control collection request.");
+        const auto records = etcd_.records();
+        if (controlPlanPending(records)) {
+            jsonReply(response, {{"ok", true}, {"catalogs", Json::object()}, {"plan", readControlPlan(records)}, {"apply_available", true}, {"node_names", fs::exists(directory_.parent_path() / "member-names.json") ? readJson(directory_.parent_path() / "member-names.json") : Json::object()}}); return;
+        }
+        Json catalogs{{member_, localControlCatalog(cookie)}, {other_, requireSuccess(peer("GET", "/control-merge-catalog", nullptr, {{"Cookie", cookie}}, 25))}};
+        Json result{{"ok", true}, {"catalogs", catalogs}, {"plan", readControlPlan(records)}, {"apply_available", true}, {"authority_revision", role.revision}};
+        const auto namesPath = directory_.parent_path() / "member-names.json";
+        result["node_names"] = fs::exists(namesPath) ? readJson(namesPath) : Json::object();
+        if (request.method == "POST") {
+            const auto proposed = Json::parse(request.body);
+            const auto selection = proposed.contains("change") ? proposed.at("change") : proposed;
+            result["candidate"] = proposed.contains("change") ? prepareControlEdit(catalogs, selection, wallTimeMillis()) : prepareMappedControlCollection(catalogs, selection);
+            const auto workspace = catalog();
+            result["reference_report"] = reviewedControlReferenceReport(result.at("candidate").at("configuration"), workspace, selection.value("code_reference_reviews", Json::array()));
+            result["connection_choices"] = Json::array();
+            for (const auto &connection : workspace.at("connections"))
+                result["connection_choices"].push_back({{"id", connection.at("id")}, {"name", connection.value("name", "Unnamed connection")}, {"driver", connection.value("driver", "")}});
+        }
+        if (currentRole(etcd_) != role) throw std::runtime_error("The active server changed. Reopen setup.");
+        jsonReply(response, result);
     }
     void authorizeHmi(const httplib::Request &request) const
     {
@@ -902,6 +1054,12 @@ private:
             if (request.method == "GET" && request.path == "/switchover-snapshot" && remote) { jsonReply(response, switchoverSnapshot()); return; }
             if (request.method == "GET" && request.path == "/switchover-proof" && !remote) { switchoverProof(request, response); return; }
             if (request.method == "POST" && request.path == "/switchover-request" && !remote) { switchoverRequest(request, response); return; }
+            if (!remote && request.method == "POST" && request.path == "/control-runtime-proof") { controlRuntimeAuthorization(request, response); return; }
+            if (remote && request.method == "GET" && request.path == "/control-workspace-status") {
+                authorizeWorkspace(request); jsonReply(response, localWorkspaceStatus()); return;
+            }
+            if (request.path == "/control-merge-apply" || request.path == "/control-merge-step") { controlMergeApply(remote, request, response); return; }
+            if (request.path.rfind("/control-merge-", 0) == 0) { controlMergePreview(remote, request, response); return; }
             if (request.path.rfind("/hmi-merge-", 0) == 0) {
                 if ((request.method == "GET" && (request.path == "/hmi-merge-preview" || request.path == "/hmi-merge-catalog")) ||
                     (request.method == "POST" && (request.path == "/hmi-merge-apply" || request.path == "/hmi-merge-step"))) {
@@ -1079,7 +1237,9 @@ private:
     }
     fs::path directory_, controlSocket_, roleStatusPath_ = "/run/opcbridge-redundancy-role/status.json";
     NativeEtcd etcd_;
-    int hmiPort_, corePort_, scadaPort_ = 3010;
+    std::mutex controlApplyMutex_;
+    std::mutex controlParticipantMutex_;
+    int hmiPort_, corePort_, scadaPort_ = 3010, flowPort_ = 8098;
     int remotePort_ = -1, statusPort_ = -1, peerPort_ = 2381;
     std::string member_, other_, cluster_;
     Json hosts_, legacyRevisions_ = Json::object(), summary_, memberHealth_ = nullptr, readiness_ = Json::object(), switchResult_ = nullptr;

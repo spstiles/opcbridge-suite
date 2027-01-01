@@ -58,7 +58,7 @@ int main()
             };
             const auto transaction = [&](const auto &compares, const auto &writes) {
                 ++transactions;
-                check(compares.size() == 5);
+                check(compares.size() == 6);
                 check(compares.front() == "mod(\"" + std::string(activeRoleKey) + "\") = \"" + std::to_string(revision) + "\"");
                 if (loseRace) return false;
                 check(writes.size() == 1 && writes.front().rfind("put " + std::string(replacementKey) + " ", 0) == 0);

@@ -2226,7 +2226,7 @@ body.app-viewport #tab-configure.is-active { display: flex; flex-direction: colu
 
 /* A shared address presents the pair's configured capabilities consistently,
    including before bootstrap/auth refresh has finished. */
-.shared-scope .tabs [data-tab]:not([data-tab="overview"]):not([data-tab="configure"]):not([data-tab="workspace"]):not([data-tab="users"]),
+.shared-scope .tabs [data-tab]:not([data-tab="overview"]):not([data-tab="configure"]):not([data-tab="workspace"]):not([data-tab="users"]):not([data-tab="flow"]):not([data-tab="logic"]),
 .shared-scope #tab-configure .configure-section:not(#configure-redundancy),
 .shared-scope #tab-configure [data-configure-target]:not([data-configure-target="configure-redundancy"]),
 .shared-scope .overview-alarms-card,
@@ -2235,3 +2235,16 @@ body.app-viewport #tab-configure.is-active { display: flex; flex-direction: colu
   display: none !important;
 }
 .shared-scope #topLinkOpcbridge { display: none !important; }
+
+/* Definition selection uses the same source/result layout as Workspace setup. */
+.control-setup .control-merge-row { padding: 10px 8px; border-bottom: 1px solid var(--border, #394552); display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.control-setup .control-merge-row > strong { flex: 1 1 180px; overflow-wrap: anywhere; }
+.control-setup .control-version-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; width: 100%; }
+.control-setup label { display: grid; gap: 4px; }
+.control-setup select { max-width: 100%; }
+.control-setup .control-definition { max-height: 260px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
+.control-setup .workspace-target-layout > section { padding: 10px; }
+@media (max-width: 650px) { .control-setup .control-version-fields { grid-template-columns: 1fr; } }
+
+.control-setup .control-code-review { display: flex; align-items: flex-start; gap: 8px; margin: 8px 0; }
+.control-setup .control-code-review input { width: auto; flex: 0 0 auto; margin-top: 3px; }
