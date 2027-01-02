@@ -31,6 +31,8 @@ int main() {
   pair=controlCatalogPair(disabled["configuration"],disabled["configuration"]);bad["expected_revisions"]={{"peer1",pair["peer1"]["revision"]},{"peer2",pair["peer2"]["revision"]}};bad["action"]="delete";
   check(prepareControlEdit(pair,bad,123)["configuration"]["drafts"].empty());
   bad["component"]="automation";bad["action"]="save";bad.erase("id");bad["definition"]={{"version",2},{"scripts",Json::array({{{"id","s"},{"source","let n=1;"}}})},{"blocks",Json::array()}};
+  for (const auto *peer : {"peer1", "peer2"}) pair[peer]=scopedControlCatalog(pair[peer],Json::array({"automation"}));
+  bad["expected_revisions"]={{"peer1",pair["peer1"]["revision"]},{"peer2",pair["peer2"]["revision"]}};
   check(prepareControlEdit(pair,bad,123)["configuration"]["automation"]["scripts"].size()==1);
   bad["unexpected"]=true;rejected(pair,bad);
   std::cout<<checks<<" native control edit checks passed\n";

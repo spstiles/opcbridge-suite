@@ -35,7 +35,7 @@ test('duplicate names within a source remain separate; IDs are unique across Aut
  assert.equal(new Set(ids).size,4);
 });
 test('unknown Automation settings require an explicit source when different', () => {
- const draft = createDraft(catalog({extra:{custom:'one'}}, {extra:{custom:'two'}}));
+ const draft = createDraft(catalog({scripts:[{id:'s',name:'Code'}],extra:{custom:'one'}}, {extra:{custom:'two'}}));
  assert.throws(() => selection(draft), /Automation settings/);
  draft.settingsPeer = 'peer2';
  assert.equal(selection(draft).automation_settings_peer, 'peer2');
@@ -58,4 +58,10 @@ test('code review acknowledgement retains the exact selected source revision', (
  const draft = createDraft(catalog({scripts:[{id:'script-a',name:'Pump'}]}, {}));
  draft.codeReviews.push({section:'scripts',item_id:'script-a',location:'source',source_revision:'code-hash',workspace_revision:'workspace-hash'});
  assert.deepEqual(plain(selection(draft).code_reference_reviews), [{section:'scripts',item_id:'script-a',location:'source',source_revision:'code-hash',workspace_revision:'workspace-hash'}]);
+});
+
+test('empty results remain valid without selecting conflicting Automation metadata',()=>{
+ const draft=createDraft(catalog({extra:{custom:'one'}},{extra:{custom:'two'}}));
+ assert.equal(selection(draft).scripts.length,0);
+ assert.equal(selection(draft).automation_settings_peer,'peer1');
 });

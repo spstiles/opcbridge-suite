@@ -7,7 +7,7 @@ Goals:
 - Talk to opcbridge and optional modules only via their public APIs.
 */
 
-const { editAccess, editError, sharedTabs, isSharedAccess, localFeatureError, sharedApiAllowed, sharedCoreAllowed, sharedConfigFileAllowed } = require('./redundancy-edit-access');
+const { editAccess, editError, sharedTabs, isSharedAccess, localFeatureError, sharedApiAllowed, sharedCoreAllowed, sharedConfigFileAllowed, controlFeatureRedundant } = require('./redundancy-edit-access');
 const http = require('http');
 const https = require('https');
 const net = require('net');
@@ -3654,7 +3654,7 @@ async function proxy(req, res, target, prefixName) {
           /^(?:connections|tags)\//.test(path.posix.normalize(String(value || '').replace(/\\/g, '/'))));
       } catch { workspaceMutation = true; }
     }
-    if (access.enabled && ['/config/file', '/config/delete', '/config/rename'].includes(upstreamPathname)) {
+    if (controlFeatureRedundant(access, 'automation') && ['/config/file', '/config/delete', '/config/rename'].includes(upstreamPathname)) {
       let paths = [];
       try { const body = JSON.parse(bodyBuf?.toString('utf8') || '{}'); paths = [body.path, body.from, body.to, body.source, body.destination].map(value => path.posix.normalize(String(value || '').replace(/\\/g, '/'))); } catch {}
       if (paths.includes('logic.json')) {
@@ -4130,7 +4130,7 @@ const server = http.createServer(async (req, res) => {
         if (applying && ['begin', 'edit'].includes(body.action)) body.operation_id = crypto.randomUUID();
       }
       const result = await remoteUserDirectoryJson({ origin: 'http://127.0.0.1:2382', prefix: '' }, req.method,
-        applying ? '/control-merge-apply' : '/control-merge-preview', body, cookie, {}, applying ? 600000 : 60000);
+        applying ? '/control-merge-apply' : '/control-merge-preview' + (url.searchParams.has('component') ? '?component=' + encodeURIComponent(url.searchParams.get('component')) : ''), body, cookie, {}, applying ? 600000 : 60000);
       sendJson(res, result.status || 502, result.json || { error: result.error || 'Flow and Automation setup service unavailable.' });
     } catch (error) { sendJson(res, 502, { error: error.message }); }
     return;
@@ -4570,7 +4570,7 @@ const server = http.createServer(async (req, res) => {
     sendJson(res, 200, {
       ok: true,
       edit_access: editAccess(req),
-      shared_tabs: isSharedAccess(sharedEditAccess) ? sharedTabs : null,
+      shared_tabs: isSharedAccess(sharedEditAccess) ? sharedTabs.filter(tab => tab === 'flow' ? controlFeatureRedundant(sharedEditAccess, 'flow') : tab === 'logic' ? controlFeatureRedundant(sharedEditAccess, 'automation') : true) : null,
       node_hostname: os.hostname(),
       service: 'opcbridge-scada',
       suite_version: SUITE_VERSION,
@@ -4602,7 +4602,7 @@ const server = http.createServer(async (req, res) => {
       isSharedAccess(sharedEditAccess) ? null : reporterApiRequest('GET', '/health', null, 3000),
       isSharedAccess(sharedEditAccess) ? null : historianApiRequest('GET', '/health', null, 3000),
       configuredServiceJsonRequest(cfg.hmi, '/api/version'),
-      flowApiRequest('GET', '/health', null, 3000)
+      isSharedAccess(sharedEditAccess) && !controlFeatureRedundant(sharedEditAccess, 'flow') ? null : flowApiRequest('GET', '/health', null, 3000)
     ]);
     const component = (id, name, response, versionKeys = ['component_version', 'version']) => {
       const body = response?.json || {};
@@ -4638,7 +4638,7 @@ const server = http.createServer(async (req, res) => {
       { id: 'report', name: 'Report', version: readInstalledVersion(path.join(SUITE_PREFIX, 'report', 'VERSION')),
         suite_version: SUITE_VERSION, status: fs.existsSync(path.join(SUITE_PREFIX, 'report', 'opcbridge-report')) ? 'installed' : 'unavailable' }
     ];
-    sendJson(res, 200, { ok: true, suite_version: SUITE_VERSION, components: isSharedAccess(sharedEditAccess) ? components.filter(item => ['opcbridge', 'scada', 'hmi', 'flow'].includes(item.id)) : components });
+    sendJson(res, 200, { ok: true, suite_version: SUITE_VERSION, components: isSharedAccess(sharedEditAccess) ? components.filter(item => ['opcbridge', 'scada', 'hmi'].includes(item.id) || (item.id === 'flow' && controlFeatureRedundant(sharedEditAccess, 'flow'))) : components });
     return;
   }
 
@@ -4660,8 +4660,9 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, 405, { ok: false, error: 'Method not allowed' });
       return;
     }
+    if (isSharedAccess(sharedEditAccess) && !controlFeatureRedundant(sharedEditAccess, 'flow')) { sendJson(res, 403, localFeatureError()); return; }
     const inject = /^\/flows\/[A-Za-z0-9_-]+\/inject\/[A-Za-z0-9_-]+$/.test(upstreamPath);
-    if (!['GET', 'HEAD'].includes(method) && !inject && sharedEditAccess.enabled) {
+    if (!['GET', 'HEAD'].includes(method) && !inject && controlFeatureRedundant(sharedEditAccess, 'flow')) {
       if (!sharedEditAccess.allowed) { sendJson(res, 403, editError(sharedEditAccess)); return; }
       sendJson(res, 409, { ok: false, error: 'Save redundant Flow changes through the coordinated control editor.' }); return;
     }

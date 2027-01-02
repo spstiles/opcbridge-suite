@@ -10,7 +10,7 @@ function helpers(overrides = {}) {
   apiGet:async()=>({catalogs:{peer1:{revision:'current',configuration:{}},peer2:{revision:'current',configuration:{}}}}),
   apiPostJson:async(route,body)=>{calls.push({route,body});return {ok:true};},
   window:{RedundantControlSetup:{edit:async(options,change)=>{calls.push(change);return {candidate_revision:'accepted'};}}},...overrides});
- const start=code.indexOf('async function loadSharedControlCatalog()');
+ const start=code.indexOf('async function loadSharedControlCatalog(');
  vm.runInContext(code.slice(start,code.indexOf('async function refreshFlowTab(',start)),context);
  return {context,calls};
 }
@@ -60,13 +60,14 @@ test('Flow API cannot use the legacy single-server save path for a redundant pai
  const source=fs.readFileSync(require('node:path').join(__dirname,'../server.js'),'utf8');
  const start=source.indexOf("  if (url.pathname === '/api/flow/status'");const end=source.indexOf("  if (url.pathname === '/api/scada/auth-admin')",start);
  let posts=0;const replies=[];
- const context=vm.createContext({Buffer,req:{method:'POST'},url:new URL('http://test/api/flow/flows'),res:{},sharedEditAccess:{enabled:true,allowed:true},
+ const context=vm.createContext({Buffer,req:{method:'POST'},url:new URL('http://test/api/flow/flows'),res:{},sharedEditAccess:{enabled:true,allowed:true,shared_address:'shared',control_features:{flow:true}},
   requireManageServerPerm:async()=>true,readBody:async()=>Buffer.from('{}'),sendJson:(_res,status,body)=>replies.push({status,body}),
+  controlFeatureRedundant:require('../redundancy-edit-access').controlFeatureRedundant,isSharedAccess:require('../redundancy-edit-access').isSharedAccess,localFeatureError:()=>({error:'Local feature'}),
   flowApiRequest:async()=>{posts++;return {ok:true,status:200,json:{ok:true}};},editError:()=>({error:'Shared IP required'})});
  const run=()=>vm.runInContext(`(async()=>{${source.slice(start,end)}})()`,context);
  await run();assert.equal(replies.pop().status,409);assert.equal(posts,0);
  context.sharedEditAccess.allowed=false;await run();assert.equal(replies.pop().status,403);assert.equal(posts,0);
  context.sharedEditAccess.enabled=false;await run();assert.equal(replies.pop().status,200);assert.equal(posts,1);
- context.sharedEditAccess={enabled:true,allowed:true};context.req.method='GET';await run();assert.equal(replies.pop().status,200);
+ context.sharedEditAccess={enabled:true,allowed:true,shared_address:'shared',control_features:{flow:true}};context.req.method='GET';await run();assert.equal(replies.pop().status,200);
  context.req.method='POST';context.url=new URL('http://test/api/flow/flows/pump/inject/input');await run();assert.equal(replies.pop().status,200);
 });

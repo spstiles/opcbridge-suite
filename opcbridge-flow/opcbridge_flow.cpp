@@ -5,6 +5,7 @@
 #include "control_execution_gate.h"
 #include "../redundancy/control_config.h"
 #include "../redundancy/control_runtime_protocol.h"
+#include "../opcbridge/control_feature_scope.h"
 #include <openssl/crypto.h>
 #include "nlohmann/json.hpp"
 
@@ -413,11 +414,15 @@ class FlowService {
 public:
     FlowService(ServiceConfig config, std::string drafts_path, std::string deployed_path,
                 std::string state_path, std::string write_token, std::string admin_token,
-                std::function<std::optional<ExecutionTicket>()> admit = admit_execution,
-                std::function<bool(ExecutionTicket)> allowed = execution_ticket_valid)
+                std::function<std::optional<ExecutionTicket>()> admit = {},
+                std::function<bool(ExecutionTicket)> allowed = {})
         : admit_(std::move(admit)), allowed_(std::move(allowed)), config_(std::move(config)), drafts_path_(std::move(drafts_path)),
           deployed_path_(std::move(deployed_path)), state_path_(std::move(state_path)),
-          write_token_(std::move(write_token)), admin_token_(std::move(admin_token)) {}
+          write_token_(std::move(write_token)), admin_token_(std::move(admin_token)),
+          component_scope_(fs::path(config_.connections_dir).parent_path() / "control-redundancy.json") {
+        if (!admit_) admit_ = [this] { return component_scope_.enabled("flow") ? admit_execution() : std::optional<ExecutionTicket>{ExecutionTicket{0}}; };
+        if (!allowed_) allowed_ = [this](ExecutionTicket ticket) { return component_scope_.enabled("flow") ? execution_ticket_valid(ticket) : ticket.revision == 0; };
+    }
 
     ~FlowService() { stop(); }
 
@@ -634,7 +639,7 @@ public:
     // whose disk save failed. Configuration operations share this boundary.
     json configuration() const {
         std::lock_guard<std::mutex> configuration(configuration_mu_);
-        auto result = saved_configuration(); result["ok"] = true; return result;
+        auto result = saved_configuration(); result["ok"] = true; result["redundant"] = component_scope_.enabled("flow"); return result;
     }
 
     void pause_execution(const std::string &operation = "local") {
@@ -648,6 +653,8 @@ public:
         { std::lock_guard<std::mutex> lock(queue_mu_); queue_.clear(); delayed_queue_.clear(); }
         stop_mqtt();
     }
+    bool redundancy_enabled() const { return component_scope_.enabled("flow"); }
+    void enable_redundancy() { component_scope_.enable("flow"); }
     bool execution_fenced() const { return execution_gate_.fenced(); }
     void resume_execution(const std::string &operation = "local") {
         std::lock_guard<std::mutex> configuration(configuration_mu_);
@@ -1999,6 +2006,7 @@ private:
     std::deque<QueuedEvent> queue_;
     std::multimap<long long, QueuedEvent> delayed_queue_;
     std::map<std::string, std::unique_ptr<MqttBroker>> mqtt_brokers_;
+    mutable ControlFeatureScope component_scope_;
 };
 
 static void send_json(httplib::Response& response, int status, const json& body) {
@@ -2023,11 +2031,11 @@ static void bind_flow_control_runtime(httplib::Server &server, FlowService &serv
             else if (action == "pause") service.pause_execution(operation);
             else if (action == "write") service.write_install_configuration(proof.at("configuration"), operation);
             else if (action == "reload") service.reload_install_configuration(proof.at("configuration"), operation);
-            else if (action == "resume") service.resume_execution(operation);
+            else if (action == "resume") { service.enable_redundancy(); service.resume_execution(operation); }
             else if (action == "cancel") service.cancel_execution_pause(operation);
             else if (action != "status") throw std::runtime_error("Unsupported Flow control step.");
             send_json(response, 200, {{"ok", true}, {"protocol", 1}, {"operation_id", operation}, {"fenced", service.execution_fenced()},
-                {"loaded", service.loaded_configuration()}});
+                {"loaded", service.loaded_configuration()}, {"redundant", service.redundancy_enabled()}});
         } catch (const std::exception &error) { send_json(response, 409, {{"ok", false}, {"error", error.what()}}); }
     });
 }

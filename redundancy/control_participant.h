@@ -1,27 +1,31 @@
 #pragma once
 #include "control_install.h"
+#include "control_scope.h"
 namespace opcbridge::redundancy {
 using ControlRuntimeCall = std::function<Json(const std::string &, const std::string &)>;
 inline ControlInstallHooks controlParticipantHooks(const Json &plan, std::function<Json()> catalog,
     ControlRuntimeCall runtime, std::function<bool(const std::string &, const std::string &, const std::string &)> authorize)
 {
     ControlInstallHooks hooks;
-    hooks.read = [catalog] { return catalog().at("configuration"); };
+    hooks.read = [catalog, plan] { return scopedControlConfiguration(catalog().at("configuration"), plan.value("components", Json::array({"automation", "flow"}))); };
     hooks.validate = [runtime, plan](const Json &configuration) {
         if (configuration != plan.at("candidate")) throw std::runtime_error("The selected control collection changed.");
-        runtime("automation", "validate"); runtime("flow", "validate");
+        if (controlIncludes(plan, "automation")) runtime("automation", "validate");
+        if (controlIncludes(plan, "flow")) runtime("flow", "validate");
     };
     hooks.pause = [runtime, plan](const std::string &operation) {
         if (operation != plan.at("operation_id")) throw std::runtime_error("The control installation changed.");
-        runtime("flow", "pause"); runtime("automation", "pause");
+        if (controlIncludes(plan, "flow")) runtime("flow", "pause");
+        if (controlIncludes(plan, "automation")) runtime("automation", "pause");
     };
     hooks.fenced = [runtime, plan](const std::string &operation) {
-        return operation == plan.at("operation_id") && runtime("flow", "status").value("fenced", false) && runtime("automation", "status").value("fenced", false);
+        return operation == plan.at("operation_id") && (!controlIncludes(plan, "flow") || runtime("flow", "status").value("fenced", false)) && (!controlIncludes(plan, "automation") || runtime("automation", "status").value("fenced", false));
     };
-    hooks.write = [runtime](const Json &) { runtime("automation", "write"); runtime("flow", "write"); };
-    hooks.reload = [runtime](const Json &) { runtime("automation", "reload"); runtime("flow", "reload"); };
-    hooks.runtimeRevision = [runtime] {
-        const auto automation = runtime("automation", "status"), flow = runtime("flow", "status");
+    hooks.write = [runtime, plan](const Json &) { if (controlIncludes(plan, "automation")) runtime("automation", "write"); if (controlIncludes(plan, "flow")) runtime("flow", "write"); };
+    hooks.reload = [runtime, plan](const Json &) { if (controlIncludes(plan, "automation")) runtime("automation", "reload"); if (controlIncludes(plan, "flow")) runtime("flow", "reload"); };
+    hooks.runtimeRevision = [runtime, plan] {
+        const auto automation = controlIncludes(plan, "automation") ? runtime("automation", "status") : Json{{"loaded", emptyControlConfiguration().at("automation")}};
+        const auto flow = controlIncludes(plan, "flow") ? runtime("flow", "status") : Json{{"loaded", {{"drafts", Json::array()}, {"deployed", Json::array()}}}};
         return controlRevision({{"automation", automation.at("loaded")}, {"drafts", flow.at("loaded").at("drafts")}, {"deployed", flow.at("loaded").at("deployed")}});
     };
     hooks.authorize = authorize;
@@ -31,7 +35,8 @@ inline ControlInstallHooks controlParticipantHooks(const Json &plan, std::functi
         if (authorize(operation, revision, "cancel")) action = "cancel";
         else if (authorize(operation, revision, "release")) action = "resume";
         else throw std::runtime_error("The cluster has not authorized control execution release.");
-        runtime("automation", action); runtime("flow", action);
+        if (controlIncludes(plan, "automation")) runtime("automation", action);
+        if (controlIncludes(plan, "flow")) runtime("flow", action);
     };
     return hooks;
 }

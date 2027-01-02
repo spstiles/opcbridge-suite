@@ -69,9 +69,10 @@
     return { peers, items, settingsPeer: sameSettings ? peers[0] : null, sameSettings, catalog, connectionMappings: [], codeReviews: [] };
   }
   function selection(draft) {
-    if (!draft.settingsPeer) throw new Error('Choose the server for Automation settings.');
+    const hasAutomation = draft.items.some(item => item.included && item.kind !== 'flows');
+    if (!draft.settingsPeer && hasAutomation) throw new Error('Choose the server for Automation settings.');
     const result = { expected_revisions: Object.fromEntries(draft.peers.map(peer => [peer, draft.catalog.catalogs[peer].revision])),
-      automation_settings_peer: draft.settingsPeer, scripts: [], blocks: [], flows: [] };
+      automation_settings_peer: draft.settingsPeer || draft.peers[0], scripts: [], blocks: [], flows: [] };
     for (const item of draft.items.filter(value => value.included)) {
       const source = peer => ({ peer, id: item.sources[peer].id });
       if (item.kind === 'flows') {
@@ -85,6 +86,7 @@
     }
     if (draft.connectionMappings?.length) result.flow_connection_mappings = draft.connectionMappings;
     if (draft.codeReviews?.length) result.code_reference_reviews = draft.codeReviews;
+    result.components = draft.catalog.components || ['automation', 'flow'];
     return result;
   }
   function move(draft, key, direction) {
@@ -117,6 +119,7 @@
       paragraphs[0].textContent = 'Save this edit to both servers and verify the result.';
       paragraphs[1].textContent = 'Saving a Flow draft keeps its deployed definition unchanged. Deploy and Disable are separate actions.';
     }
+    if (options.component) overlay.querySelector('.modal-title').textContent = 'Set up redundant ' + (options.component === 'flow' ? 'Flows' : 'Automation');
     document.body.appendChild(overlay);
     const get = selector => overlay.querySelector(selector), content = get('[data-content]'), status = get('[data-status]'), reviewResult = get('[data-review-result]');
     const close = get('[data-close]'), reload = get('[data-reload]'), review = get('[data-review]'), apply = get('[data-apply]'), cancel = get('[data-cancel]');
@@ -154,10 +157,13 @@
     };
     const renderChoices = () => {
       content.replaceChildren();
+      if (!draft.items.length) add(content, 'p', `Neither server has ${options.component === 'automation' ? 'Automation definitions' : 'Flows'} defined. Review and apply the empty result to create new redundant items through the shared IP.`, 'hint');
       const toolbar = add(content, 'div', '', 'row-actions');
       const kind = add(toolbar, 'select'); kind.setAttribute('aria-label', 'Definition type');
-      for (const [value, label] of kinds) { const option = add(kind, 'option', label); option.value = value; }
-      kind.value = kinds.find(([value]) => draft.items.some(item => item.kind === value))?.[0] || 'flows';
+      for (const [value, label] of kinds.filter(([value]) => !options.component || (options.component === 'flow' ? value === 'flows' : value !== 'flows'))) { const option = add(kind, 'option', label); option.value = value; }
+      kind.value = kinds.find(([value]) => draft.items.some(item => item.kind === value))?.[0] || (options.component === 'automation' ? 'scripts' : 'flows');
+      const clear = add(toolbar, 'button', 'Remove all from result', 'btn'); clear.type = 'button';
+      clear.onclick = () => { if (busy) return; draft.items.forEach(item => { item.included = false; }); draft.connectionMappings = []; draft.codeReviews = []; changed(); render(); };
       const search = add(toolbar, 'input'); search.type = 'search'; search.placeholder = 'Find by name…'; search.setAttribute('aria-label', 'Find definition');
       const columns = add(content, 'div', '', 'workspace-setup-columns workspace-target-layout');
       const left = add(columns, 'section'), right = add(columns, 'section');
@@ -236,7 +242,7 @@
           row.ondragend = () => { dragged = null; };
         }
         if (!sources.length) add(sourceList, 'p', 'No matching definitions.', 'hint');
-        if (!selected.length) add(resultList, 'p', 'No matching definitions included.', 'hint');
+        if (!selected.length) add(resultList, 'p', term ? 'No matching definitions included.' : 'The result is empty. Review and apply it to use no existing definitions.', 'hint');
         pager(sourcePager, sourcePage, sources.length, page => { sourcePage = page; render(); });
         pager(resultPager, resultPage, selected.length, page => { resultPage = page; render(); });
       };
@@ -259,7 +265,7 @@
       reviewed = false; reviewResult.hidden = true;
       setBusy(true); status.textContent = 'Reading both source collections…';
       try {
-        const catalog = await options.apiGet('/api/redundancy/control-preview', { timeoutMs: 45000 });
+        const catalog = await options.apiGet('/api/redundancy/control-preview' + ((options.component || options.change?.component) ? '?component=' + encodeURIComponent(options.component || options.change.component) : ''), { timeoutMs: 45000 });
         if (options.change && catalog.plan && !terminal(catalog.plan.phase)) throw new Error('Finish the pending control operation in Redundancy setup before saving this edit. Your editor changes have been kept.');
         names = catalog.node_names || names; plan = catalog.plan; available = catalog.apply_available === true;
         draft = pending() ? null : options.change ? { codeReviews: [] } : createDraft(catalog); reviewed = false; reviewResult.hidden = true;
@@ -288,7 +294,7 @@
           if (plan?.operation_id !== operation || !phaseText[plan.phase]) throw new Error('The saved operation status could not be confirmed.');
         }
         content.replaceChildren(); draft = null; reviewed = false; reviewResult.hidden = true; showPlan();
-        status.textContent = phaseText[plan.phase]; reload.textContent = 'Choose definitions again'; if (options.change) overlay.remove();
+        status.textContent = plan.phase === 'completed' && options.component ? `${options.component === 'flow' ? 'Flow' : 'Automation'} redundancy is set up. Create or edit items through the shared IP. Original definitions were retained for recovery.` : phaseText[plan.phase]; reload.textContent = 'Choose definitions again'; if (options.change) overlay.remove();
         options.onComplete?.(plan);
         if (options.change) reload.hidden = true;
       } catch (error) {
@@ -359,7 +365,11 @@
         }
         const excluded = draft.items?.filter(item => !item.included).length || 0;
         const result = options.change ? preview.candidate?.configuration : null;
-        reviewResult.textContent = options.change
+        reviewResult.textContent = options.component === 'flow' && !options.change
+          ? `Result for both servers: ${selected.flows.length} Flows, ${selected.flows.filter(item => item.draft).length} saved drafts and ${selected.flows.filter(item => item.deployed).length} deployed versions. ${excluded} excluded. Local Automation is unchanged.`
+          : options.component === 'automation' && !options.change
+          ? `Result for both servers: ${selected.scripts.length} scripts and ${selected.blocks.length} blocks. ${excluded} excluded. Local Flows are unchanged.`
+          : options.change
           ? `Result for both servers: ${result?.automation?.scripts?.length || 0} scripts, ${result?.automation?.blocks?.length || 0} blocks, ${result?.drafts?.length || 0} saved Flow drafts and ${result?.deployed?.length || 0} deployed Flows. ${options.change.action === 'save_draft' ? 'The deployed Flow remains unchanged.' : 'The selected edit will be applied to both servers.'}`
           : `Result for both servers: ${selected.scripts.length} scripts, ${selected.blocks.length} blocks, ${selected.flows.length} Flows; ${selected.flows.filter(item => item.draft).length} saved drafts and ${selected.flows.filter(item => item.deployed).length} deployed versions. ${excluded} excluded. Both existing collections will be replaced with this result.`;
         if (selected.flow_connection_mappings?.length) {

@@ -270,6 +270,12 @@ test('redundant setup applies only the tags selected in the target draft', () =>
   assert.ok(peerChanges.peer2.deletions.includes('connections/second.json'));
   assert.ok(review.peer2.some(line => /Remove 1 from TestPLC tags/.test(line)));
   assert.equal(group.tags.get('TestInt').sources.peer1.scan_ms, 1000);
+  const empty = draft.proposal(new Map());
+  for (const peer of ['peer1', 'peer2']) {
+    assert.equal(Object.keys(empty.peerChanges[peer].writes).length, 0);
+    assert.ok(empty.peerChanges[peer].deletions.some(file => file.startsWith('connections/')));
+    assert.ok(empty.peerChanges[peer].deletions.some(file => file.startsWith('tags/')));
+  }
 });
 
 test('Apply sends the staged destination and its expected saved config even after a peer change', async () => {

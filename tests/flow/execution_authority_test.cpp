@@ -88,6 +88,20 @@ int main(int argc, char **argv) {
         ServiceConfig config; config.opcbridge_base_url = config.alarms_base_url = "http://127.0.0.1:" + std::to_string(api.port);
         config.connections_dir = (root / "connections").string();
         {
+            FlowService local(config, (root / "local-drafts.json").string(), (root / "local-deployed.json").string(), (root / "local-state.json").string(), "", "");
+            local.start();
+            const auto graph = flow("local", {node("input", "manual_input"), node("debug", "debug")}, {{{"from", "input"}, {"to", "debug"}}});
+            require(local.save_draft(graph).value("ok", false) && local.deploy("local").value("ok", false), "Local Flow setup failed");
+            require(local.inject("local", "input", 9).value("ok", false), "An unconfigured local Flow was role gated");
+            wait_for([&] { return local.flows().at("runtime").at("local").at("nodes").at("debug").value("status", "") == "ok"; }, "Local Flow did not run");
+            if (executionAuthorityFile.enabled()) {
+                local.pause_execution(); local.enable_redundancy(); local.resume_execution();
+                require(!local.inject("local", "input", 10).value("ok", true), "Configured Flow ignored missing active authority");
+            }
+            local.stop();
+            fs::remove(root / "control-redundancy.json");
+        }
+        {
             FlowService service(config, (root / "drafts.json").string(), (root / "deployed.json").string(), (root / "state.json").string(), "write-token", "email-token", admit, allowed);
             service.start();
             const auto deploy = [&](const json &value) {

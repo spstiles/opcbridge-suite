@@ -1637,12 +1637,18 @@ function canAccessMqttTab() {
   return hasPerm('suite.manage_server');
 }
 
+function redundantControlFeature(component) {
+  return Boolean(state.redundancyEditAccess?.enabled && state.redundancyEditAccess?.control_features?.[component]);
+}
+
 function canAccessLogicTab() {
-  return hasPerm('opcbridge.edit_config') && state.redundancyEditAccess?.allowed !== false && (!state.sharedView || hasPerm('suite.manage_server'));
+  const shared = redundantControlFeature('automation');
+  return hasPerm('opcbridge.edit_config') && (shared ? state.sharedView && hasPerm('suite.manage_server') : !state.sharedView);
 }
 
 function canAccessFlowTab() {
-  return hasPerm('suite.manage_server') && state.redundancyEditAccess?.allowed !== false && (!state.sharedView || hasPerm('opcbridge.edit_config'));
+  const shared = redundantControlFeature('flow');
+  return hasPerm('suite.manage_server') && (shared ? state.sharedView && hasPerm('opcbridge.edit_config') : !state.sharedView);
 }
 
 function canAccessLoggerTab() {
@@ -5391,11 +5397,12 @@ function renderFlowEditor() {
   renderFlowCanvas(); renderFlowInspector();
 }
 
-async function loadSharedControlCatalog() {
-  const response = await apiGet('/api/redundancy/control-preview', { timeoutMs: 45000 });
+async function loadSharedControlCatalog(component) {
+  const response = await apiGet('/api/redundancy/control-preview?component=' + encodeURIComponent(component), { timeoutMs: 45000 });
   if (response.plan && !['completed', 'cancelled'].includes(response.plan.phase)) throw new Error('Finish the pending control operation in Configure Redundancy before editing.');
   const first = response.catalogs?.peer1, second = response.catalogs?.peer2;
   if (!first?.revision || first.revision !== second?.revision) throw new Error('Merge Flows and Automation in Configure Redundancy before editing them through the shared IP.');
+  if (!first.configured?.[component] || !second.configured?.[component]) throw new Error('Complete this feature’s redundancy setup on both servers before editing through the shared IP.');
   return { configuration: first.configuration, revisions: {peer1: first.revision, peer2: second.revision} };
 }
 
@@ -5425,7 +5432,7 @@ async function refreshFlowTab({ preserveDraft = false } = {}) {
     await loadWorkspaceConnectionObjects();
     const response = await apiGet('/api/flow/flows', { timeoutMs: 15000 });
     if (state.sharedView && !(preserveDraft && flowCurrentDraft())) {
-      const shared = await loadSharedControlCatalog();
+      const shared = await loadSharedControlCatalog('flow');
       state.flowControlRevisions = shared.revisions;
       response.drafts = shared.configuration.drafts; response.deployed = shared.configuration.deployed;
     }
@@ -6612,7 +6619,7 @@ async function refreshLogicTab() {
   try {
     let parsed;
     if (state.sharedView) {
-      const shared = await loadSharedControlCatalog(); state.logicControlRevisions = shared.revisions; parsed = shared.configuration.automation;
+      const shared = await loadSharedControlCatalog('automation'); state.logicControlRevisions = shared.revisions; parsed = shared.configuration.automation;
     } else {
       const raw = await apiGetText(`/api/opcbridge/config/file?path=${encodeURIComponent(LOGIC_CONFIG_PATH)}`);
       parsed = JSON.parse(raw || '{}');
@@ -29192,12 +29199,12 @@ async function continueRedundantWorkspaceSetup() {
 async function resumeRedundantWorkspaceSetup(address) {
   const url = new URL(window.location.href);
   const setup = url.searchParams.get('setup');
-  if (url.hostname !== address || !['redundant-workspace', 'redundant-hmi', 'redundant-control'].includes(setup)) return;
+  if (url.hostname !== address || !['redundant-workspace', 'redundant-hmi', 'redundant-flow', 'redundant-automation'].includes(setup)) return;
   // Consume the navigation intent before opening so repeated status refreshes cannot duplicate the modal.
   url.searchParams.delete('setup');
   window.history.replaceState(null, '', url.href);
   setTab('configure');
-  if (setup === 'redundant-control') await openRedundantControlSetup();
+  if (setup === 'redundant-flow' || setup === 'redundant-automation') await openRedundantControlSetup(setup.slice('redundant-'.length));
   else if (setup === 'redundant-hmi') await openRedundantHmiSetup();
   else await openRedundantWorkspaceSetup();
 }
@@ -29239,6 +29246,8 @@ async function refreshRedundancyStatus() {
     state.redundancyEditAccess = roleState.edit_access;
     updateSharedScopeUi();
     updateWorkspaceTabVisibility();
+    updateLogicTabVisibility();
+    updateFlowTabVisibility();
     refreshTopLinks();
     renderRedundancyHealth(roleState);
     const { configured, status, services, workspace, screen_sync, shared_address } = roleState;
@@ -29270,13 +29279,18 @@ async function refreshRedundancyStatus() {
         button.title = accountAccessReason;
       }
     }
-    for (const id of ['configureControlSetup', 'configureControlSetupNext']) {
+    for (const id of ['configureFlowSetup', 'configureFlowSetupNext', 'configureAutomationSetup', 'configureAutomationSetupNext']) {
       const button = document.getElementById(id);
       if (button) {
         button.hidden = !configured || !canEditConfig() || !hasPerm('suite.manage_server');
         button.disabled = !accountAccessReady;
         button.title = accountAccessReason;
       }
+    }
+    const controlScope = document.getElementById('redundancyControlScope');
+    if (controlScope) {
+      controlScope.hidden = !configured;
+      controlScope.textContent = `Flows: ${redundantControlFeature('flow') ? 'redundant — edit at shared IP' : 'local — edit at each server’s direct IP'}. Automation: ${redundantControlFeature('automation') ? 'redundant — edit at shared IP' : 'local — edit at each server’s direct IP'}.`;
     }
     const sharedAddress = shared_address || enrollment?.activation?.shared_address;
     const active = configured && status?.quorum_ok && Boolean(status.active_node);
@@ -31628,23 +31642,23 @@ function redundantHmiDraft(catalog) {
   return { peers, files: [...files.values()].sort((a, b) => a.path.localeCompare(b.path, undefined, { numeric: true })) };
 }
 
-async function openRedundantControlSetup() {
+async function openRedundantControlSetup(component) {
   if (!canEditConfig() || !hasPerm('suite.manage_server')) return;
-  await window.RedundantControlSetup.open({ apiGet, apiPostJson,
-    onComplete: () => { void refreshRedundancyStatus(); }
+  await window.RedundantControlSetup.open({ apiGet, apiPostJson, component,
+    onComplete: () => { void loadBootstrapConfig().then(() => refreshRedundancyStatus()); }
   });
 }
 
-async function continueRedundantControlSetup() {
+async function continueRedundantControlSetup(component) {
   try {
     const response = await apiGet('/api/redundancy/status');
-    if (!response.shared_address || !response.status?.quorum_ok || !response.status.active_node) throw new Error('Wait for a confirmed active server before setting up Flows and Automation.');
+    if (!response.shared_address || !response.status?.quorum_ok || !response.status.active_node) throw new Error('Wait for a confirmed active server before setting up control redundancy.');
     if (window.location.hostname !== response.shared_address) {
       const url = new URL(sharedScadaUrl(response.shared_address));
-      url.searchParams.set('tab', 'configure'); url.searchParams.set('setup', 'redundant-control');
+      url.searchParams.set('tab', 'configure'); url.searchParams.set('setup', 'redundant-' + component);
       window.location.assign(url.href); return;
     }
-    await openRedundantControlSetup();
+    await openRedundantControlSetup(component);
   } catch (error) { els.configureRedundancyStatus.textContent = error.message; }
 }
 
@@ -31734,7 +31748,9 @@ async function openRedundantHmiSetup() {
         const ref = entry.path.slice(8).replace(/\.(screen|jsonc)$/i, ''); const option = add(startup, 'option', ref); option.value = ref;
       }
       const normalized = startupValue.replace(/\.(screen|jsonc)$/i, '');
-      startup.value = [...startup.options].some(option => option.value === normalized) ? normalized : '__choose__';
+      const hasScreens = draft.files.some(item => item.path.startsWith('screens/') && item.selected);
+      if (!hasScreens) startupValue = '';
+      startup.value = !hasScreens ? '' : [...startup.options].some(option => option.value === normalized) ? normalized : '__choose__';
     };
     const choose = (entry, peer) => { if (close.disabled) return; entry.selected = peer; changed(); render(); };
     const render = () => {
@@ -31776,6 +31792,8 @@ async function openRedundantHmiSetup() {
       event.preventDefault();
       try { const item = JSON.parse(event.dataTransfer.getData('application/x-opcbridge-hmi-file')); const entry = draft.files.find(file => file.path === item.path); if (entry && item.remove) choose(entry, false); } catch {}
     };
+    const clear = add(tools, 'button', 'Remove all from result', 'btn'); clear.type = 'button';
+    clear.onclick = () => { draft.files.forEach(entry => { entry.selected = false; }); startupValue = ''; changed(); render(); };
     search.oninput = render; kind.onchange = render;
     startup.onchange = () => { startupValue = startup.value; changed(); };
     review.hidden = apply.hidden = false;
@@ -31784,7 +31802,7 @@ async function openRedundantHmiSetup() {
       if (unresolved.length) { status.textContent = `Choose a version or remove ${unresolved.length} conflicting file(s), including images and resources.`; return; }
       const selected = draft.files.filter(entry => entry.selected);
       const screens = selected.filter(entry => entry.path.startsWith('screens/')).length;
-      if (!screens) { status.textContent = 'Include at least one screen.'; return; }
+      if (!screens) { startupValue = ''; startup.value = ''; }
       if (startup.value === '__choose__') { status.textContent = 'Choose the startup screen for both servers.'; return; }
       reviewed = true; apply.disabled = false;
       status.textContent = `Result: ${screens} screens, ${selected.length - screens} images/resources, ${draft.files.length - selected.length} excluded. Startup: ${startup.value || 'first screen alphabetically'}. Apply will replace both collections with this result.`;
@@ -32091,7 +32109,7 @@ async function openRedundantWorkspaceSetup() {
       apply.hidden = !reviewing;
       apply.disabled = true;
       reviewButton.textContent = reviewing ? 'Back to draft' : 'Review result';
-      reviewButton.disabled = !target.size || Boolean(pending);
+      reviewButton.disabled = Boolean(pending);
       if (reviewing) {
         const proposed = draft.proposal(target);
         for (const peer of Object.keys(peers)) {
@@ -32102,14 +32120,15 @@ async function openRedundantWorkspaceSetup() {
           for (const change of proposed.review[peer]) add(list, 'li', change);
           if (!proposed.review[peer].length) add(list, 'li', 'No changes');
         }
-        apply.disabled = Boolean(pending) || !Object.values(proposed.review).some(items => items.length);
+        apply.disabled = Boolean(pending);
         status.textContent = 'Review additions and removals before applying to both peers.';
         return;
       }
       add(sourcePane, 'h3', 'Source');
       add(targetPane, 'h3', 'Target');
+      button(targetPane, 'Remove all from result', () => { target.clear(); render(); });
       status.textContent = target.size ? 'Add or remove items, then review the result.'
-        : 'Drag a connection to Target or expand it and click Add connection.';
+        : 'The result is empty. Add items, or review and apply this empty Workspace.';
       acceptDrop(sourcePane, item => item.from === 'target', removeItem);
       acceptDrop(targetPane, item => item.from === 'source' && item.name === undefined, copyConnection);
       for (const [key, group] of sortedGroups) {
@@ -32726,4 +32745,4 @@ document.getElementById('workspaceValidateTagsBtn')?.addEventListener('click', a
   }catch(error){q('[data-status]').textContent=`Could not load tags: ${error.message}`;}
 });
 
-for (const id of ['configureControlSetup', 'configureControlSetupNext']) document.getElementById(id)?.addEventListener('click', continueRedundantControlSetup);
+for (const [component, ids] of [['flow', ['configureFlowSetup', 'configureFlowSetupNext']], ['automation', ['configureAutomationSetup', 'configureAutomationSetupNext']]]) for (const id of ids) document.getElementById(id)?.addEventListener('click', () => continueRedundantControlSetup(component));

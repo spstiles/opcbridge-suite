@@ -1,5 +1,5 @@
 #pragma once
-#include "control_config.h"
+#include "control_scope.h"
 #include "../opcbridge/automation_dependencies.h"
 
 namespace opcbridge::redundancy {
@@ -7,10 +7,15 @@ namespace opcbridge::redundancy {
 // different source servers never imply a shared replacement decision.
 inline Json prepareMappedControlCollection(const Json &catalogs, Json proposal)
 {
+    const auto components = controlComponents(proposal.value("components", Json::array({"automation", "flow"})));
+    proposal.erase("components");
     const auto mappings = proposal.value("flow_connection_mappings", Json::array());
     proposal.erase("flow_connection_mappings");
     proposal.erase("code_reference_reviews");
-    auto prepared = prepareControlCollection(catalogs, proposal);
+    Json scoped = Json::object();
+    for (const auto *peer : {"peer1", "peer2"}) scoped[peer] = scopedControlCatalog(catalogs.at(peer), components);
+    auto prepared = prepareControlCollection(scoped, proposal);
+    prepared["components"] = components;
     if (!mappings.is_array()) throw std::invalid_argument("Flow connection choices must be a list.");
     std::set<std::string> used;
     for (const auto &mapping : mappings) {

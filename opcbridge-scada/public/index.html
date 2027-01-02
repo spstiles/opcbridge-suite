@@ -254,11 +254,13 @@
             <button type="button" class="btn" id="configureRedundancyPairing">Show this server’s pairing code</button>
             <button type="button" class="btn primary" id="configureWorkspaceSetup" hidden>Set up redundant Workspace</button>
             <button type="button" class="btn" id="configureHmiSetup" hidden>Set up redundant HMI screens</button>
-            <button type="button" class="btn" id="configureControlSetup" hidden>Set up Flows and Automation</button>
+            <button type="button" class="btn" id="configureFlowSetup" hidden>Set up redundant Flows</button>
+            <button type="button" class="btn" id="configureAutomationSetup" hidden>Set up redundant Automation</button>
             <button type="button" class="btn" id="configureWorkspaceImport" hidden>Preview connection import</button>
             <button type="button" class="btn" id="configureReplaceServer" hidden>Replace failed server</button>
             <button type="button" class="btn" id="configureReplaceWitness" hidden>Replace witness</button>
           </div>
+          <p class="hint" id="redundancyControlScope" hidden></p>
           <form class="form" id="configureRedundancyAddresses" hidden>
             <div class="form-row">
               <label for="redundancyLocalAddress">This server’s IP</label>
@@ -327,7 +329,8 @@
                 <p>Continue using SCADA at <a id="redundancySharedScadaLink" target="_blank" rel="noopener"></a>.</p>
                 <button type="button" class="btn primary" id="configureWorkspaceSetupNext">Set up redundant Workspace</button>
                 <button type="button" class="btn" id="configureHmiSetupNext">Set up redundant HMI screens</button>
-                <button type="button" class="btn" id="configureControlSetupNext" hidden>Set up Flows and Automation</button>
+                <button type="button" class="btn" id="configureFlowSetupNext" hidden>Set up redundant Flows</button>
+                <button type="button" class="btn" id="configureAutomationSetupNext" hidden>Set up redundant Automation</button>
                 <p class="hint">Continue at the shared address using your selected user accounts. Sign in there if prompted.</p>
               </div>
             </fieldset>

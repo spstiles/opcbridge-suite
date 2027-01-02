@@ -481,11 +481,28 @@ private:
         if (result.status == 409) checkHmiRetry(result.body);
         return requireSuccess(result);
     }
-    Json localControlCatalog(const std::string &cookie) const
+    Json localControlCatalog(const std::string &cookie, const Json &components = Json::array({"automation", "flow"})) const
     {
-        const auto automation = requireSuccess(loopbackRequest(corePort_, "GET", "/redundancy/automation-config", nullptr, {{"Cookie", cookie}}, 10));
-        const auto flows = requireSuccess(loopbackRequest(flowPort_, "GET", "/configuration", nullptr, {}, 10));
-        return controlCatalog({{"automation", automation.at("automation")}, {"drafts", flows.at("drafts")}, {"deployed", flows.at("deployed")}});
+        const Json scope{{"components", controlComponents(components)}};
+        auto configuration = emptyControlConfiguration();
+        Json configured{{"flow", false}, {"automation", false}};
+        if (controlIncludes(scope, "automation")) {
+            const auto automation = requireSuccess(loopbackRequest(corePort_, "GET", "/redundancy/automation-config", nullptr, {{"Cookie", cookie}}, 10));
+            configuration["automation"] = automation.at("automation"); configured["automation"] = automation.value("redundant", false);
+        }
+        if (controlIncludes(scope, "flow")) {
+            const auto flows = requireSuccess(loopbackRequest(flowPort_, "GET", "/configuration", nullptr, {}, 10));
+            configuration["drafts"] = flows.at("drafts"); configuration["deployed"] = flows.at("deployed"); configured["flow"] = flows.value("redundant", false);
+        }
+        auto result = controlCatalog(configuration); result["configured"] = configured; return result;
+    }
+    static Json requestControlComponents(const httplib::Request &request) {
+        const auto component = request.get_param_value("component");
+        return component.empty() ? controlComponents() : controlComponents(Json::array({component}));
+    }
+    Json controlSourceCatalogs(const std::string &cookie, const Json &components) const {
+        const auto suffix = components.size() == 1 ? "?component=" + components.at(0).get<std::string>() : std::string{};
+        return {{member_, localControlCatalog(cookie, components)}, {other_, requireSuccess(peer("GET", "/control-merge-catalog" + suffix, nullptr, {{"Cookie", cookie}}, 25))}};
     }
     void controlRuntimeAuthorization(const httplib::Request &request, httplib::Response &response) const
     {
@@ -521,6 +538,7 @@ private:
             const auto result = requireSuccess(loopbackRequest(corePort_, "POST", "/redundancy/control-runtime", payload, {{"Cookie", cookie}}, 180));
             if (result.value("protocol", 0) != 1 || result.at("operation_id") != plan.at("operation_id"))
                 throw std::runtime_error("Update the local control runtimes before installing redundant definitions.");
+            if (step == "resume" && !result.value("redundant", false)) throw std::runtime_error("Update the local runtime: component redundancy setup was not confirmed.");
             return result;
         };
         const auto authorize = [&, plan, role](const std::string &operation, const std::string &revision, const std::string &step) {
@@ -536,7 +554,7 @@ private:
             if (step == "release") return phase == "applied" || phase == "completed";
             return step == "cancel" && (phase == "cancelling" || phase == "cancelled");
         };
-        auto hooks = controlParticipantHooks(plan, [&] { return localControlCatalog(cookie); }, runtime, authorize);
+        auto hooks = controlParticipantHooks(plan, [&] { return localControlCatalog(cookie, plan.value("components", Json::array({"automation", "flow"}))); }, runtime, authorize);
         ControlInstallStore store(directory_ / "control-install", std::move(hooks));
         const auto operation = plan.at("operation_id").get<std::string>();
         if (action == "prepare") return store.prepare(operation, body.at("expected_revision"), plan.at("candidate"));
@@ -569,8 +587,11 @@ private:
         const auto body = Json::parse(request.body); const auto action = body.at("action").get<std::string>();
         Json plan;
         if (action == "begin" || action == "edit") {
-            Json catalogs{{member_, localControlCatalog(cookie)}, {other_, requireSuccess(peer("GET", "/control-merge-catalog", nullptr, {{"Cookie", cookie}}, 25))}};
             const auto selection = body.at(action == "edit" ? "change" : "selection");
+            const auto components = action == "edit" ? controlComponents(Json::array({selection.at("component")})) : controlComponents(selection.value("components", Json::array({"automation", "flow"})));
+            const auto catalogs = controlSourceCatalogs(cookie, components);
+            if (action == "edit") for (const auto *peer : {"peer1", "peer2"})
+                if (!catalogs.at(peer).at("configured").value(selection.at("component").get<std::string>(), false)) throw std::runtime_error("Complete this feature’s redundancy setup before editing through the shared IP.");
             auto prepared = action == "edit" ? prepareControlEdit(catalogs, selection, wallTimeMillis()) : prepareMappedControlCollection(catalogs, selection);
             const auto ownWorkspace = localWorkspaceStatus(), remoteWorkspace = requireSuccess(peer("GET", "/control-workspace-status", nullptr, {{"Cookie", cookie}}, 10));
             if (!ownWorkspace.value("ready_for_takeover", false) || !remoteWorkspace.value("ready_for_takeover", false) || ownWorkspace.at("digest") != remoteWorkspace.at("digest"))
@@ -595,7 +616,7 @@ private:
         const auto cookie = request.get_header_value("Cookie");
         if (remote) {
             if (request.method != "GET" || request.path != "/control-merge-catalog") throw std::invalid_argument("Unsupported control catalog request.");
-            const auto catalog = localControlCatalog(cookie);
+            const auto catalog = localControlCatalog(cookie, requestControlComponents(request));
             if (currentRole(etcd_) != role) throw std::runtime_error("The active server changed. Reopen setup.");
             jsonReply(response, catalog); return;
         }
@@ -605,13 +626,16 @@ private:
         if (controlPlanPending(records)) {
             jsonReply(response, {{"ok", true}, {"catalogs", Json::object()}, {"plan", readControlPlan(records)}, {"apply_available", true}, {"node_names", fs::exists(directory_.parent_path() / "member-names.json") ? readJson(directory_.parent_path() / "member-names.json") : Json::object()}}); return;
         }
-        Json catalogs{{member_, localControlCatalog(cookie)}, {other_, requireSuccess(peer("GET", "/control-merge-catalog", nullptr, {{"Cookie", cookie}}, 25))}};
+        const auto proposed = request.method == "POST" ? Json::parse(request.body) : Json::object();
+        const auto selection = proposed.contains("change") ? proposed.at("change") : proposed;
+        const auto components = proposed.contains("change") ? controlComponents(Json::array({selection.at("component")})) : request.method == "POST" ? controlComponents(selection.value("components", Json::array({"automation", "flow"}))) : requestControlComponents(request);
+        const auto catalogs = controlSourceCatalogs(cookie, components);
         Json result{{"ok", true}, {"catalogs", catalogs}, {"plan", readControlPlan(records)}, {"apply_available", true}, {"authority_revision", role.revision}};
+        result["components"] = components;
         const auto namesPath = directory_.parent_path() / "member-names.json";
         result["node_names"] = fs::exists(namesPath) ? readJson(namesPath) : Json::object();
         if (request.method == "POST") {
-            const auto proposed = Json::parse(request.body);
-            const auto selection = proposed.contains("change") ? proposed.at("change") : proposed;
+
             result["candidate"] = proposed.contains("change") ? prepareControlEdit(catalogs, selection, wallTimeMillis()) : prepareMappedControlCollection(catalogs, selection);
             const auto workspace = catalog();
             result["reference_report"] = reviewedControlReferenceReport(result.at("candidate").at("configuration"), workspace, selection.value("code_reference_reviews", Json::array()));
@@ -687,7 +711,7 @@ private:
             const auto id = body.at("id").get<std::string>();
             if (!std::regex_match(id, std::regex("[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}"))) throw std::invalid_argument("Invalid HMI setup operation.");
             const auto choices = body.at("choices"), expected = body.at("expected");
-            if (!choices.is_object() || choices.empty() || choices.size() > 20000) throw std::invalid_argument("Choose at least one HMI screen.");
+            if (!choices.is_object() || choices.size() > 20000) throw std::invalid_argument("Invalid HMI file selection.");
             Json catalogs{{member_, hmiLocal("catalog")}, {other_, hmiRemote("/hmi-merge-catalog", nullptr, cookie)}};
             Json manifest{{"files", Json::object()}, {"startup", body.at("startup")}};
             for (const auto &target : {member_, other_}) if (catalogs.at(target).at("revision") != expected.at(target)) throw std::runtime_error("HMI files changed after preview. Reopen setup.");
@@ -700,7 +724,7 @@ private:
                 manifest["files"][choice.key()] = catalogs.at(source).at("files").at(choice.key());
                 if (choice.key().rfind("screens/", 0) == 0) hasScreen = true;
             }
-            if (!hasScreen) throw std::invalid_argument("Choose at least one screen.");
+            if (!hasScreen && manifest.at("startup") != "") throw std::invalid_argument("An empty HMI result must have no startup screen.");
             current = {{"id", id}, {"phase", "preparing"}, {"manifest", manifest}, {"expected", expected}};
             if (current.dump().size() > 512 * 1024) throw std::invalid_argument("HMI setup collection is too large.");
             storeHmiPlan(current, role); // Both screen-sync loops now stop at their next quorum read.

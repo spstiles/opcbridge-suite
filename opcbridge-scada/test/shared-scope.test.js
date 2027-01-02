@@ -74,7 +74,7 @@ test('generic config file paths cannot bypass the shared scope; tag and connecti
 });
 
 test('shared UI exposes only pair features; direct addresses retain their normal permission-based tabs', () => {
-  const context = vm.createContext({ state: { sharedView: true, redundancyEditAccess: { allowed: true } }, hasPerm: () => true, canInitializeUsers: () => false });
+  const context = vm.createContext({ state: { sharedView: true, redundancyEditAccess: { enabled:true, allowed: true, control_features: {flow:true,automation:true} } }, hasPerm: () => true, canInitializeUsers: () => false });
   const from = client.indexOf('function canAccessUsersTab()');
   vm.runInContext(client.slice(from, client.indexOf('function canCreateReports()', from)), context);
   const entry = client.indexOf('function canAccessDataEntryTab()');
@@ -83,6 +83,7 @@ test('shared UI exposes only pair features; direct addresses retain their normal
   for (const name of standalone) assert.equal(context[`canAccess${name}Tab`](), false, name);
   for (const name of ['Configure', 'Workspace', 'Users', 'Logic', 'Flow']) assert.equal(context[`canAccess${name}Tab`](), true, name);
   context.state.sharedView = false;
+  context.state.redundancyEditAccess = {enabled:false,allowed:true};
   for (const name of standalone) assert.equal(context[`canAccess${name}Tab`](), true, name);
 });
 
@@ -122,11 +123,30 @@ test('shared bootstrap keeps a custom HMI port without fetching node-local serve
 test('direct SCADA cannot change Automation through generic file routes once redundancy is enabled',async()=>{
  let body;const results=[],forwarded=[];
  const context=vm.createContext({...policy,URL,Buffer,path:require('node:path'),crypto:{randomUUID:()=> 'test'},ADMIN_TOKEN:'',WRITE_TOKEN:'',
-  editAccess:()=>({enabled:true,allowed:false,shared_address:'192.168.217.140'}),readBody:async()=>Buffer.from(JSON.stringify(body)),
+  editAccess:()=>({enabled:true,allowed:false,shared_address:'192.168.217.140',control_features:{automation:true}}),readBody:async()=>Buffer.from(JSON.stringify(body)),
   sendJson:(_res,status)=>results.push(status),http:{request:options=>({on(){},end(){forwarded.push(options.path);}})}});
  const from=server.indexOf('function isAllowedOpcbridgePath(');vm.runInContext(server.slice(from,server.indexOf('const server = http.createServer',from)),context);
  for(const [route,value] of [['file',{path:'logic.json',content:'{}'}],['delete',{path:'logic.json'}],['rename',{from:'logic.json',to:'old.json'}]]){
   body=value;await context.proxy({url:'/api/opcbridge/config/'+route,method:'POST',headers:{}},{},{scheme:'http',host:'localhost',port:8080},'opcbridge');
  }
  assert.deepEqual(results,[403,403,403]);assert.equal(forwarded.length,0);
+});
+test('Flow and Automation tabs follow independent setup state, including empty setup',()=>{
+ const context=vm.createContext({state:{},hasPerm:()=>true});
+ const start=client.indexOf('function redundantControlFeature(');
+ vm.runInContext(client.slice(start,client.indexOf('function canAccessLoggerTab()',start)),context);
+ for(const flow of [false,true]) for(const automation of [false,true]) for(const shared of [false,true]){
+  context.state.sharedView=shared;
+  context.state.redundancyEditAccess={enabled:true,allowed:shared,control_features:{flow,automation}};
+  assert.equal(context.canAccessFlowTab(),flow===shared,`flow ${flow}, shared ${shared}`);
+  assert.equal(context.canAccessLogicTab(),automation===shared,`automation ${automation}, shared ${shared}`);
+ }
+});
+test('feature setup state is durable independently of the role grant',()=>{
+ const req={socket:{localAddress:'shared'}};
+ const options={exists:()=>true,read:file=>file.endsWith('status.json')?JSON.stringify({shared_address:'shared'}):file.endsWith('control-redundancy.json')?JSON.stringify({flow:true,automation:false}):''};
+ const access=policy.editAccess(req,options);
+ assert.equal(policy.controlFeatureRedundant(access,'flow'),true);
+ assert.equal(policy.controlFeatureRedundant(access,'automation'),false);
+ assert.equal(policy.controlFeatureRedundant({...access,enabled:false},'flow'),false);
 });

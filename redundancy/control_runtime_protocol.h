@@ -1,5 +1,5 @@
 #pragma once
-#include "control_config.h"
+#include "control_scope.h"
 namespace opcbridge::redundancy {
 inline bool controlRuntimePhaseAllowed(const std::string &phase, const std::string &action) {
     if (action == "status") return true;
@@ -22,6 +22,7 @@ inline Json controlRuntimeProof(const Json &plan, const std::string &member, con
     if ((phase == "preparing" || phase == "prepared") && action != "status" && plan.at("authority") != authority)
         throw std::runtime_error("The active server changed before control commit.");
     const auto component = request.at("component").get<std::string>();
+    if (!controlIncludes(plan, component)) throw std::runtime_error("This component is not part of the control operation.");
     Json configuration;
     if (component == "automation") configuration = plan.at("candidate").at("automation");
     else if (component == "flow") configuration = {{"drafts", plan.at("candidate").at("drafts")}, {"deployed", plan.at("candidate").at("deployed")}};

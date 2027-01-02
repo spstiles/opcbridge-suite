@@ -131,6 +131,7 @@ extern "C" {
 
 #include "redundancy_system_tags.h"
 #include "control_execution_gate.h"
+#include "control_feature_scope.h"
 #include "automation_install.h"
 #include "../redundancy/control_runtime_protocol.h"
 using json = nlohmann::json;
@@ -139,19 +140,22 @@ static const RedundancySessions redundancySessions(std::getenv("OPCBRIDGE_SHARED
                                                    std::getenv("OPCBRIDGE_SHARED_SESSION_HOST"));
 static RedundancyIoAuthorityFile redundancyIo(std::getenv("OPCBRIDGE_REDUNDANCY_AUTHORITY_FILE"), true);
 static ControlExecutionGate controlExecutionGate;
+static ControlFeatureScope automationFeatureScope("/etc/opcbridge/control-redundancy.json");
 
 struct RedundancyIoScope {
     using Ticket = RedundancyIoAuthorityFile::Ticket;
     static thread_local const RedundancyIoScope *current;
     const RedundancyIoScope *previous;
     std::optional<Ticket> ticket;
+    bool local_automation = false;
     ControlExecutionGate::Generation execution_generation;
     ControlExecutionGate::Lease execution;
 
     explicit RedundancyIoScope(std::optional<Ticket> queued = std::nullopt,
-                              std::optional<ControlExecutionGate::Generation> generation = std::nullopt)
+                              std::optional<ControlExecutionGate::Generation> generation = std::nullopt, bool localAutomation = false)
         : previous(current), ticket(previous ? previous->ticket :
               (queued ? queued : (redundancyIo.enabled() ? redundancyIo.admit() : std::nullopt))),
+          local_automation(previous ? previous->local_automation : localAutomation),
           execution_generation(previous ? previous->execution_generation : generation.value_or(controlExecutionGate.admit().value_or(0))),
           execution(controlExecutionGate.enter(execution_generation))
     {
@@ -168,6 +172,18 @@ static bool plc_io_authorized()
     if (scope ? !controlExecutionGate.allowed(scope->execution_generation) : !controlExecutionGate.admit()) return false;
     if (!redundancyIo.enabled()) return true;
     return scope ? (scope->ticket && redundancyIo.canDispatch(*scope->ticket)) : redundancyIo.admit().has_value();
+}
+
+static bool automation_execution_authorized() {
+    const auto *scope = RedundancyIoScope::current;
+    if (scope ? !controlExecutionGate.allowed(scope->execution_generation) : !controlExecutionGate.admit()) return false;
+    return !automationFeatureScope.enabled("automation") || plc_io_authorized();
+}
+
+static bool mqtt_io_authorized() {
+    const auto *scope = RedundancyIoScope::current;
+    return scope && scope->local_automation && !automationFeatureScope.enabled("automation")
+        ? automation_execution_authorized() : plc_io_authorized();
 }
 
 // Zero records admission while standalone (or without authority). Queued work
@@ -751,6 +767,7 @@ struct MqttPublishJob {
     bool hadPrev = false;
     RedundancyIoScope::Ticket authority = capture_dispatch_authority();
     ControlExecutionGate::Generation execution_generation = capture_execution_generation();
+    bool local_automation = RedundancyIoScope::current && RedundancyIoScope::current->local_automation;
 };
 
 static MqttConfig g_mqttCfg;
@@ -1316,7 +1333,7 @@ static bool mqtt_publish_topic_value(const std::string &conn_id,
                                      const std::string &topic,
                                      const std::string &payload) {
     RedundancyIoScope dispatch;
-    if (!plc_io_authorized()) return false;
+    if (!mqtt_io_authorized()) return false;
     const std::string t = trim_copy(topic);
     if (t.empty()) return false;
     if (!g_mqtt || !g_mqttCfg.enabled) return false;
@@ -6956,7 +6973,7 @@ bool write_tag_by_name(std::vector<DriverContext> &drivers,
 
     if ((to_lower_copy(trim_copy(conn.driver)) == "mqtt" || g_mqttKnownConnectionIds.count(conn_id) ||
          g_mqttPublicationTopicsByConn.count(conn_id) ||
-         mqtt_connection_known_from_inputs(conn_id)) && !plc_io_authorized())
+         mqtt_connection_known_from_inputs(conn_id)) && !mqtt_io_authorized())
         return fail("MQTT write denied: no confirmed active role.");
 
     if (!found) {
@@ -10499,7 +10516,7 @@ static LogicReferenceValidation apply_logic_memory_writes(
     std::mutex &mqttQueueMutex)
 {
     LogicReferenceValidation out;
-    if (!plc_io_authorized()) { out.error = "Automation paused: no confirmed active role."; return out; }
+    if (!automation_execution_authorized()) { out.error = "Automation paused: no confirmed active role."; return out; }
     std::vector<std::string> errors;
     std::vector<std::array<std::string, 3>> calls;
     std::string callError;
@@ -10509,7 +10526,7 @@ static LogicReferenceValidation apply_logic_memory_writes(
     }
 
     for (const auto &call : calls) {
-        if (!plc_io_authorized()) { out.error = "Automation paused: active authority expired."; return out; }
+        if (!automation_execution_authorized()) { out.error = "Automation paused: active authority expired."; return out; }
         std::string conn;
         std::string name;
         std::string argError;
@@ -10580,7 +10597,7 @@ static LogicReferenceValidation apply_logic_memory_writes(
                 continue;
             }
 
-            if (!plc_io_authorized()) { out.error = "Automation paused: active authority expired."; return out; }
+            if (!automation_execution_authorized()) { out.error = "Automation paused: active authority expired."; return out; }
             std::string writeErr;
             if (!write_tag_by_name(drivers, conn, name, valueText, tagTable, driverMutex, &writeErr)) {
                 if (errors.size() < 5) errors.push_back("Write failed: " + conn + ":" + name + (writeErr.empty() ? "" : " - " + writeErr));
@@ -10611,6 +10628,10 @@ static LogicReferenceValidation apply_logic_memory_writes(
         }
 
         const bool immediateLogicWrite = is_memory_tag(cfg) || driverName == "mqtt";
+        if (!immediateLogicWrite && !plc_io_authorized()) {
+            if (errors.size() < 5) errors.push_back("PLC write denied: no confirmed active role.");
+            continue;
+        }
         if (!immediateLogicWrite && g_logicAsyncWriteEnqueue) {
             std::string queueErr;
             if (!g_logicAsyncWriteEnqueue(conn, name, valueText, &queueErr)) {
@@ -10626,7 +10647,7 @@ static LogicReferenceValidation apply_logic_memory_writes(
         }
 
         // Reuse the canonical write path (same behavior as POST /write).
-        if (!plc_io_authorized()) { out.error = "Automation paused: active authority expired."; return out; }
+        if (!automation_execution_authorized()) { out.error = "Automation paused: active authority expired."; return out; }
         std::string writeErr;
         if (!write_tag_by_name(drivers, conn, name, valueText, tagTable, driverMutex, &writeErr)) {
             if (errors.size() < 5) errors.push_back("Write failed: " + conn + ":" + name + (writeErr.empty() ? "" : " - " + writeErr));
@@ -10947,8 +10968,8 @@ static void logic_run_validation_cycle(const std::set<std::string> &tagKeys,
                                        std::mutex *uaQueueMutex,
                                        std::deque<MqttPublishJob> *mqttQueue,
                                        std::mutex *mqttQueueMutex) {
-    RedundancyIoScope executionAuthority;
-    if (!plc_io_authorized()) return;
+    RedundancyIoScope executionAuthority(std::nullopt, std::nullopt, !automationFeatureScope.enabled("automation"));
+    if (!automation_execution_authorized()) return;
     std::vector<size_t> due;
     uint64_t revision = 0;
     {
@@ -10969,7 +10990,7 @@ static void logic_run_validation_cycle(const std::set<std::string> &tagKeys,
     if (due.empty()) return;
 
     for (size_t idx : due) {
-        if (!plc_io_authorized()) break;
+        if (!automation_execution_authorized()) break;
         const auto started = std::chrono::steady_clock::now();
         int64_t nowMs = system_wall_now_ms();
         std::string engine;
@@ -11147,7 +11168,7 @@ static void logic_run_validation_cycle(const std::set<std::string> &tagKeys,
         }
 
         const int64_t durationMs = steady_elapsed_ms(started);
-        if (!plc_io_authorized()) break;
+        if (!automation_execution_authorized()) break;
         if (ok && kind == "block") {
             retainedVars = variables;
         }
@@ -11643,7 +11664,7 @@ void mqtt_publish_raw(const std::string &topic,
     if (!g_mqtt) return;
 
     std::lock_guard<std::mutex> lock(g_mqttMutex);
-    if (!plc_io_authorized()) return;
+    if (!mqtt_io_authorized()) return;
 
     int rc = mosquitto_publish(
         g_mqtt,
@@ -15193,6 +15214,7 @@ static void validate_flow_install_references(const json &configuration, const st
 static std::unique_ptr<AutomationInstallRuntime> make_automation_install_runtime(
     const std::string &root, AutomationInstallRuntime::Validate validate)
 {
+    automationFeatureScope.configurePath(fs::path(root) / "control-redundancy.json");
     return std::make_unique<AutomationInstallRuntime>(root, controlExecutionGate, std::move(validate), [] {
         std::lock_guard<std::mutex> lock(g_logicMutex);
         if (!g_logicState.config_loaded || !g_logicState.last_load_ok || g_logicLoadedConfiguration.is_null())
@@ -26615,12 +26637,12 @@ window.addEventListener("load", startAutoRefresh);
                             else if (action == "pause") automationInstaller->pause(operation);
                             else if (action == "write") automationInstaller->write(operation, proof.at("configuration"));
                             else if (action == "reload") automationInstaller->reload(operation, proof.at("configuration"));
-                            else if (action == "resume") automationInstaller->resume(operation);
+                            else if (action == "resume") { automationFeatureScope.enable("automation"); automationInstaller->resume(operation); }
                             else if (action == "cancel") automationInstaller->cancel(operation);
                             else if (action != "status") throw std::runtime_error("Unsupported Automation installation step.");
                             json loaded;
                             { std::lock_guard<std::mutex> lock(g_logicMutex); loaded = g_logicLoadedConfiguration; }
-                            send(200, {{"ok", true}, {"protocol", 1}, {"operation_id", operation}, {"fenced", automationInstaller->fenced()}, {"loaded", loaded}});
+                            send(200, {{"ok", true}, {"protocol", 1}, {"operation_id", operation}, {"fenced", automationInstaller->fenced()}, {"redundant", automationFeatureScope.enabled("automation")}, {"loaded", loaded}});
                         } catch (const std::exception &error) { send(409, {{"ok", false}, {"error", error.what()}}); }
                     });
                     svr.Get("/redundancy/automation-config", [&](const httplib::Request &req, httplib::Response &res) {
@@ -26641,7 +26663,7 @@ window.addEventListener("load", startAutoRefresh);
                             auto config = fs::exists(path) ? load_json_with_comments(path) : json{{"version", 2}, {"scripts", json::array()}, {"blocks", json::array()}};
                             std::string error;
                             if (!validate_logic_json(config.dump(), error)) throw std::runtime_error(error);
-                            send(200, {{"ok", true}, {"automation", config}});
+                            send(200, {{"ok", true}, {"automation", config}, {"redundant", automationFeatureScope.enabled("automation")}});
                         } catch (const std::exception &error) {
                             send(500, {{"ok", false}, {"error", error.what()}});
                         }
@@ -33194,8 +33216,8 @@ window.addEventListener("load", startAutoRefresh);
 	                }
 
 	                for (auto &j : local) {
-                        RedundancyIoScope publicationAuthority(j.authority, j.execution_generation);
-                        if (!plc_io_authorized()) continue;
+                        RedundancyIoScope publicationAuthority(j.authority, j.execution_generation, j.local_automation);
+                        if (!mqtt_io_authorized()) continue;
 	                    bool pub = mqtt_publish_snapshot(
 	                        j.snap,
 	                        j.hadPrev ? &j.prev : nullptr

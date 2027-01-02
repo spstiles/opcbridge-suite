@@ -13,8 +13,17 @@ function editAccess(req, { read = file => fs.readFileSync(file, 'utf8'), exists 
   if (!shared && enabled) {
     try { shared = read('/etc/opcbridge-quorum/role.env').match(/^OPCBRIDGE_SHARED_IP=["']?([^\s"']+)/m)?.[1] || ''; } catch {}
   }
+  let control_features = {flow: false, automation: false};
+  const scopeFile = '/etc/opcbridge/control-redundancy.json';
+  if (enabled && exists(scopeFile)) {
+    try {
+      const value = JSON.parse(read(scopeFile));
+      if (typeof value.flow !== 'boolean' || typeof value.automation !== 'boolean') throw Error('Invalid feature setup state');
+      control_features = {flow: value.flow, automation: value.automation};
+    } catch { control_features = {flow: true, automation: true}; }
+  }
   const address = String(req.socket?.localAddress || '').replace(/^::ffff:/, '');
-  return { enabled, shared_address: shared, via_shared_address: Boolean(enabled && shared && address === shared), allowed: !enabled || Boolean(shared && address === shared) };
+  return { enabled, control_features, shared_address: shared, via_shared_address: Boolean(enabled && shared && address === shared), allowed: !enabled || Boolean(shared && address === shared) };
 }
 function editError(access) {
   return { ok: false, code: 'shared_address_required', shared_address: access.shared_address,
@@ -25,6 +34,7 @@ module.exports = { editAccess, editError };
 // The shared address represents the pair, not the currently active computer.
 const sharedTabs = Object.freeze(['overview', 'configure', 'workspace', 'users', 'flow', 'logic']);
 function isSharedAccess(access) { return Boolean(access?.enabled && access?.allowed && access?.shared_address); }
+function controlFeatureRedundant(access, component) { return Boolean(access?.enabled && access?.control_features?.[component]); }
 function localFeatureError() {
   return { ok: false, code: 'direct_address_required',
     error: 'This feature belongs to an individual server. Open that computer’s direct SCADA address to use it.' };
@@ -43,4 +53,4 @@ function sharedConfigFileAllowed(value) {
   const normalized = require('path').posix.normalize(String(value || '').replace(/\\/g, '/'));
   return !/[\x00-\x1f]/.test(normalized) && /^(?:connections|tags)\/.+/.test(normalized);
 }
-Object.assign(module.exports, { sharedTabs, isSharedAccess, localFeatureError, sharedApiAllowed, sharedCoreAllowed, sharedConfigFileAllowed });
+Object.assign(module.exports, { sharedTabs, isSharedAccess, localFeatureError, sharedApiAllowed, sharedCoreAllowed, sharedConfigFileAllowed, controlFeatureRedundant });

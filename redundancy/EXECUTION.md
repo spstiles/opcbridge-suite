@@ -1,16 +1,18 @@
 # Flow and Automation execution authority
 
-This is the first stage of Flow/Automation redundancy. It provides execution
-fencing, not configuration merging or stateful takeover. Their shared-IP tabs
-remain unavailable until those additional stages are implemented and tested.
+Flow and Automation have independent setup and execution scope. Definition
+merging and coordinated online editing are implemented; stateful takeover and
+offline/replacement integration are still unfinished.
 
 ## Current execution boundary
 
-Both runtimes recognize the existing local role grant. A configured redundant
-installation may start work only with a current confirmed active grant. A
-standalone installation continues executing without a grant. The core and Flow
+Only features explicitly set up for redundancy require the existing local role
+grant. A configured redundant feature may start work only with a current
+confirmed active grant. Local-only feature execution remains independent of the
+pair role. Physical bridge polling and PLC writes retain their primary-only
+authority check in all modes. The core and Flow
 also detect installed `/etc/opcbridge-quorum/role.env`, so enabling redundancy
-cannot leave an already-running Flow service executing as standalone merely
+cannot leave an already-configured redundant Flow executing as standalone merely
 because it did not inherit the bridge's service environment. Once detected,
 removal or unreadable role configuration cannot silently release the guard in
 that process. The grant still requires the existing root ownership, boot ID,

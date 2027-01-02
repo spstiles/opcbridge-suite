@@ -11,11 +11,12 @@ inline Json prepareControlEdit(const Json &catalogs, const Json &change, std::in
         (void)value;
         if (!allowed.count(key)) throw std::invalid_argument("Unknown control edit field.");
     }
+    const auto components = controlComponents(Json::array({change.at("component")}));
     const auto expected = change.at("expected_revisions");
     if (!expected.is_object() || expected.size() != 2) throw std::invalid_argument("Both control revisions are required.");
     Json configuration;
     for (const auto *peer : {"peer1", "peer2"}) {
-        const auto current = normalizeControlConfiguration(catalogs.at(peer).at("configuration"));
+        const auto current = scopedControlConfiguration(catalogs.at(peer).at("configuration"), components);
         const auto revision = controlRevision(current);
         if (catalogs.at(peer).at("revision") != revision || expected.at(peer) != revision)
             throw std::invalid_argument("Control definitions changed while editing. Reload before saving.");
@@ -62,6 +63,6 @@ inline Json prepareControlEdit(const Json &catalogs, const Json &change, std::in
         }
     } else throw std::invalid_argument("Unknown control component.");
     configuration = normalizeControlConfiguration(std::move(configuration));
-    return {{"configuration", configuration}, {"revision", controlRevision(configuration)}, {"expected_revisions", expected}};
+    return {{"configuration", configuration}, {"revision", controlRevision(configuration)}, {"expected_revisions", expected}, {"components", components}};
 }
 } // namespace opcbridge::redundancy

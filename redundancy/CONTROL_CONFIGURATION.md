@@ -3,14 +3,16 @@
 The in-development backend supports comparison, preparation and coordinated
 installation through authenticated peer/runtime RPCs and quorum transactions.
 SCADA exposes the source/result merge and coordinated apply workflow.
-Shared-IP Flow and Automation editors now coordinate online edits across both
-servers. Offline edit convergence and runtime-state takeover remain unfinished.
+Flow and Automation redundancy are independent, explicit setup steps. Before a
+feature is set up its editor remains at each direct SCADA address; after setup it
+uses the shared address. Offline edit convergence and runtime-state takeover
+remain unfinished.
 
 ## Source catalogs
 
 The native peer service reads saved Automation definitions from the local core
-and saved Flow definitions from the Flow service. Failure to read either service
-fails the preview; unavailable data is never represented as an empty collection.
+and saved Flow definitions from the Flow service. Each setup reads only its
+selected component. Failure to read a selected service fails the preview; unavailable data is never represented as an empty collection.
 A fresh installation with genuinely empty collections is supported.
 
 Automation includes both scripts and blocks and preserves their ordering and
@@ -383,3 +385,41 @@ this does not add a general-purpose firewall for the component's native ports.
 
 Both servers must be reachable and already have matching control definitions.
 This is not continuous background convergence or runtime-state takeover yet.
+
+## Independent setup and empty results
+
+SCADA has separate **Set up redundant Flows** and **Set up redundant Automation**
+actions. Neither feature is implicitly enabled by enrolling the server pair.
+The setup selection is authoritative: an empty result is valid even when source
+items exist, and when both sources are empty. Applying an empty result completes
+that feature's setup and enables creating new shared definitions. Workspace and
+HMI setup accept empty results too; an empty HMI collection has no startup screen.
+There is no separate start-empty action. Existing recovery copies are retained.
+
+A control plan records immutable `components`. Catalog revisions, participant
+backups and runtime verification cover only those components. A Flow-only setup
+does not validate, pause, replace or reload local Automation, and Automation-only
+setup does not contact the Flow service. Online edits use the same component
+boundary. Native edit requests require that feature's setup on both peers.
+
+The runtimes persist their completed feature state in
+`/etc/opcbridge/control-redundancy.json` before releasing the installation pause.
+Atomic updates use a process-shared file lock so enabling one feature preserves
+the other. Invalid state fails closed; a running process cannot lose a detected
+enabled state when the file disappears. SCADA reads this state for tab visibility
+and API editing restrictions, including after browser refresh or process restart.
+This internal state is monotonic in this draft: reverting a configured feature
+to local mode is not an exposed action.
+
+Local Flow execution and local Automation evaluation continue without a pair
+role grant. Local Automation memory/MQTT work is distinguished from redundant
+execution, including queued MQTT publications. Physical PLC polling and writes
+still require the confirmed active core role; making a feature local does not
+authorize a standby bridge to control the same PLC. Inputs obtained through the
+local bridge therefore still follow that bridge's polling role. Independently
+connected Flow MQTT inputs and email outputs follow the local Flow feature.
+
+Feature-state restoration and definition catch-up on replacement/offline peers
+still need integration. Existing pre-feature-scope test installations should
+review and complete each feature's setup explicitly. This is not production
+admission/stateful takeover validation.

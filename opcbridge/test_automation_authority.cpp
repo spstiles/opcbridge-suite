@@ -32,7 +32,24 @@ int main() {
     std::mutex driversMutex, uaMutex, mqttMutex; std::deque<UaUpdate> ua; std::deque<MqttPublishJob> mqtt;
     int physicalWrites = 0;
     g_logicAsyncWriteEnqueue = [&](const auto &, const auto &, const auto &, auto *) { ++physicalWrites; return true; };
+    automationFeatureScope.configurePath(root / "control-redundancy.json");
     assert(load_logic_config(root.string(), true));
+    MqttPublishJob localPublication;
+    if (guarded) {
+        { RedundancyIoScope local(std::nullopt, std::nullopt, true);
+          assert(mqtt_io_authorized()); assert(!plc_io_authorized());
+          localPublication = MqttPublishJob{}; assert(localPublication.local_automation); }
+        logic_run_validation_cycle({make_tag_key("PLC", "Output"), make_tag_key("_memory", "Output")}, {}, {}, {},
+            &drivers, &table, &driversMutex, &ua, &uaMutex, &mqtt, &mqttMutex);
+        assert(physicalWrites == 0);
+        assert(std::get<int32_t>(table.at(make_tag_key("_memory", "Output")).value) == 42);
+        assert(g_logicState.scripts[0].runs_total == 1);
+        table.at(make_tag_key("_memory", "Output")).value = int32_t{1};
+        g_logicState.scripts[0].runs_total = 0; g_logicState.scripts[0].last_run_ms = 0;
+        automationFeatureScope.enable("automation");
+        { RedundancyIoScope stale(localPublication.authority, localPublication.execution_generation, localPublication.local_automation);
+          assert(!mqtt_io_authorized()); }
+    }
     const MqttPublishJob oldPublication;
     controlExecutionGate.pause();
     assert(controlExecutionGate.fenced());

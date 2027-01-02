@@ -1,5 +1,6 @@
 #pragma once
 #include "control_install.h"
+#include "control_scope.h"
 
 namespace opcbridge::redundancy {
 struct ControlApplyHooks {
@@ -22,6 +23,7 @@ public:
         const auto configuration = normalizeControlConfiguration(candidate.at("configuration"));
         if (controlRevision(configuration) != candidate.at("revision")) throw std::invalid_argument("The prepared control collection changed.");
         const auto expected = candidate.at("expected_revisions");
+        const auto components = controlComponents(candidate.value("components", Json::array({"automation", "flow"})));
         const auto workspace = candidate.value("workspace_revision", Json(nullptr));
         if (!workspace.is_null() && (!workspace.is_string() || !std::regex_match(workspace.get<std::string>(), std::regex("[a-f0-9]{64}"))))
             throw std::invalid_argument("Invalid applied Workspace revision.");
@@ -31,7 +33,7 @@ public:
                 throw std::invalid_argument("Invalid control source revision.");
         const auto authority = confirmedAuthority(), previous = hooks_.readPlan();
         if (!previous.is_null() && previous.at("operation_id") == operation) {
-            if (previous.at("candidate") != configuration || previous.at("expected_revisions") != expected || previous.value("workspace_revision", Json(nullptr)) != workspace)
+            if (previous.at("candidate") != configuration || previous.at("expected_revisions") != expected || previous.value("workspace_revision", Json(nullptr)) != workspace || controlComponents(previous.value("components", Json::array({"automation", "flow"}))) != components)
                 throw std::runtime_error("That control operation already has a different collection.");
             return previous;
         }
@@ -39,6 +41,7 @@ public:
             throw std::runtime_error("Finish the pending control installation before starting another.");
         Json plan{{"operation_id", operation}, {"phase", "preparing"}, {"candidate", configuration},
             {"candidate_revision", candidate.at("revision")}, {"expected_revisions", expected}, {"authority", authority}};
+        plan["components"] = components;
         if (!workspace.is_null()) plan["workspace_revision"] = workspace;
         save(previous, plan, authority); return plan;
     }
