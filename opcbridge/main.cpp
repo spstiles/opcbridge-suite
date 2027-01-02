@@ -26606,7 +26606,7 @@ window.addEventListener("load", startAutoRefresh);
                                 throw std::runtime_error("The control operation changed during authorization.");
                             const auto action = proof.at("action").get<std::string>(), operation = proof.at("operation_id").get<std::string>();
                             if (proof.at("component") == "flow") {
-                                if (action == "validate" || action == "write" || action == "reload") {
+                                if ((action == "validate" || action == "write" || action == "reload") && !proof.value("draft_only", false)) {
                                     std::set<std::string> tags, writable, systems, mqttConnections;
                                     {
                                         std::lock_guard<std::mutex> lock(driverMutex);

@@ -63,6 +63,6 @@ inline Json prepareControlEdit(const Json &catalogs, const Json &change, std::in
         }
     } else throw std::invalid_argument("Unknown control component.");
     configuration = normalizeControlConfiguration(std::move(configuration));
-    return {{"configuration", configuration}, {"revision", controlRevision(configuration)}, {"expected_revisions", expected}, {"components", components}};
+    return {{"configuration", configuration}, {"revision", controlRevision(configuration)}, {"expected_revisions", expected}, {"components", components}, {"draft_only", component == "flow" && action == "save_draft"}};
 }
 } // namespace opcbridge::redundancy

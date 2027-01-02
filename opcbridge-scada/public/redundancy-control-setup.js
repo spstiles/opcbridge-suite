@@ -123,8 +123,8 @@
     document.body.appendChild(overlay);
     const get = selector => overlay.querySelector(selector), content = get('[data-content]'), status = get('[data-status]'), reviewResult = get('[data-review-result]');
     const close = get('[data-close]'), reload = get('[data-reload]'), review = get('[data-review]'), apply = get('[data-apply]'), cancel = get('[data-cancel]');
-    let draft, names = {}, plan, busy = false, reviewed = false, available = false, dragged;
-    close.onclick = () => { if (!busy) { overlay.remove(); options.onClose?.(); } }; close.focus();
+    let draft, names = {}, plan, busy = false, reviewed = false, available = false, dragged, lastFailure = null, startUnconfirmed = false;
+    close.onclick = () => { if (!busy) { overlay.remove(); options.onClose?.(lastFailure, { pending: Boolean(pending()), startUnconfirmed }); } }; close.focus();
     const add = (parent, tag, text = '', className = '') => {
       const node = document.createElement(tag); node.textContent = text; node.className = className; parent.appendChild(node); return node;
     };
@@ -141,7 +141,7 @@
       review.disabled = value; apply.disabled = value || (!pending() && !reviewed) || !available; cancel.disabled = value;
     };
     const changed = () => {
-      reviewed = false; reviewResult.hidden = true; apply.disabled = true;
+      lastFailure = null; reviewed = false; reviewResult.hidden = true; apply.disabled = true;
       status.textContent = 'Review the result before applying.';
     };
     const showPlan = () => {
@@ -263,6 +263,7 @@
     };
     async function load() {
       reviewed = false; reviewResult.hidden = true;
+      lastFailure = null;
       setBusy(true); status.textContent = 'Reading both source collections…';
       try {
         const catalog = await options.apiGet('/api/redundancy/control-preview' + ((options.component || options.change?.component) ? '?component=' + encodeURIComponent(options.component || options.change.component) : ''), { timeoutMs: 45000 });
@@ -275,18 +276,19 @@
         } else if (draft) renderChoices(); showPlan();
         status.textContent = pending() ? `${phaseText[plan.phase] || 'An operation is pending.'} Resume the saved operation below.` : 'Choose the result, then review it before applying.';
         if (!available) status.textContent = 'Update the redundancy services on both servers before applying these definitions.';
-      } catch (error) { status.textContent = error.message; }
+      } catch (error) { lastFailure = error; status.textContent = error.message; }
       finally { setBusy(false); }
     }
     async function run(body) {
       if (busy || !available) return;
       let operation = body.operation_id || null;
+      lastFailure = null; startUnconfirmed = !operation;
       setBusy(true); status.textContent = body.action === 'cancel' ? phaseText.cancelling : 'Starting the saved control operation…';
       try {
         let response = await options.apiPostJson('/api/redundancy/control-apply', body, { timeoutMs: 620000 });
         plan = response.plan;
         if (!plan?.operation_id || !phaseText[plan.phase]) throw new Error('The server returned an incomplete operation status.');
-        operation = plan.operation_id;
+        operation = plan.operation_id; startUnconfirmed = false;
         while (!terminal(plan.phase)) {
           showPlan(); status.textContent = `${phaseText[plan.phase] || 'Applying…'} Keep this window open.`;
           response = await options.apiPostJson('/api/redundancy/control-apply', { action: 'step', operation_id: operation }, { timeoutMs: 620000 });
@@ -298,9 +300,11 @@
         options.onComplete?.(plan);
         if (options.change) reload.hidden = true;
       } catch (error) {
+        lastFailure = error;
         try {
           const state = await options.apiGet('/api/redundancy/control-apply', { timeoutMs: 30000 });
           if (state.plan && (!options.change || (operation && state.plan.operation_id === operation)) && (!terminal(state.plan.phase) || state.plan.operation_id === operation)) plan = state.plan;
+          if (!operation && (!state.plan || terminal(state.plan.phase)) && error.status >= 400 && error.status < 500) startUnconfirmed = false;
         } catch { /* Retain the known operation; reopening can recover it from the servers. */ }
         reviewed = false; showPlan();
         status.textContent = `${error.message}${pending() ? ' The operation is saved. Retry below or cancel an uncommitted preparation.' : options.change ? ' The save was not confirmed. Check Redundancy setup for a pending operation before retrying.' : ' Reload sources before trying again.'}`;
@@ -308,11 +312,15 @@
     }
     review.onclick = async () => {
       if (!draft || busy) return;
+      lastFailure = null;
       try {
         const selected = currentSelection(); setBusy(true);
         const preview = await options.apiPostJson('/api/redundancy/control-preview', options.change ? { change: selected } : selected, { timeoutMs: 60000 });
         const referenceIssues = preview.reference_report?.issues || [];
         if (referenceIssues.length) {
+          const describe = issue => `${issue.name || 'Flow'}: ${['manual_code_review', 'runtime_reference_review'].includes(issue.problem) ? 'code references need review' : issue.problem.replaceAll('_', ' ')}${issue.tag ? ' — ' + issue.tag : ''}`;
+          lastFailure = new Error(`Reference review required: ${referenceIssues.slice(0, 3).map(describe).join('; ')}${referenceIssues.length > 3 ? '; additional issues are listed in the dialog' : ''}`);
+          lastFailure.code = 'reference_review_required'; lastFailure.referenceIssues = referenceIssues;
           reviewResult.replaceChildren();
           add(reviewResult, 'p', 'Reference review required before applying:');
           const list = add(reviewResult, 'ul');
@@ -391,7 +399,7 @@
         }
         reviewResult.hidden = false; reviewed = true;
         status.textContent = 'Review complete. Apply will pause execution, install the selected definitions and verify both servers before resuming.';
-      } catch (error) { reviewed = false; status.textContent = error.message; }
+      } catch (error) { lastFailure = error; reviewed = false; status.textContent = error.message; }
       finally { setBusy(false); }
     };
     apply.onclick = () => {
@@ -411,8 +419,17 @@
       if (root.document.getElementById('redundantControlSetup')) { reject(new Error('Finish the open control operation before saving another edit.')); return; }
       let completed = false;
       open({ ...options, change,
-        onComplete: plan => { completed = true; resolve(plan); },
-        onClose: () => { if (!completed) reject(new Error('Save was not completed. Your editor changes have been kept. Check Redundancy setup for a pending operation before retrying.')); }
+        onComplete: plan => {
+          if (plan.phase !== 'completed') { reject(new Error('Save preparation was cancelled. Your editor changes have been kept.')); return; }
+          completed = true; resolve(plan);
+        },
+        onClose: (failure, state) => {
+          if (completed) return;
+          const message = failure?.message ? `Save failed: ${failure.message}` : 'Save was not completed.';
+          const error = new Error(`${message} Your editor changes have been kept.${state.pending || state.startUnconfirmed ? ' Check Redundancy setup for a pending operation before retrying.' : ''}`);
+          if (failure) { error.cause = failure; error.status = failure.status; }
+          reject(error);
+        }
       }).catch(reject);
     });
   }

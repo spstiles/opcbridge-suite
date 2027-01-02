@@ -515,9 +515,10 @@ int main()
         check(applicationA->controlConfiguration["automation"] != applicationB->controlConfiguration["automation"]);
         const auto editCatalogs = requireSuccess(mergeCall("GET", "/control-merge-preview?component=flow")).at("catalogs");
         Json flowEdit{{"expected_revisions", {{"peer1", editCatalogs["peer1"]["revision"]}, {"peer2", editCatalogs["peer2"]["revision"]}}},
-            {"component", "flow"}, {"action", "save_draft"}, {"definition", {{"id", "editor-draft"}, {"name", "Saved editor draft"}, {"enabled", true}, {"mode", "active"}, {"nodes", Json::array()}, {"edges", Json::array()}}}};
+            {"component", "flow"}, {"action", "save_draft"}, {"definition", {{"id", "editor-draft"}, {"name", "Saved editor draft"}, {"enabled", true}, {"mode", "active"}, {"nodes", Json::array({{{"id", "input"}, {"type", "opc_tag_input"}, {"config", {{"connection_id", "not-selected"}, {"tag_name", "not-selected"}}}}})}, {"edges", Json::array()}}}};
         const auto editPreview = requireSuccess(mergeCall("POST", "/control-merge-preview", {{"change", flowEdit}}));
         check(editPreview.at("candidate").at("configuration").at("drafts").size() == 1);
+        check(editPreview.at("reference_report").at("complete") == true);
         check(applicationA->controlConfiguration.at("drafts").empty());
         const auto editOperation = "92345678-1234-1234-1234-123456789abc";
         check(requireSuccess(mergeCall("POST", "/control-merge-apply", {{"action", "edit"}, {"operation_id", editOperation}, {"change", flowEdit}})).at("phase") == "preparing");
@@ -528,6 +529,13 @@ int main()
         check(applicationB->controlConfiguration["automation"]["scripts"][0]["source"] == "setTag('PLC','Output',2);");
         check(applicationB->loadedControlConfiguration["automation"] == applicationB->controlConfiguration["automation"]);
         check(mergeCall("POST", "/control-merge-preview", {{"change", flowEdit}}).status != 200); // A stale editor cannot overwrite the accepted edit.
+        const auto deploymentCatalogs = requireSuccess(mergeCall("GET", "/control-merge-preview?component=flow")).at("catalogs");
+        const Json unfinishedDeploy{{"component", "flow"}, {"action", "deploy"}, {"id", "editor-draft"},
+            {"expected_revisions", {{"peer1", deploymentCatalogs["peer1"]["revision"]}, {"peer2", deploymentCatalogs["peer2"]["revision"]}}}};
+        check(requireSuccess(mergeCall("POST", "/control-merge-preview", {{"change", unfinishedDeploy}})).at("reference_report").at("complete") == false);
+        check(mergeCall("POST", "/control-merge-apply", {{"action", "edit"}, {"operation_id", "52345678-1234-1234-1234-123456789abc"}, {"change", unfinishedDeploy}}).status != 200);
+        check(applicationA->controlConfiguration.at("deployed").empty() && applicationB->controlConfiguration.at("deployed").empty());
+
         check(loopbackRequest(first->statusPort(), "GET", "/hmi-merge-preview").status == 403);
         applicationA->set("Only first.screen", "first screen");
         applicationB->set("Only second.screen", "second screen");

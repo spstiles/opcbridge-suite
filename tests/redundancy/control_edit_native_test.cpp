@@ -14,12 +14,14 @@ int main() {
   check(saved["configuration"]["drafts"][0]["name"]=="Edited draft");
   check(saved["configuration"]["deployed"][0]["name"]=="Pump");
   check(saved["revision"]==controlRevision(saved["configuration"]));
+  check(saved.at("draft_only")==true);
   check(config["drafts"][0]["name"]=="Pump");
   pair=controlCatalogPair(saved["configuration"],saved["configuration"]);
   auto next=command; next["expected_revisions"]={{"peer1",pair["peer1"]["revision"]},{"peer2",pair["peer2"]["revision"]}}; next.erase("definition");next["id"]="pump";next["action"]="deploy";
   const auto deployed=prepareControlEdit(pair,next,456);
   check(deployed["configuration"]["deployed"][0]["name"]=="Edited draft");
   check(deployed["configuration"]["deployed"][0]["deployed_ms"]==456);
+  check(deployed.at("draft_only")==false);
   check(!deployed["configuration"]["drafts"][0].contains("deployed_ms"));
   auto rejected=[&](const Json &catalogs,const Json &change){bool failed=false;try{prepareControlEdit(catalogs,change,123);}catch(const std::exception &){failed=true;}check(failed);};
   rejected(pair,command); // old editor snapshot

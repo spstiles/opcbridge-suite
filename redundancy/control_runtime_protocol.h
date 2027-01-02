@@ -27,7 +27,12 @@ inline Json controlRuntimeProof(const Json &plan, const std::string &member, con
     if (component == "automation") configuration = plan.at("candidate").at("automation");
     else if (component == "flow") configuration = {{"drafts", plan.at("candidate").at("drafts")}, {"deployed", plan.at("candidate").at("deployed")}};
     else throw std::invalid_argument("Unknown control runtime component.");
-    return {{"ok", true}, {"protocol", 1}, {"operation_id", plan.at("operation_id")}, {"candidate_revision", plan.at("candidate_revision")},
+    Json result{{"ok", true}, {"protocol", 1}, {"operation_id", plan.at("operation_id")}, {"candidate_revision", plan.at("candidate_revision")},
         {"member", member}, {"authority", authority}, {"phase", phase}, {"action", action}, {"component", component}, {"configuration", configuration}};
+    if (plan.value("draft_only", false)) {
+        if (component != "flow" || controlComponents(plan.value("components", Json::array({"automation", "flow"}))) != Json::array({"flow"})) throw std::runtime_error("Invalid draft-only control operation.");
+        result["draft_only"] = true;
+    }
+    return result;
 }
 } // namespace opcbridge::redundancy

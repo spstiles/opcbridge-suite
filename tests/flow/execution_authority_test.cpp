@@ -247,6 +247,9 @@ int main(int argc, char **argv) {
             standalone.pause_execution(); standalone.resume_execution();
             std::this_thread::sleep_for(std::chrono::milliseconds(600));
             require(writes == beforeDrain + 2, "A delayed event survived the configuration pause");
+            const auto unfinished=flow("unfinished", {node("input", "opc_tag_input", {{"connection_id",""},{"tag_name",""}})}, json::array());
+            require(standalone.save_draft(unfinished).value("ok",false), "An unfinished draft could not be saved");
+            require(!standalone.deploy("unfinished").value("ok",true), "An unfinished draft was deployed");
             standalone.pause_execution();
             const auto runtimeBeforeDraft = standalone.flows().at("runtime");
             auto draftOnly = standalone.loaded_configuration();

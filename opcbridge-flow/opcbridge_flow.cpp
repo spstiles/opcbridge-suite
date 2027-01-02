@@ -904,7 +904,7 @@ private:
             node["id"] = node_id; node["type"] = type; types[node_id] = type;
             if (!node.contains("config") || !node["config"].is_object()) node["config"] = json::object();
             const json& cfg = node["config"];
-            if (type == "opc_tag_input" || type == "opc_tag_write") {
+            if (for_deploy && (type == "opc_tag_input" || type == "opc_tag_write")) {
                 if (trim(cfg.value("connection_id", "")).empty() || trim(cfg.value("tag_name", "")).empty()) {
                     error = type + " requires a connection and tag"; return false;
                 }
@@ -920,7 +920,7 @@ private:
                     }
                 }
             }
-            if (type == "mqtt_subscribe" || type == "mqtt_publish") {
+            if (for_deploy && (type == "mqtt_subscribe" || type == "mqtt_publish")) {
                 if (trim(cfg.value("connection_id", "")).empty()) { error = type + " requires an MQTT connection"; return false; }
                 if (trim(cfg.value("topic", "")).empty()) { error = type + " requires a topic"; return false; }
             }

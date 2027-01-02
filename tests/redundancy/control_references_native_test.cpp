@@ -71,6 +71,22 @@ int main() {
   check(runtimeIssue["problem"]=="runtime_reference_review");
   check(reviewedControlReferenceReport(runtimeCode,workspace,Json::array({runtimeReview}))["complete"]);
   check(code["automation"]["scripts"][0]["source"]=="setTag(connection,name,1);");
+  auto unfinished=emptyControlConfiguration(); unfinished["drafts"].push_back(flow);
+  unfinished["drafts"][0]["nodes"][0]["config"]["connection_id"]="not-yet-selected";
+  check(!controlReferenceReport(unfinished,workspace).at("complete").get<bool>());
+  check(controlReferenceReport(unfinished,workspace,false).at("complete").get<bool>());
+  unfinished["deployed"]=unfinished["drafts"];
+  check(!controlReferenceReport(unfinished,workspace,false).at("complete").get<bool>());
+  auto memory=emptyControlConfiguration();memory["deployed"].push_back(flow);
+  memory["deployed"][0]["nodes"][0]["config"]={{"connection_id","_memory"},{"tag_name","Output"}};
+  auto withMemory=workspace;withMemory["tags"].push_back({{"connection_id","_memory"},{"name","Output"}});
+  check(controlReferenceReport(memory,withMemory).at("complete").get<bool>());
+  memory["deployed"][0]["nodes"][0]["config"]["tag_name"]="Missing";
+  check(!controlReferenceReport(memory,withMemory).at("complete").get<bool>());
+  memory["deployed"][0]["nodes"][0]["config"]={{"connection_id","_system"},{"tag_name","Redundancy/ActiveNode"}};
+  check(controlReferenceReport(memory,withMemory).at("complete").get<bool>()); // Actual names are proven by core runtime validation.
+  memory["deployed"][0]["nodes"][0]["type"]="opc_tag_write";
+  check(controlReferenceReport(memory,withMemory)["issues"][0]["problem"]=="system_tags_read_only");
   std::cout << checks << " native control reference checks passed\n";
  } catch(const std::exception &error) { std::cerr << error.what()<<'\n'; return 1; }
 }

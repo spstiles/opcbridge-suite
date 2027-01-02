@@ -423,3 +423,20 @@ Feature-state restoration and definition catch-up on replacement/offline peers
 still need integration. Existing pre-feature-scope test installations should
 review and complete each feature's setup explicitly. This is not production
 admission/stateful takeover validation.
+
+## Draft-save reference validation
+
+Coordinated `save_draft` edits carry a server-derived, immutable `draft_only`
+intent. They change neither deployed graphs nor Automation, so preview and the
+core runtime proof do not require those unchanged live bindings to be repaired
+before saving editor work. The Flow service still checks graph structure and
+metadata; missing OPC/MQTT connection selections may remain in a saved draft.
+Deploy has no draft-only intent and validates complete bindings before commit.
+
+Memory tags are validated as the `_memory` namespace without requiring a saved
+connection file. Flow system inputs are checked by the core against its runtime
+system tag catalog before deployment; system writes remain prohibited. MQTT write
+topics follow the configured MQTT connection rather than requiring a static tag
+record. These changes do not bypass physical write authority or deployment
+validation. Failed-save messages survive closing the dialog; cancellation cannot
+be reported as a completed save.

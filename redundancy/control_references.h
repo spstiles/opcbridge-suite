@@ -41,7 +41,7 @@ inline Json prepareMappedControlCollection(const Json &catalogs, Json proposal)
     return prepared;
 }
 
-inline Json controlReferenceReport(const Json &configuration, const Json &workspace)
+inline Json controlReferenceReport(const Json &configuration, const Json &workspace, bool checkDrafts = true, bool checkDeployed = true)
 {
     const auto normalized = normalizeControlConfiguration(configuration);
     if (!workspace.at("connections").is_array() || !workspace.at("tags").is_array())
@@ -59,32 +59,41 @@ inline Json controlReferenceReport(const Json &configuration, const Json &worksp
     auto automationSettings = normalized.at("automation"); automationSettings.erase("scripts"); automationSettings.erase("blocks");
     Json issues = Json::array();
     auto inspect = [&](const std::string &section, const Json &item, const std::string &location,
-                       const std::string &connection, const std::string &tag, bool mqtt) {
+                       const std::string &connection, const std::string &tag, bool mqtt, bool write) {
         std::string id = connection, problem;
+        const bool flowReference = section == "drafts" || section == "deployed";
+        // Built-in system inputs are checked against actual runtime system tags
+        // by the core before deployment, not against saved connection files.
+        if (flowReference && connection == "_system") {
+            if (!write && !tag.empty()) return;
+            problem = write ? "system_tags_read_only" : "missing_tag";
+        }
         if (connection == "_system" && (section == "scripts" || section == "blocks")) problem = "runtime_reference_review";
-        if (problem.empty() && !connections.count(id)) {
+        if (problem.empty() && connection != "_memory" && !connections.count(id)) {
             const auto found = names.find(connection);
             if (found != names.end() && found->second.size() == 1) id = found->second.front();
             else problem = found == names.end() ? "missing_connection" : "ambiguous_connection";
         }
-        if (problem.empty() && mqtt && connections.at(id).value("driver", "") != "mqtt") problem = "wrong_connection_type";
-        if (problem.empty() && !mqtt && !tags.count({id, tag})) problem = "missing_tag";
+        if (problem.empty() && mqtt && (!connections.count(id) || connections.at(id).value("driver", "") != "mqtt")) problem = "wrong_connection_type";
+        const bool mqttDestination = write && connections.count(id) && connections.at(id).value("driver", "") == "mqtt" && !tag.empty();
+        if (problem.empty() && !mqtt && !mqttDestination && !tags.count({id, tag})) problem = "missing_tag";
         if (!problem.empty()) issues.push_back({{"section", section}, {"item_id", item.at("id")},
             {"name", item.value("name", "Unnamed")}, {"location", location}, {"connection", connection}, {"tag", tag}, {"problem", problem}});
     };
     for (const auto *section : {"drafts", "deployed"}) for (const auto &flow : normalized.at(section)) for (const auto &node : flow.at("nodes")) {
+        if ((std::string(section) == "drafts" && !checkDrafts) || (std::string(section) == "deployed" && !checkDeployed)) continue;
         const auto type = node.value("type", "");
         const bool mqtt = type == "mqtt_subscribe" || type == "mqtt_publish";
         if (!mqtt && type != "opc_tag_input" && type != "opc_tag_write") continue;
         const auto config = node.value("config", Json::object());
-        inspect(section, flow, node.value("id", ""), config.value("connection_id", ""), config.value("tag_name", ""), mqtt);
+        inspect(section, flow, node.value("id", ""), config.value("connection_id", ""), config.value("tag_name", ""), mqtt, type == "opc_tag_write");
     }
     for (const auto *section : {"scripts", "blocks"}) for (const auto &item : normalized.at("automation").at(section)) {
         const std::vector<std::string> fields = std::string(section) == "scripts" ? std::vector<std::string>{"source"} : std::vector<std::string>{"setup_source", "loop_source"};
         for (const auto &field : fields) {
             const auto issueStart = issues.size();
             const auto dependencies = automation_read_dependencies(item.at(field).get<std::string>());
-            for (const auto &[connection, tag] : dependencies.references) inspect(section, item, field, connection, tag, false);
+            for (const auto &[connection, tag] : dependencies.references) inspect(section, item, field, connection, tag, false, dependencies.writes.count({connection, tag}) != 0);
             if (!dependencies.complete) issues.push_back({{"section", section}, {"item_id", item.at("id")},
                 {"name", item.value("name", "Unnamed")}, {"location", field}, {"problem", "manual_code_review"}, {"reason", dependencies.reason}});
             for (auto index = issueStart; index < issues.size(); ++index) issues[index]["source_revision"] = sha256(Json{{"source", item.at(field)}, {"settings", automationSettings}}.dump());
@@ -96,9 +105,9 @@ inline Json controlReferenceReport(const Json &configuration, const Json &worksp
 }
 // Acknowledgement is only for code that static checking cannot prove. It
 // never removes a known missing/ambiguous literal reference or wrong type.
-inline Json reviewedControlReferenceReport(const Json &configuration, const Json &workspace, const Json &reviews)
+inline Json reviewedControlReferenceReport(const Json &configuration, const Json &workspace, const Json &reviews, bool checkDrafts = true, bool checkDeployed = true)
 {
-    auto report = controlReferenceReport(configuration, workspace);
+    auto report = controlReferenceReport(configuration, workspace, checkDrafts, checkDeployed);
     if (!reviews.is_array()) throw std::invalid_argument("Code reference reviews must be a list.");
     std::set<std::string> accepted;
     Json acknowledged = Json::array();

@@ -35,6 +35,12 @@ int main() {
         check(controlRuntimeProof(plan, "peer2", newAuthority, request).at("action") == "cancel");
         request["action"] = "write"; rejected([&] { controlRuntimeProof(plan, "peer2", newAuthority, request); });
         request["action"] = "status"; check(controlRuntimeProof(plan, "peer2", newAuthority, request).at("protocol") == 1);
+        auto draftPlan = plan; draftPlan["components"] = Json::array({"flow"}); draftPlan["draft_only"] = true;
+        check(controlRuntimeProof(draftPlan, "peer2", newAuthority, request).at("draft_only") == true);
+        auto regularPlan = plan;
+        check(!controlRuntimeProof(regularPlan, "peer2", newAuthority, request).value("draft_only", false));
+        auto invalidDraft = draftPlan; invalidDraft["components"] = Json::array({"automation", "flow"});
+        rejected([&] { controlRuntimeProof(invalidDraft, "peer2", newAuthority, request); });
         std::cout << checks << " control runtime authorization checks passed\n";
     } catch (const std::exception &error) { std::cerr << error.what() << '\n'; return 1; }
 }

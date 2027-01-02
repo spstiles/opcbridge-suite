@@ -596,7 +596,7 @@ private:
             const auto ownWorkspace = localWorkspaceStatus(), remoteWorkspace = requireSuccess(peer("GET", "/control-workspace-status", nullptr, {{"Cookie", cookie}}, 10));
             if (!ownWorkspace.value("ready_for_takeover", false) || !remoteWorkspace.value("ready_for_takeover", false) || ownWorkspace.at("digest") != remoteWorkspace.at("digest"))
                 throw std::runtime_error("Merge and apply the same Workspace on both servers before installing Flows and Automation.");
-            const auto references = reviewedControlReferenceReport(prepared.at("configuration"), catalog(), selection.value("code_reference_reviews", Json::array()));
+            const auto references = reviewedControlReferenceReport(prepared.at("configuration"), catalog(), selection.value("code_reference_reviews", Json::array()), !prepared.value("draft_only", false), !prepared.value("draft_only", false));
             if (!references.at("complete").get<bool>())
                 throw std::runtime_error("Review and resolve Flow and Automation references against the merged Workspace before applying.");
             prepared["workspace_revision"] = ownWorkspace.at("digest");
@@ -638,7 +638,7 @@ private:
 
             result["candidate"] = proposed.contains("change") ? prepareControlEdit(catalogs, selection, wallTimeMillis()) : prepareMappedControlCollection(catalogs, selection);
             const auto workspace = catalog();
-            result["reference_report"] = reviewedControlReferenceReport(result.at("candidate").at("configuration"), workspace, selection.value("code_reference_reviews", Json::array()));
+            result["reference_report"] = reviewedControlReferenceReport(result.at("candidate").at("configuration"), workspace, selection.value("code_reference_reviews", Json::array()), !result.at("candidate").value("draft_only", false), !result.at("candidate").value("draft_only", false));
             result["connection_choices"] = Json::array();
             for (const auto &connection : workspace.at("connections"))
                 result["connection_choices"].push_back({{"id", connection.at("id")}, {"name", connection.value("name", "Unnamed connection")}, {"driver", connection.value("driver", "")}});
