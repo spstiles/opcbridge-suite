@@ -234,13 +234,9 @@
   flowSelect: document.getElementById('flowSelect'),
   flowNewBtn: document.getElementById('flowNewBtn'),
   flowSaveBtn: document.getElementById('flowSaveBtn'),
-  flowRevertBtn: document.getElementById('flowRevertBtn'),
-  flowDeployBtn: document.getElementById('flowDeployBtn'),
-  flowDisableBtn: document.getElementById('flowDisableBtn'),
   flowDeleteBtn: document.getElementById('flowDeleteBtn'),
   flowStatus: document.getElementById('flowStatus'),
   flowName: document.getElementById('flowName'),
-  flowMode: document.getElementById('flowMode'),
   flowEnabled: document.getElementById('flowEnabled'),
   flowCanvas: document.getElementById('flowCanvas'),
   flowWires: document.getElementById('flowWires'),
@@ -4459,7 +4455,8 @@ function flowRuntimeFor(id = state.flowSelectedId) {
 
 function flowMarkDirty() {
   state.flowDirty = true;
-  flowSetStatus('Draft has unsaved changes.');
+  state.flowEditVersion = (state.flowEditVersion || 0) + 1;
+  flowSetStatus('Unsaved changes.');
 }
 
 function flowSafeId(prefix = 'node') {
@@ -5106,8 +5103,6 @@ function refreshFlowRuntimeDisplay() {
   if (els.flowNodeRuntime && state.flowSelectedNodeId) {
     els.flowNodeRuntime.textContent = flowNodeRuntimeSummary(state.flowSelectedNodeId);
   }
-  const draft = flowCurrentDraft();
-  if (els.flowDisableBtn) els.flowDisableBtn.disabled = !state.flowDeployed.some((flow) => flow.id === draft?.id);
 }
 
 function flowPropertyRow(label, key, value, options = {}) {
@@ -5364,9 +5359,10 @@ function addFlowNode(type, position = null) {
 
 function newFlowDraft() {
   const id = `flow_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
-  const flow = { id, name: 'New Flow', enabled: true, mode: 'monitor', nodes: [], edges: [] };
+  const flow = { id, name: 'New Flow', enabled: true, mode: 'active', nodes: [], edges: [] };
+  (state.flowUnsavedIds ||= new Set()).add(id);
   state.flowDrafts.push(flow); state.flowSelectedId = id; state.flowSelectedNodeId = ''; state.flowSelectedNodeIds = new Set(); state.flowSelectedEdgeIndex = -1; state.flowDirty = true;
-  renderFlowSelector(); renderFlowEditor(); flowSetStatus('New flow created in monitor mode. Save the draft when ready.');
+  renderFlowSelector(); renderFlowEditor(); flowSetStatus('New Flow. Save to start it.');
 }
 
 function renderFlowSelector() {
@@ -5380,25 +5376,24 @@ function renderFlowSelector() {
 function renderFlowEditor() {
   const draft = flowCurrentDraft();
   if (els.flowName) { els.flowName.disabled = !draft; els.flowName.value = draft?.name || ''; }
-  if (els.flowMode) { els.flowMode.disabled = !draft; els.flowMode.value = draft?.mode || 'monitor'; }
   if (els.flowEnabled) { els.flowEnabled.disabled = !draft; els.flowEnabled.checked = draft?.enabled !== false; }
-  [els.flowSaveBtn, els.flowDeployBtn, els.flowDeleteBtn].forEach((button) => { if (button) button.disabled = !draft; });
-  if (els.flowRevertBtn) {
-    els.flowRevertBtn.disabled = !draft || !state.flowDeployed.some((flow) => flow.id === draft.id);
-    els.flowRevertBtn.title = els.flowRevertBtn.disabled ? 'This flow has no deployed version' : 'Replace the draft with the currently running definition';
-  }
-  if (els.flowDeployBtn) {
-    const active = (draft?.mode || 'monitor') === 'active';
-    els.flowDeployBtn.textContent = active ? 'Deploy Active' : 'Deploy Monitor';
-    els.flowDeployBtn.title = active ? 'Deploy with external outputs enabled' : 'Deploy with writes and publishes suppressed';
-  }
-  if (els.flowDisableBtn) els.flowDisableBtn.disabled = !state.flowDeployed.some((flow) => flow.id === draft?.id);
+  [els.flowSaveBtn, els.flowDeleteBtn].forEach(button => { if (button) button.disabled = !draft || Boolean(state.flowSaving); });
+  if (els.flowNewBtn) els.flowNewBtn.disabled = Boolean(state.flowSaving);
+  if (els.flowSelect) els.flowSelect.disabled = Boolean(state.flowSaving);
+  const legacyNotice = document.getElementById('flowLegacyNotice');
+  if (legacyNotice) legacyNotice.hidden = !state.flowDeployed.some(flow => flow.id === draft?.id && flow.mode === 'monitor' && flow.enabled !== false);
   if (!draft) state.flowSelectedNodeId = '';
   renderFlowCanvas(); renderFlowInspector();
 }
 
 async function loadSharedControlCatalog(component) {
-  const response = await apiGet('/api/redundancy/control-preview?component=' + encodeURIComponent(component), { timeoutMs: 45000 });
+  let response = await apiGet('/api/redundancy/control-preview?component=' + encodeURIComponent(component), { timeoutMs: 45000 });
+  const status = component === 'flow' ? flowSetStatus : setLogicStatus;
+  for (let attempts = 0; response.running && response.plan && !['completed', 'cancelled'].includes(response.plan.phase) && attempts < 60; attempts++) {
+    status('Finishing the current save…');
+    await new Promise(resolve => window.setTimeout(resolve, 1000));
+    response = await apiGet('/api/redundancy/control-preview?component=' + encodeURIComponent(component), {timeoutMs: 45000});
+  }
   if (response.plan && !['completed', 'cancelled'].includes(response.plan.phase)) throw new Error('Finish the pending control operation in Configure Redundancy before editing.');
   const first = response.catalogs?.peer1, second = response.catalogs?.peer2;
   if (!first?.revision || first.revision !== second?.revision) throw new Error('Merge Flows and Automation in Configure Redundancy before editing them through the shared IP.');
@@ -5410,20 +5405,33 @@ async function saveSharedControlEdit(component, change) {
   if (state.controlEditInProgress) throw new Error('A control save is already running.');
   const key = component === 'flow' ? 'flowControlRevisions' : 'logicControlRevisions';
   if (!state[key]) throw new Error('Reload this editor before saving to both servers.');
+  const status = component === 'flow' ? flowSetStatus : setLogicStatus;
   state.controlEditInProgress = true;
+  let finished = false;
+  const phases = {preparing: 'Saving…', prepared: 'Applying changes…', committed: 'Verifying saved changes…', applied: 'Finishing save…'};
+  const timer = window.setInterval(async () => {
+    try {
+      const progress = await apiGet('/api/redundancy/control-apply', {timeoutMs: 10000});
+      if (!finished && progress.running && phases[progress.plan?.phase]) status(phases[progress.plan.phase]);
+    } catch { /* The save request reports failures; progress polling is optional. */ }
+  }, 1500);
   try {
-    const plan = await window.RedundantControlSetup.edit({apiGet, apiPostJson}, {
-      ...JSON.parse(JSON.stringify(change)), component, expected_revisions: {...state[key]}
-    });
+    const response = await apiPostJson('/api/redundancy/control-apply', {
+      action: 'run', command: 'edit', change: {
+        ...JSON.parse(JSON.stringify(change)), component, expected_revisions: {...state[key]}
+      }
+    }, {timeoutMs: 620000});
+    const plan = response?.plan;
+    if (!response?.ok || plan?.phase !== 'completed' || !plan.candidate_revision) throw new Error(response?.error || 'Save was not confirmed. Your changes have been kept.');
     state[key] = {peer1: plan.candidate_revision, peer2: plan.candidate_revision};
     return {ok: true};
-  } finally { state.controlEditInProgress = false; }
+  } finally { finished = true; state.controlEditInProgress = false; window.clearInterval(timer); }
 }
 
 async function saveFlowChange(action, definitionOrId) {
-  if (state.sharedView) return saveSharedControlEdit('flow', action === 'save_draft' ? {action, definition: definitionOrId} : {action, id: definitionOrId});
-  const route = action === 'save_draft' ? '/api/flow/flows' : `/api/flow/flows/${encodeURIComponent(definitionOrId)}/${action}`;
-  return apiPostJson(route, action === 'save_draft' ? definitionOrId : {});
+  if (state.sharedView) return saveSharedControlEdit('flow', action === 'save' ? {action, definition: definitionOrId} : {action, id: definitionOrId});
+  const route = action === 'save' ? '/api/flow/flows' : `/api/flow/flows/${encodeURIComponent(definitionOrId)}/delete`;
+  return apiPostJson(route, action === 'save' ? definitionOrId : {});
 }
 
 async function refreshFlowTab({ preserveDraft = false } = {}) {
@@ -5458,59 +5466,34 @@ async function refreshFlowTab({ preserveDraft = false } = {}) {
   }
 }
 
-async function saveFlowDraft() {
-  const draft = flowCurrentDraft(); if (!draft) return;
-  draft.name = String(els.flowName?.value || '').trim(); draft.mode = els.flowMode?.value || 'monitor'; draft.enabled = Boolean(els.flowEnabled?.checked);
-  flowSetStatus('Saving draft…');
-  const response = await saveFlowChange('save_draft', draft);
-  if (!response?.ok) throw new Error(response?.error || 'Save failed');
-  state.flowDirty = false; flowSetStatus('Draft saved. The deployed flow has not changed.');
-  await refreshFlowTab();
-}
-
-async function deployFlowDraft() {
-  const draft = flowCurrentDraft(); if (!draft) return;
-  draft.name = String(els.flowName?.value || '').trim();
-  draft.mode = els.flowMode?.value || 'monitor';
-  draft.enabled = Boolean(els.flowEnabled?.checked);
-  if (draft.mode === 'active') {
-    const outputCount = (draft.nodes || []).filter((node) => ['opc_tag_write','mqtt_publish','email_output'].includes(node.type)).length;
-    const message = outputCount
-      ? `Deploy “${draft.name || 'this flow'}” as Active?\n\n${outputCount} external output node${outputCount === 1 ? '' : 's'} will be enabled. Valid incoming values may write tags or publish MQTT messages.`
-      : `Deploy “${draft.name || 'this flow'}” as Active?\n\nNo external output nodes are currently configured.`;
-    if (!window.confirm(message)) { flowSetStatus('Active deployment canceled.'); return; }
+async function saveFlow() {
+  const draft = flowCurrentDraft(); if (!draft || state.flowSaving) return;
+  draft.name = String(els.flowName?.value || '').trim(); draft.mode = 'active'; draft.enabled = Boolean(els.flowEnabled?.checked);
+  const payload = JSON.parse(JSON.stringify(draft));
+  const version = state.flowEditVersion || 0;
+  state.flowSaving = true;
+  renderFlowEditor(); flowSetStatus('Saving…');
+  try {
+    const response = await saveFlowChange('save', payload);
+    if (!response?.ok) throw new Error(response?.error || 'Save failed');
+    state.flowUnsavedIds?.delete(payload.id);
+    // Never replace the open editor after an asynchronous save: inputs may
+    // change even while the runtime refresh is in flight.
+    await refreshFlowTab({preserveDraft: true});
+    const edited = version !== (state.flowEditVersion || 0);
+    state.flowDirty = edited;
+    const notice = document.getElementById('flowLegacyNotice');
+    if (notice) notice.hidden = true;
+    flowSetStatus(edited ? 'Saved. Additional edits are not saved.' : payload.enabled ? 'Saved and running.' : 'Saved disabled.');
+  } catch (error) {
+    state.flowDirty = true;
+    flowSetStatus(`${error.message || error} Your changes have been kept.`, true);
+  } finally {
+    state.flowSaving = false;
+    [els.flowSaveBtn, els.flowDeleteBtn].forEach(button => { if (button) button.disabled = !flowCurrentDraft(); });
+    if (els.flowNewBtn) els.flowNewBtn.disabled = false;
+    if (els.flowSelect) els.flowSelect.disabled = false;
   }
-  await saveFlowDraft();
-  flowSetStatus(draft.mode === 'active' ? 'Validating and enabling active outputs…' : 'Validating and deploying in monitor mode…');
-  const response = await saveFlowChange('deploy', draft.id);
-  if (!response?.ok) throw new Error(response?.error || 'Deploy failed');
-  flowSetStatus(draft.mode === 'active'
-    ? 'Flow deployed active. Outputs are enabled; deployment itself emitted no data.'
-    : 'Flow deployed in monitor mode. External outputs remain suppressed.');
-  await refreshFlowTab();
-}
-
-async function revertFlowToDeployed() {
-  const draft = flowCurrentDraft(); if (!draft) return;
-  const deployed = state.flowDeployed.find((flow) => String(flow.id) === String(draft.id));
-  if (!deployed) { flowSetStatus('This flow has no deployed version to restore.', true); return; }
-  if (!window.confirm(`Revert “${draft.name || 'this flow'}” to its currently deployed version?\n\nAll draft changes made since the last deployment will be discarded. The deployed definition will not change.`)) return;
-  const restored = JSON.parse(JSON.stringify(deployed));
-  delete restored.deployed_ms;
-  flowSetStatus('Restoring draft from the deployed flow…');
-  const response = await saveFlowChange('save_draft', restored);
-  if (!response?.ok) throw new Error(response?.error || 'Revert failed');
-  const index = state.flowDrafts.findIndex((flow) => String(flow.id) === String(restored.id));
-  if (index >= 0) state.flowDrafts[index] = restored;
-  else state.flowDrafts.push(restored);
-  state.flowSelectedNodeId = '';
-  state.flowSelectedNodeIds = new Set();
-  state.flowSelectedEdgeIndex = -1;
-  state.flowConnectingFrom = '';
-  state.flowConnectingPort = '';
-  state.flowDirty = false;
-  renderFlowSelector(); renderFlowEditor();
-  flowSetStatus('Draft restored from the deployed version. The running flow was not changed.');
 }
 
 function deleteSelectedFlowNode() {
@@ -5542,7 +5525,7 @@ async function injectFlowTestValue() {
   let value; try { value = JSON.parse(raw); } catch { value = raw; }
   const response = await apiPostJson(`/api/flow/flows/${encodeURIComponent(draft.id)}/inject/${encodeURIComponent(node.id)}`, { value });
   if (!response?.ok) throw new Error(response?.error || 'Test injection failed');
-  flowSetStatus('Test value injected into the deployed flow.');
+  flowSetStatus('Test value injected into the Flow.');
 }
 
 function wireFlowTabUi() {
@@ -5571,17 +5554,28 @@ function wireFlowTabUi() {
   });
   els.flowNewBtn?.addEventListener('click', newFlowDraft);
   els.flowSelect?.addEventListener('change', () => {
-    if (state.flowDirty && !window.confirm('Discard unsaved changes to the current draft?')) { els.flowSelect.value = state.flowSelectedId; return; }
+    if (state.flowDirty && !window.confirm('Discard unsaved changes to this Flow?')) { els.flowSelect.value = state.flowSelectedId; return; }
     state.flowSelectedId = els.flowSelect.value; state.flowSelectedNodeId = ''; state.flowSelectedNodeIds = new Set(); state.flowSelectedEdgeIndex = -1; state.flowConnectingFrom = ''; state.flowDirty = false; renderFlowEditor();
   });
   els.flowName?.addEventListener('input', () => { const draft = flowCurrentDraft(); if (draft) { draft.name = els.flowName.value; flowMarkDirty(); renderFlowSelector(); } });
-  els.flowMode?.addEventListener('change', () => { const draft = flowCurrentDraft(); if (draft) { draft.mode = els.flowMode.value; flowMarkDirty(); renderFlowEditor(); } });
   els.flowEnabled?.addEventListener('change', () => { const draft = flowCurrentDraft(); if (draft) { draft.enabled = els.flowEnabled.checked; flowMarkDirty(); } });
-  els.flowSaveBtn?.addEventListener('click', () => saveFlowDraft().catch((err) => flowSetStatus(err.message || err, true)));
-  els.flowRevertBtn?.addEventListener('click', () => revertFlowToDeployed().catch((err) => flowSetStatus(err.message || err, true)));
-  els.flowDeployBtn?.addEventListener('click', () => deployFlowDraft().catch((err) => flowSetStatus(err.message || err, true)));
-  els.flowDisableBtn?.addEventListener('click', async () => { try { const draft = flowCurrentDraft(); if (!draft) return; await saveFlowChange('disable', draft.id); flowSetStatus('Deployed flow stopped.'); await refreshFlowTab(); } catch (err) { flowSetStatus(err.message || err, true); } });
-  els.flowDeleteBtn?.addEventListener('click', async () => { try { const draft = flowCurrentDraft(); if (!draft || !confirm(`Delete draft '${draft.name}'?`)) return; await saveFlowChange('delete', draft.id); state.flowDirty = false; state.flowSelectedId = ''; await refreshFlowTab(); } catch (err) { flowSetStatus(err.message || err, true); } });
+  els.flowSaveBtn?.addEventListener('click', () => saveFlow().catch((err) => flowSetStatus(err.message || err, true)));
+  els.flowDeleteBtn?.addEventListener('click', async () => {
+    const draft = flowCurrentDraft();
+    if (!draft || state.flowSaving || !confirm(`Delete Flow '${draft.name}'? This stops the Flow and removes it.`)) return;
+    state.flowSaving = true; renderFlowEditor(); flowSetStatus('Deleting…');
+    try {
+      if (!state.flowUnsavedIds?.has(draft.id)) {
+        const response = await saveFlowChange('delete', draft.id);
+        if (!response?.ok) throw new Error(response?.error || 'Delete failed');
+      }
+      state.flowUnsavedIds?.delete(draft.id);
+      state.flowDrafts = state.flowDrafts.filter(flow => flow.id !== draft.id);
+      state.flowDirty = false; state.flowSelectedId = '';
+      await refreshFlowTab(); flowSetStatus('Flow deleted.');
+    } catch (err) { flowSetStatus(err.message || err, true); }
+    finally { state.flowSaving = false; renderFlowSelector(); renderFlowEditor(); }
+  });
   els.flowDeleteNodeBtn?.addEventListener('click', deleteSelectedFlowObject);
   els.flowSelectAllBtn?.addEventListener('click', () => {
     const draft = flowCurrentDraft(); if (!draft) return;
@@ -6720,9 +6714,9 @@ async function saveLogicTab() {
   else await apiPostJson('/api/opcbridge/config/file', {
     path: LOGIC_CONFIG_PATH, content: prettyJson(state.logicConfig)
   });
-  renderLogicTree();
-  renderLogicEditor();
-  setLogicStatus(state.sharedView ? 'Saved and verified on both servers.' : 'Saved');
+  // Leave focused controls intact: the user may have continued editing while
+  // the server applied the saved snapshot.
+  setLogicStatus(state.sharedView ? 'Saved on both servers.' : 'Saved');
 }
 
 function updateLogicEditorCursor() {

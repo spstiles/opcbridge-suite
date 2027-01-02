@@ -113,12 +113,6 @@
           <button type="button" class="btn primary" data-apply hidden disabled>Apply to Both Servers</button><button type="button" class="btn" data-cancel hidden>Cancel preparation</button></div>
         <p data-status role="status" aria-live="polite">Reading both source collections…</p>
       </div></section>`;
-    if (options.change) {
-      overlay.querySelector('.modal-title').textContent = 'Save redundant control configuration';
-      const paragraphs = overlay.querySelectorAll('.workspace-tag-information-body > p');
-      paragraphs[0].textContent = 'Save this edit to both servers and verify the result.';
-      paragraphs[1].textContent = 'Saving a Flow draft keeps its deployed definition unchanged. Deploy and Disable are separate actions.';
-    }
     if (options.component) overlay.querySelector('.modal-title').textContent = 'Set up redundant ' + (options.component === 'flow' ? 'Flows' : 'Automation');
     document.body.appendChild(overlay);
     const get = selector => overlay.querySelector(selector), content = get('[data-content]'), status = get('[data-status]'), reviewResult = get('[data-review-result]');
@@ -129,9 +123,7 @@
       const node = document.createElement(tag); node.textContent = text; node.className = className; parent.appendChild(node); return node;
     };
     const pending = () => plan && !terminal(plan.phase);
-    const currentSelection = () => options.change
-      ? { ...options.change, ...(draft.codeReviews?.length ? { code_reference_reviews: draft.codeReviews } : {}) }
-      : selection(draft);
+    const currentSelection = () => selection(draft);
     const setBusy = value => {
       busy = value; close.disabled = reload.disabled = value;
       [...content.querySelectorAll('button,input,select'), ...reviewResult.querySelectorAll('button,input,select')].forEach(node => {
@@ -146,7 +138,7 @@
     };
     const showPlan = () => {
       const active = pending(); review.hidden = Boolean(active) || !draft; reload.hidden = Boolean(active);
-      apply.hidden = !active && !draft; apply.textContent = active ? 'Resume installation' : options.change ? 'Save to Both Servers' : 'Apply to Both Servers';
+      apply.hidden = !active && !draft; apply.textContent = active ? 'Resume installation' : 'Apply to Both Servers';
       cancel.hidden = !active || !cancellable(plan.phase); cancel.textContent = plan?.phase === 'cancelling' ? 'Finish cancelling' : 'Cancel preparation';
       if (active) {
         content.replaceChildren(); reviewResult.hidden = true;
@@ -266,14 +258,10 @@
       lastFailure = null;
       setBusy(true); status.textContent = 'Reading both source collections…';
       try {
-        const catalog = await options.apiGet('/api/redundancy/control-preview' + ((options.component || options.change?.component) ? '?component=' + encodeURIComponent(options.component || options.change.component) : ''), { timeoutMs: 45000 });
-        if (options.change && catalog.plan && !terminal(catalog.plan.phase)) throw new Error('Finish the pending control operation in Redundancy setup before saving this edit. Your editor changes have been kept.');
+        const catalog = await options.apiGet('/api/redundancy/control-preview' + (options.component ? '?component=' + encodeURIComponent(options.component) : ''), { timeoutMs: 45000 });
         names = catalog.node_names || names; plan = catalog.plan; available = catalog.apply_available === true;
-        draft = pending() ? null : options.change ? { codeReviews: [] } : createDraft(catalog); reviewed = false; reviewResult.hidden = true;
-        if (draft && options.change) {
-          content.replaceChildren();
-          add(content, 'p', `${options.change.component === 'flow' ? 'Flow' : 'Automation'}: ${options.change.action.replaceAll('_', ' ')}. Review the result, then save it to both servers.`);
-        } else if (draft) renderChoices(); showPlan();
+        draft = pending() ? null : createDraft(catalog); reviewed = false; reviewResult.hidden = true;
+        if (draft) renderChoices(); showPlan();
         status.textContent = pending() ? `${phaseText[plan.phase] || 'An operation is pending.'} Resume the saved operation below.` : 'Choose the result, then review it before applying.';
         if (!available) status.textContent = 'Update the redundancy services on both servers before applying these definitions.';
       } catch (error) { lastFailure = error; status.textContent = error.message; }
@@ -285,29 +273,24 @@
       lastFailure = null; startUnconfirmed = !operation;
       setBusy(true); status.textContent = body.action === 'cancel' ? phaseText.cancelling : 'Starting the saved control operation…';
       try {
-        let response = await options.apiPostJson('/api/redundancy/control-apply', body, { timeoutMs: 620000 });
+        const response = await options.apiPostJson('/api/redundancy/control-apply', {
+          ...body, action: 'run', command: body.action === 'step' ? 'resume' : body.action
+        }, { timeoutMs: 620000 });
         plan = response.plan;
-        if (!plan?.operation_id || !phaseText[plan.phase]) throw new Error('The server returned an incomplete operation status.');
+        if (!plan?.operation_id || !terminal(plan.phase)) throw new Error('The server returned an incomplete operation status.');
         operation = plan.operation_id; startUnconfirmed = false;
-        while (!terminal(plan.phase)) {
-          showPlan(); status.textContent = `${phaseText[plan.phase] || 'Applying…'} Keep this window open.`;
-          response = await options.apiPostJson('/api/redundancy/control-apply', { action: 'step', operation_id: operation }, { timeoutMs: 620000 });
-          plan = response.plan;
-          if (plan?.operation_id !== operation || !phaseText[plan.phase]) throw new Error('The saved operation status could not be confirmed.');
-        }
         content.replaceChildren(); draft = null; reviewed = false; reviewResult.hidden = true; showPlan();
-        status.textContent = plan.phase === 'completed' && options.component ? `${options.component === 'flow' ? 'Flow' : 'Automation'} redundancy is set up. Create or edit items through the shared IP. Original definitions were retained for recovery.` : phaseText[plan.phase]; reload.textContent = 'Choose definitions again'; if (options.change) overlay.remove();
+        status.textContent = plan.phase === 'completed' && options.component ? `${options.component === 'flow' ? 'Flow' : 'Automation'} redundancy is set up. Create or edit items through the shared IP. Original definitions were retained for recovery.` : phaseText[plan.phase]; reload.textContent = 'Choose definitions again';
         options.onComplete?.(plan);
-        if (options.change) reload.hidden = true;
       } catch (error) {
         lastFailure = error;
         try {
           const state = await options.apiGet('/api/redundancy/control-apply', { timeoutMs: 30000 });
-          if (state.plan && (!options.change || (operation && state.plan.operation_id === operation)) && (!terminal(state.plan.phase) || state.plan.operation_id === operation)) plan = state.plan;
+          if (state.plan && (!terminal(state.plan.phase) || state.plan.operation_id === operation)) plan = state.plan;
           if (!operation && (!state.plan || terminal(state.plan.phase)) && error.status >= 400 && error.status < 500) startUnconfirmed = false;
         } catch { /* Retain the known operation; reopening can recover it from the servers. */ }
         reviewed = false; showPlan();
-        status.textContent = `${error.message}${pending() ? ' The operation is saved. Retry below or cancel an uncommitted preparation.' : options.change ? ' The save was not confirmed. Check Redundancy setup for a pending operation before retrying.' : ' Reload sources before trying again.'}`;
+        status.textContent = `${error.message}${pending() ? ' The operation is saved. Retry below or cancel an uncommitted preparation.' : ' Reload sources before trying again.'}`;
       } finally { setBusy(false); }
     }
     review.onclick = async () => {
@@ -315,7 +298,7 @@
       lastFailure = null;
       try {
         const selected = currentSelection(); setBusy(true);
-        const preview = await options.apiPostJson('/api/redundancy/control-preview', options.change ? { change: selected } : selected, { timeoutMs: 60000 });
+        const preview = await options.apiPostJson('/api/redundancy/control-preview', selected, { timeoutMs: 60000 });
         const referenceIssues = preview.reference_report?.issues || [];
         if (referenceIssues.length) {
           const describe = issue => `${issue.name || 'Flow'}: ${['manual_code_review', 'runtime_reference_review'].includes(issue.problem) ? 'code references need review' : issue.problem.replaceAll('_', ' ')}${issue.tag ? ' — ' + issue.tag : ''}`;
@@ -349,7 +332,7 @@
                 };
               }
             }
-            if (!options.change && ['drafts', 'deployed'].includes(issue.section) && issue.connection !== undefined) {
+            if (['drafts', 'deployed'].includes(issue.section) && issue.connection !== undefined) {
               const label = add(row, 'label', 'Use connection');
               const select = add(label, 'select');
               const prompt = add(select, 'option', 'Choose connection…'); prompt.value = '';
@@ -372,13 +355,10 @@
           return;
         }
         const excluded = draft.items?.filter(item => !item.included).length || 0;
-        const result = options.change ? preview.candidate?.configuration : null;
-        reviewResult.textContent = options.component === 'flow' && !options.change
+        reviewResult.textContent = options.component === 'flow'
           ? `Result for both servers: ${selected.flows.length} Flows, ${selected.flows.filter(item => item.draft).length} saved drafts and ${selected.flows.filter(item => item.deployed).length} deployed versions. ${excluded} excluded. Local Automation is unchanged.`
-          : options.component === 'automation' && !options.change
+          : options.component === 'automation'
           ? `Result for both servers: ${selected.scripts.length} scripts and ${selected.blocks.length} blocks. ${excluded} excluded. Local Flows are unchanged.`
-          : options.change
-          ? `Result for both servers: ${result?.automation?.scripts?.length || 0} scripts, ${result?.automation?.blocks?.length || 0} blocks, ${result?.drafts?.length || 0} saved Flow drafts and ${result?.deployed?.length || 0} deployed Flows. ${options.change.action === 'save_draft' ? 'The deployed Flow remains unchanged.' : 'The selected edit will be applied to both servers.'}`
           : `Result for both servers: ${selected.scripts.length} scripts, ${selected.blocks.length} blocks, ${selected.flows.length} Flows; ${selected.flows.filter(item => item.draft).length} saved drafts and ${selected.flows.filter(item => item.deployed).length} deployed versions. ${excluded} excluded. Both existing collections will be replaced with this result.`;
         if (selected.flow_connection_mappings?.length) {
           const replacements = add(reviewResult, 'ul');
@@ -404,34 +384,11 @@
     };
     apply.onclick = () => {
       if (pending()) void run({ action: 'step', operation_id: plan.operation_id });
-      else if (reviewed && draft) void run(options.change ? { action: 'edit', change: currentSelection() } : { action: 'begin', selection: currentSelection() });
+      else if (reviewed && draft) void run({ action: 'begin', selection: currentSelection() });
     };
     cancel.onclick = () => { if (pending() && cancellable(plan.phase)) void run({ action: 'cancel', operation_id: plan.operation_id }); };
     reload.onclick = () => { if (!busy && !pending()) void load(); };
     await load();
-    if (options.change && draft && !pending()) {
-      await review.onclick();
-      if (reviewed) await run({ action: 'edit', change: currentSelection() });
-    }
   }
-  function edit(options, change) {
-    return new Promise((resolve, reject) => {
-      if (root.document.getElementById('redundantControlSetup')) { reject(new Error('Finish the open control operation before saving another edit.')); return; }
-      let completed = false;
-      open({ ...options, change,
-        onComplete: plan => {
-          if (plan.phase !== 'completed') { reject(new Error('Save preparation was cancelled. Your editor changes have been kept.')); return; }
-          completed = true; resolve(plan);
-        },
-        onClose: (failure, state) => {
-          if (completed) return;
-          const message = failure?.message ? `Save failed: ${failure.message}` : 'Save was not completed.';
-          const error = new Error(`${message} Your editor changes have been kept.${state.pending || state.startUnconfirmed ? ' Check Redundancy setup for a pending operation before retrying.' : ''}`);
-          if (failure) { error.cause = failure; error.status = failure.status; }
-          reject(error);
-        }
-      }).catch(reject);
-    });
-  }
-  root.RedundantControlSetup = { createDraft, selection, move, open, edit };
+  root.RedundantControlSetup = { createDraft, selection, move, open };
 })(typeof window === 'object' ? window : globalThis);

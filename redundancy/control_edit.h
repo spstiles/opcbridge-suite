@@ -28,14 +28,26 @@ inline Json prepareControlEdit(const Json &catalogs, const Json &change, std::in
         if (action != "save" || change.contains("id")) throw std::invalid_argument("Unsupported Automation edit.");
         configuration["automation"] = change.at("definition");
     } else if (component == "flow") {
-        if (action == "save_draft") {
-            const auto &definition = change.at("definition");
+        if (action == "save_draft" || action == "save") {
+            auto definition = change.at("definition");
+            if (action == "save") {
+                if (timestamp <= 0) throw std::invalid_argument("A save timestamp is required.");
+                definition["mode"] = "active";
+                if (!definition.contains("enabled")) definition["enabled"] = true;
+            }
             const auto id = controlId(definition.at("id"));
             if (change.contains("id") && change.at("id") != id) throw std::invalid_argument("The saved Flow identity changed.");
             auto &drafts = configuration["drafts"];
             bool replaced = false;
             for (auto &draft : drafts) if (draft.at("id") == id) { draft = definition; replaced = true; break; }
             if (!replaced) drafts.push_back(definition);
+            if (action == "save") {
+                auto live = definition; live["deployed_ms"] = timestamp;
+                auto &deployed = configuration["deployed"];
+                bool updated = false;
+                for (auto &flow : deployed) if (flow.at("id") == id) { flow = live; updated = true; break; }
+                if (!updated) deployed.push_back(live);
+            }
         } else {
             if (change.contains("definition")) throw std::invalid_argument("Only saving a draft accepts a Flow definition.");
             const auto id = controlId(change.at("id"));
@@ -56,9 +68,8 @@ inline Json prepareControlEdit(const Json &catalogs, const Json &change, std::in
                 if (find("deployed").is_null()) throw std::invalid_argument("The Flow is not deployed.");
                 erase("deployed");
             } else if (action == "delete") {
-                if (!find("deployed").is_null()) throw std::invalid_argument("Disable the deployed Flow before deleting its draft.");
-                if (find("drafts").is_null()) throw std::invalid_argument("The Flow draft no longer exists.");
-                erase("drafts");
+                if (find("drafts").is_null() && find("deployed").is_null()) throw std::invalid_argument("The Flow no longer exists.");
+                erase("deployed"); erase("drafts");
             } else throw std::invalid_argument("Unsupported Flow edit.");
         }
     } else throw std::invalid_argument("Unknown control component.");

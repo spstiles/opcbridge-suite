@@ -81,6 +81,7 @@ inline Json controlReferenceReport(const Json &configuration, const Json &worksp
             {"name", item.value("name", "Unnamed")}, {"location", location}, {"connection", connection}, {"tag", tag}, {"problem", problem}});
     };
     for (const auto *section : {"drafts", "deployed"}) for (const auto &flow : normalized.at(section)) for (const auto &node : flow.at("nodes")) {
+        if (std::string(section) == "deployed" && !flow.value("enabled", true)) continue;
         if ((std::string(section) == "drafts" && !checkDrafts) || (std::string(section) == "deployed" && !checkDeployed)) continue;
         const auto type = node.value("type", "");
         const bool mqtt = type == "mqtt_subscribe" || type == "mqtt_publish";

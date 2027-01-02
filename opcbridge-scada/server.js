@@ -4127,7 +4127,7 @@ const server = http.createServer(async (req, res) => {
         }
         try { body = JSON.parse((await readBody(req, 2 * 1024 * 1024)).toString('utf8')); }
         catch (error) { sendJson(res, 400, { error: 'Invalid Flow and Automation selection.' }); return; }
-        if (applying && ['begin', 'edit'].includes(body.action)) body.operation_id = crypto.randomUUID();
+        if (applying && (['begin', 'edit'].includes(body.action) || (body.action === 'run' && ['begin', 'edit'].includes(body.command)))) body.operation_id = crypto.randomUUID();
       }
       const result = await remoteUserDirectoryJson({ origin: 'http://127.0.0.1:2382', prefix: '' }, req.method,
         applying ? '/control-merge-apply' : '/control-merge-preview' + (url.searchParams.has('component') ? '?component=' + encodeURIComponent(url.searchParams.get('component')) : ''), body, cookie, {}, applying ? 600000 : 60000);

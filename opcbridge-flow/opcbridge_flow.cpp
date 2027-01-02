@@ -6,6 +6,7 @@
 #include "../redundancy/control_config.h"
 #include "../redundancy/control_runtime_protocol.h"
 #include "../opcbridge/control_feature_scope.h"
+#include "flow_save_store.h"
 #include <openssl/crypto.h>
 #include "nlohmann/json.hpp"
 
@@ -428,6 +429,7 @@ public:
 
     void start() {
         restore_execution_pause();
+        FlowSaveStore(drafts_path_, deployed_path_, state_path_ + ".save.json").recover();
         load_all();
         start_mqtt();
         stop_.store(false);
@@ -523,6 +525,45 @@ public:
         json runtime = json::object();
         for (const auto& entry : runtime_) runtime[entry.first] = runtime_json(entry.second);
         return {{"ok", true}, {"drafts", map_values(drafts_)}, {"deployed", map_values(deployed_)}, {"runtime", runtime}};
+    }
+
+    json save_flow(json flow) {
+        std::lock_guard<std::mutex> configuration(configuration_mu_);
+        if (execution_gate_.paused()) return {{"ok", false}, {"error", "Flow editing is paused while a save is being applied."}};
+        flow["mode"] = "active"; if (!flow.contains("enabled")) flow["enabled"] = true;
+        std::string error;
+        if (!normalize_and_validate(flow, error, flow.value("enabled", true))) return {{"ok", false}, {"error", error}};
+        try {
+            json original, next;
+            { std::lock_guard<std::mutex> lock(mu_);
+              original = {{"drafts", map_values(drafts_)}, {"deployed", map_values(deployed_)}};
+              auto drafts = drafts_, deployed = deployed_;
+              const auto id = flow.at("id").get<std::string>(); drafts[id] = flow;
+              auto live = flow; live["deployed_ms"] = now_ms(); deployed[id] = live;
+              next = {{"drafts", map_values(drafts)}, {"deployed", map_values(deployed)}};
+            }
+            FlowSaveStore(drafts_path_, deployed_path_, state_path_ + ".save.json").save(original, next);
+            apply_configuration(next);
+            refresh_mqtt_subscriptions();
+            return {{"ok", true}, {"flow", flow}, {"message", flow.value("enabled", true) ? "Flow saved and running." : "Flow saved disabled."}};
+        } catch (const std::exception &failure) { return {{"ok", false}, {"error", failure.what()}}; }
+    }
+
+    json delete_flow(const std::string &id) {
+        std::lock_guard<std::mutex> configuration(configuration_mu_);
+        if (execution_gate_.paused()) return {{"ok", false}, {"error", "Flow editing is paused while a save is being applied."}};
+        try {
+            json original, next;
+            { std::lock_guard<std::mutex> lock(mu_);
+              if (!drafts_.count(id) && !deployed_.count(id)) return {{"ok", false}, {"error", "Flow not found"}};
+              original = {{"drafts", map_values(drafts_)}, {"deployed", map_values(deployed_)}};
+              auto drafts = drafts_, deployed = deployed_; drafts.erase(id); deployed.erase(id);
+              next = {{"drafts", map_values(drafts)}, {"deployed", map_values(deployed)}};
+            }
+            FlowSaveStore(drafts_path_, deployed_path_, state_path_ + ".save.json").save(original, next);
+            apply_configuration(next); refresh_mqtt_subscriptions();
+            return {{"ok", true}};
+        } catch (const std::exception &failure) { return {{"ok", false}, {"error", failure.what()}}; }
     }
 
     json save_draft(json flow) {
@@ -693,29 +734,9 @@ public:
         const auto validated = validate_install_collection(configuration);
         if (flow_configuration_revision(saved_configuration()) != flow_configuration_revision(validated))
             throw std::runtime_error("Saved Flow definitions changed before reload.");
-        { std::lock_guard<std::mutex> lock(mu_);
-          // Saving editor-only drafts must not reset running graphs, retained
-          // node inputs or diagnostic state. The installation pause still
-          // fences old queued events; no input is emitted by this reload.
-          if (map_values(deployed_) == validated.at("deployed")) {
-              drafts_.clear();
-              for (const auto &item : validated.at("drafts")) drafts_[item.at("id").get<std::string>()] = item;
-              return;
-          }
-          drafts_.clear(); deployed_.clear(); runtime_.clear(); input_epoch_.clear();
-          next_poll_ms_.clear(); lifecycle_wait_started_.clear(); last_input_values_.clear();
-          combine_inputs_.clear(); boolean_inputs_.clear(); json_inputs_.clear(); compute_inputs_.clear();
-          rate_limit_state_.clear(); trigger_generation_.clear(); email_state_.clear();
-          for (const auto &item : validated.at("drafts")) drafts_[item.at("id").get<std::string>()] = item;
-          for (const auto &item : validated.at("deployed")) {
-              const auto id = item.at("id").get<std::string>(); deployed_[id] = item; input_epoch_[id] = 1;
-              auto &runtime = runtime_[id]; runtime.status = item.value("enabled", true) ? "running" : "disabled";
-              runtime.deployed_ms = item.value("deployed_ms", 0LL);
-              for (const auto &node : item.at("nodes")) runtime.nodes[node.at("id").get<std::string>()];
-          }
-        }
-        { std::lock_guard<std::mutex> lock(queue_mu_); queue_.clear(); delayed_queue_.clear(); }
+        apply_configuration(validated);
     }
+
 
     json inject(const std::string& id, const std::string& node_id, const json& value) {
         const auto ticket = admit_();
@@ -725,7 +746,8 @@ public:
         {
             std::lock_guard<std::mutex> lock(mu_);
             auto flow = deployed_.find(id);
-            if (flow == deployed_.end()) return {{"ok", false}, {"error", "Flow is not deployed"}};
+            if (flow == deployed_.end()) return {{"ok", false}, {"error", "Save this Flow before testing it."}};
+            if (!flow->second.value("enabled", true)) return {{"ok", false}, {"error", "Flow is disabled."}};
             bool found = false;
             for (const auto& node : flow->second.value("nodes", json::array())) if (node.value("id", "") == node_id) found = true;
             if (!found) return {{"ok", false}, {"error", "Node not found"}};
@@ -739,6 +761,32 @@ public:
     }
 
 private:
+    void apply_configuration(const json &configuration) {
+        std::set<std::string> changed;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            std::map<std::string, json> nextDrafts, nextDeployed;
+            for (const auto &flow : configuration.at("drafts")) nextDrafts[flow.at("id").get<std::string>()] = flow;
+            for (const auto &flow : configuration.at("deployed")) nextDeployed[flow.at("id").get<std::string>()] = flow;
+            for (const auto &[id, flow] : deployed_) if (!nextDeployed.count(id) || nextDeployed.at(id) != flow) changed.insert(id);
+            for (const auto &[id, flow] : nextDeployed) if (!deployed_.count(id) || deployed_.at(id) != flow) changed.insert(id);
+            for (const auto &id : changed) {
+                ++input_epoch_[id]; runtime_.erase(id);
+                next_poll_ms_.erase(id); lifecycle_wait_started_.erase(id); last_input_values_.erase(id);
+                combine_inputs_.erase(id); boolean_inputs_.erase(id); json_inputs_.erase(id); compute_inputs_.erase(id);
+                rate_limit_state_.erase(id); trigger_generation_.erase(id); email_state_.erase(id);
+                if (nextDeployed.count(id)) {
+                    const auto &flow = nextDeployed.at(id); auto &runtime = runtime_[id];
+                    runtime.status = flow.value("enabled", true) ? "running" : "disabled";
+                    runtime.deployed_ms = flow.value("deployed_ms", 0LL);
+                    for (const auto &node : flow.at("nodes")) runtime.nodes[node.at("id").get<std::string>()];
+                }
+            }
+            drafts_ = std::move(nextDrafts); deployed_ = std::move(nextDeployed);
+        }
+        for (const auto &id : changed) clear_queued_events(id);
+    }
+
     static std::string flow_configuration_revision(const json &value) {
         auto document = opcbridge::redundancy::emptyControlConfiguration();
         document["drafts"] = value.at("drafts"); document["deployed"] = value.at("deployed");
@@ -762,7 +810,7 @@ private:
             std::map<std::string, json> items;
             for (const auto &item : value.at(section)) {
                 auto candidate = item; std::string error;
-                if (!normalize_and_validate(candidate, error, section == "deployed")) throw std::runtime_error(error);
+                if (!normalize_and_validate(candidate, error, section == "deployed" && candidate.value("enabled", true))) throw std::runtime_error(error);
                 if (!candidate.at("enabled").is_boolean() || !candidate.at("mode").is_string() ||
                     (candidate.contains("deployed_ms") && (!candidate.at("deployed_ms").is_number_integer() || candidate.at("deployed_ms") < 0 || candidate.at("deployed_ms") > INT64_MAX)))
                     throw std::runtime_error("Invalid Flow installation runtime metadata.");
@@ -2081,11 +2129,11 @@ int main(int argc, char** argv) {
         catch (const std::exception& ex) { send_json(response, 500, {{"ok", false}, {"error", ex.what()}}); }
     });
     server.Post("/flows", [&](const httplib::Request& request, httplib::Response& response) {
-        try { json result = service.save_draft(json::parse(request.body)); send_json(response, result.value("ok", false) ? 200 : 400, result); }
+        try { json result = service.save_flow(json::parse(request.body)); send_json(response, result.value("ok", false) ? 200 : 400, result); }
         catch (const std::exception& ex) { send_json(response, 400, {{"ok", false}, {"error", ex.what()}}); }
     });
     server.Delete(R"(/flows/([A-Za-z0-9_-]+))", [&](const httplib::Request& request, httplib::Response& response) {
-        json result = service.remove_draft(request.matches[1]); send_json(response, result.value("ok", false) ? 200 : 400, result);
+        json result = service.delete_flow(request.matches[1]); send_json(response, result.value("ok", false) ? 200 : 400, result);
     });
     server.Post(R"(/flows/([A-Za-z0-9_-]+)/deploy)", [&](const httplib::Request& request, httplib::Response& response) {
         json result = service.deploy(request.matches[1]); send_json(response, result.value("ok", false) ? 200 : 400, result);

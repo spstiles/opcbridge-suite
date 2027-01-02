@@ -8,31 +8,33 @@ function helpers(overrides = {}) {
  const calls=[];
  const context=vm.createContext({state:{sharedView:true,flowControlRevisions:{peer1:'opened',peer2:'opened'},logicControlRevisions:{peer1:'logic-opened',peer2:'logic-opened'}},
   apiGet:async()=>({catalogs:{peer1:{revision:'current',configuration:{}},peer2:{revision:'current',configuration:{}}}}),
-  apiPostJson:async(route,body)=>{calls.push({route,body});return {ok:true};},
-  window:{RedundantControlSetup:{edit:async(options,change)=>{calls.push(change);return {candidate_revision:'accepted'};}}},...overrides});
+  apiPostJson:async(route,body)=>{calls.push({route,body});return {ok:true,plan:{phase:'completed',candidate_revision:'accepted'}};},
+  flowSetStatus:()=>{},setLogicStatus:()=>{},
+  window:{setInterval:()=>1,clearInterval:()=>{}},...overrides});
  const start=code.indexOf('async function loadSharedControlCatalog(');
  vm.runInContext(code.slice(start,code.indexOf('async function refreshFlowTab(',start)),context);
  return {context,calls};
 }
 test('coordinated save uses the editor snapshot, copies its definition and updates only that editor', async()=>{
  const {context,calls}=helpers();const definition={id:'pump',name:'Changed'};
- await context.saveFlowChange('save_draft',definition);
- assert.deepEqual(plain(calls[0].expected_revisions),{peer1:'opened',peer2:'opened'});
- definition.name='Later';assert.equal(calls[0].definition.name,'Changed');
+ await context.saveFlowChange('save',definition);
+ assert.equal(calls[0].body.action,'run');assert.equal(calls[0].body.command,'edit');
+ assert.deepEqual(plain(calls[0].body.change.expected_revisions),{peer1:'opened',peer2:'opened'});
+ definition.name='Later';assert.equal(calls[0].body.change.definition.name,'Changed');
  assert.equal(context.state.flowControlRevisions.peer1,'accepted');
  assert.equal(context.state.logicControlRevisions.peer1,'logic-opened');
 });
 test('failed saves retain the old revision and release the busy guard',async()=>{
- const {context}=helpers({window:{RedundantControlSetup:{edit:async()=>{throw Error('Active server changed');}}}});
- await assert.rejects(context.saveFlowChange('deploy','pump'),/Active server changed/);
+ const {context}=helpers({apiPostJson:async()=>{throw Error('Active server changed');}});
+ await assert.rejects(context.saveFlowChange('delete','pump'),/Active server changed/);
  assert.equal(context.state.flowControlRevisions.peer1,'opened');assert.equal(context.state.controlEditInProgress,false);
  context.state.controlEditInProgress=true;
- await assert.rejects(context.saveFlowChange('disable','pump'),/already running/);
+ await assert.rejects(context.saveFlowChange('delete','pump'),/already running/);
 });
 test('standalone Flow writes keep their existing API routes',async()=>{
  const {context,calls}=helpers();context.state.sharedView=false;
- await context.saveFlowChange('save_draft',{id:'pump'});await context.saveFlowChange('deploy','pump');await context.saveFlowChange('delete','pump');
- assert.deepEqual(calls.map(value=>value.route),['/api/flow/flows','/api/flow/flows/pump/deploy','/api/flow/flows/pump/delete']);
+ await context.saveFlowChange('save',{id:'pump'});await context.saveFlowChange('delete','pump');
+ assert.deepEqual(calls.map(value=>value.route),['/api/flow/flows','/api/flow/flows/pump/delete']);
 });
 test('loading rejects mismatched peers and pending operations',async()=>{
  const {context}=helpers({apiGet:async()=>({catalogs:{peer1:{revision:'one'},peer2:{revision:'two'}}})});
@@ -45,7 +47,7 @@ test('background Flow refresh cannot advance a dirty editor snapshot',async()=>{
   flowSortedDrafts:()=>[],refreshFlowRuntimeDisplay:()=>{},flowSetStatus:()=>{},isPanelActive:()=>false,
   apiGet:async route=>{calls.push(route);return {drafts:[{id:'other'}],deployed:[],runtime:{}};}});
  context.state.flowDrafts=[{id:'pump',name:'Unsaved'}];context.state.flowSelectedId='pump';
- const start=code.indexOf('async function refreshFlowTab(');vm.runInContext(code.slice(start,code.indexOf('async function saveFlowDraft()',start)),context);
+ const start=code.indexOf('async function refreshFlowTab(');vm.runInContext(code.slice(start,code.indexOf('async function saveFlow()',start)),context);
  await context.refreshFlowTab({preserveDraft:true});
  assert.equal(context.state.flowDrafts[0].name,'Unsaved');assert.equal(context.state.flowControlRevisions.peer1,'opened');
  assert.deepEqual(calls,['/api/flow/flows']);

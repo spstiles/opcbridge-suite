@@ -1311,19 +1311,16 @@
           <div class="flow-toolbar">
             <select id="flowSelect" aria-label="Flow"></select>
             <button class="btn" id="flowNewBtn" type="button">New Flow</button>
-            <button class="btn" id="flowSaveBtn" type="button">Save Draft</button>
-            <button class="btn" id="flowRevertBtn" type="button">Revert to Deployed</button>
-            <button class="btn primary" id="flowDeployBtn" type="button">Deploy</button>
-            <button class="btn" id="flowDisableBtn" type="button">Stop Deployed Flow</button>
-            <button class="btn danger" id="flowDeleteBtn" type="button">Delete Draft</button>
+            <button class="btn primary" id="flowSaveBtn" type="button">Save</button>
+            <button class="btn danger" id="flowDeleteBtn" type="button">Delete</button>
             <div class="hint mono" id="flowStatus" style="margin-left:auto;"></div>
           </div>
           <div class="flow-definition-bar">
             <label>Name <input id="flowName" type="text" placeholder="MQTT to PLC" /></label>
-            <label>Mode <select id="flowMode"><option value="active">Active (outputs enabled)</option><option value="monitor">Monitor only (outputs suppressed)</option></select></label>
             <label class="check-pill"><input id="flowEnabled" type="checkbox" checked /> Enabled</label>
-            <span class="hint">Canvas edits affect only the draft. Deploy explicitly switches the running graph.</span>
+            <span class="hint">Save applies your changes. The saved Flow keeps running while you edit.</span>
           </div>
+          <p id="flowLegacyNotice" class="hint" hidden>Outputs are off for this previously saved Flow. Save applies the Enabled setting.</p>
           <div class="flow-editor-layout">
             <aside class="flow-palette">
               <div class="sidebar-title">Nodes</div>

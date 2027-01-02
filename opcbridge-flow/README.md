@@ -10,14 +10,15 @@ conversion, and debug/monitor output.
 
 ## Safety model
 
-- Saving changes creates a draft; it does not change the running flow.
-- Deploying validates and stores the complete flow before replacing its
-  currently deployed version.
-- Deployment and configuration changes never create data events.
+- **Save** validates and applies the Flow in one action. New Flows are enabled
+  by default. Clear **Enabled** and Save to stop a Flow.
+- The saved Flow stays live while you edit. Invalid changes keep the previous
+  working definition and your editor changes.
+- Saving configuration never creates a data event.
 - Missing, null, bad-quality, and stale data are rejected before an output
   write.
-- Monitor mode evaluates a flow without writing to OPC tags or publishing to
-  MQTT.
+- Previously saved monitor-only definitions retain their output suppression
+  until explicitly saved through the editor. The editor shows this state.
 - Updating one flow does not redeploy unrelated flows or reconnect the shared
   MQTT client.
 
@@ -35,10 +36,10 @@ sudo ./install.sh --flow-only --deps -y
 ```
 
 The default service listens on `127.0.0.1:8098`. Flow definitions are stored
-in `/etc/opcbridge/flow/flows.json`; the last successfully deployed versions
+in `/etc/opcbridge/flow/flows.json`; the last successfully applied versions
 are stored separately under `/var/lib/opcbridge/flow/`.
 
-Use **SCADA > Flows** to create, connect, test, monitor, and deploy flows.
+Use **SCADA > Flows** to create, connect, test, monitor, and save Flows.
 
 ### Experimental verified tag inputs
 
@@ -85,7 +86,13 @@ Queued and delayed events retain the authority revision that admitted them;
 they cannot replay under a newer grant. Standalone behavior is preserved.
 `/health` exposes `execution.authorized`.
 
-This is an execution-fencing foundation. Flow drafts/deployments and runtime
-state are not yet merged or synchronized between peers, and timed actions do
-not yet have takeover continuity. The shared-IP Flow tab remains unavailable.
-See [the execution development notes](../redundancy/EXECUTION.md).
+Flow and Automation redundancy are configured independently in SCADA. After
+Flow setup, create and edit Flows through the shared IP. Save applies the same
+validated definitions on both servers, with inline progress and errors.
+The server completes a save even if its browser connection closes.
+
+Definition merging and synchronized editing do not provide runtime state or
+queued/timed-action transfer on takeover. Feature-state restoration and
+configuration catch-up on replacement/offline peers still need integration.
+Existing pre-feature-scope test installations should review and complete each
+feature's setup explicitly. See [the control configuration notes](../redundancy/CONTROL_CONFIGURATION.md).

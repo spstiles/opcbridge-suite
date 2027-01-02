@@ -343,18 +343,26 @@ system tag exists or that dynamic execution will succeed.
 
 ## Ongoing edit protocol
 
-The preview API accepts `{ "change": { ... } }`; Apply accepts
-`{ "action": "edit", "change": { ... } }`. SCADA supplies the operation ID.
+SCADA sends `{ "action": "run", "command": "edit", "change": { ... } }`.
+The server supplies an operation ID and drives the durable prepare/commit/
+reload/release phases. The browser only displays progress; disconnecting it does
+not stop the native handler. GET status includes `running` and the durable plan.
+After a service restart, an authenticated `run`/`resume` request with the saved
+operation ID can continue the operation through Redundancy setup.
+
 A change includes both `expected_revisions` and a `component`/`action` pair.
-Flow actions are `save_draft` with a whole `definition`, or `deploy`, `disable`
-and `delete` with an `id`. Automation `save` accepts its whole `definition`.
-The pair must already contain identical definitions. A stale editor revision
-or different peer collection is rejected rather than silently overwriting it.
-The resulting collection uses the existing durable prepare/commit/reload/release
-coordinator and Workspace/reference checks. Deployment timestamps are assigned
-by the coordinator; saving drafts never deploys them. Deleting a deployed Flow
-requires disabling it first. An unfinished operation uses the existing
-resume/cancel API; changes are not direct peer file writes.
+Flow **Save** accepts a whole `definition`, explicitly enables active output mode,
+defaults `enabled` to true and updates both the editor and runtime definitions.
+Clearing **Enabled** and saving stores a disabled graph. Delete removes both
+versions in one coordinated operation. Automation Save accepts its complete
+configuration. Existing internal `save_draft`, `deploy` and `disable` requests
+remain compatible, but are not the normal editor workflow.
+
+Both peers must already have matching definitions. Stale revisions and known
+missing bindings are rejected before commit. Normal Automation Save approves
+that submitted code version, as on a standalone server; runtime syntax checks,
+known binding checks and primary-only physical write authority remain enforced.
+The editor reports progress and errors inline, retaining unsaved edits.
 
 Unchanged Automation installation now skips reload after validating its saved
 and loaded definitions, preserving retained variables and setup state. An
@@ -364,15 +372,10 @@ node state. Installation pauses still discard work stamped before the pause;
 this does not provide queue/state transfer between active servers. The worker's
 unauthorized branch now discards only stale events after stopping MQTT, so it
 cannot erase a newly admitted event if authority resumes during that stop.
-The shared-IP Flow and Automation tabs now use this protocol for saves. Flow
-Deploy, Disable, Delete and Revert also coordinate across the pair; saving a
-draft never deploys it. Ordinary saves validate and run automatically in a
-progress dialog. Manual code-review issues pause there for review and explicit
-submission. Successful completion closes the dialog and updates the editor's
-revision. An interrupted known operation can resume/cancel in that dialog; an
-unconfirmed start must be checked in Redundancy setup before retrying. Closing
-an unsuccessful operation retains local editor changes and does not report a
-successful save. An unrelated pending operation cannot be resumed as the edit.
+The shared-IP Flow and Automation tabs use this protocol without a routine
+progress dialog. The initial merge still provides a review dialog. Once started,
+the server owns that operation too. Interrupted operations remain available in
+Redundancy setup for authenticated resume or cancellation before commit.
 
 Each editor retains the full control revision it loaded, even during background
 Flow runtime refreshes. Saving in a second editor requires reloading if another
@@ -424,7 +427,7 @@ still need integration. Existing pre-feature-scope test installations should
 review and complete each feature's setup explicitly. This is not production
 admission/stateful takeover validation.
 
-## Draft-save reference validation
+## Legacy draft-save reference validation
 
 Coordinated `save_draft` edits carry a server-derived, immutable `draft_only`
 intent. They change neither deployed graphs nor Automation, so preview and the
@@ -438,5 +441,5 @@ connection file. Flow system inputs are checked by the core against its runtime
 system tag catalog before deployment; system writes remain prohibited. MQTT write
 topics follow the configured MQTT connection rather than requiring a static tag
 record. These changes do not bypass physical write authority or deployment
-validation. Failed-save messages survive closing the dialog; cancellation cannot
-be reported as a completed save.
+validation. The normal editor uses one-step Save with live-reference validation
+and inline failures; cancellation cannot be reported as a completed save.

@@ -575,7 +575,7 @@ private:
             jsonReply(response, controlParticipant(body.at("action"), body, cookie, role)); return;
         }
         if (request.path != "/control-merge-apply") throw std::runtime_error("Unsupported control installation request.");
-        if (request.method == "GET") { jsonReply(response, {{"ok", true}, {"plan", readControlPlan(etcd_.records())}}); return; }
+        if (request.method == "GET") { jsonReply(response, {{"ok", true}, {"plan", readControlPlan(etcd_.records())}, {"running", controlRunActive_.load()}}); return; }
         std::unique_lock<std::mutex> lock(controlApplyMutex_, std::try_to_lock);
         if (!lock.owns_lock()) throw ServiceError(409, "A control installation step is already running. Retry after it finishes.");
         const auto participant = [&](const std::string &member, const std::string &action, const Json &payload) {
@@ -584,7 +584,10 @@ private:
             return requireSuccess(peer("POST", "/control-merge-step", body, {{"Cookie", cookie}}, 240));
         };
         ControlApplyCoordinator coordinator(nativeControlApplyHooks(etcd_, member_, participant));
-        const auto body = Json::parse(request.body); const auto action = body.at("action").get<std::string>();
+        const auto body = Json::parse(request.body);
+        const bool serverRun = body.at("action") == "run";
+        const auto action = serverRun ? body.at("command").get<std::string>() : body.at("action").get<std::string>();
+        struct Running { std::atomic<bool> &flag; bool active; Running(std::atomic<bool> &value, bool run) : flag(value), active(run) { if (active) flag = true; } ~Running() { if (active) flag = false; } } running(controlRunActive_, serverRun);
         Json plan;
         if (action == "begin" || action == "edit") {
             const auto selection = body.at(action == "edit" ? "change" : "selection");
@@ -596,14 +599,46 @@ private:
             const auto ownWorkspace = localWorkspaceStatus(), remoteWorkspace = requireSuccess(peer("GET", "/control-workspace-status", nullptr, {{"Cookie", cookie}}, 10));
             if (!ownWorkspace.value("ready_for_takeover", false) || !remoteWorkspace.value("ready_for_takeover", false) || ownWorkspace.at("digest") != remoteWorkspace.at("digest"))
                 throw std::runtime_error("Merge and apply the same Workspace on both servers before installing Flows and Automation.");
-            const auto references = reviewedControlReferenceReport(prepared.at("configuration"), catalog(), selection.value("code_reference_reviews", Json::array()), !prepared.value("draft_only", false), !prepared.value("draft_only", false));
-            if (!references.at("complete").get<bool>())
-                throw std::runtime_error("Review and resolve Flow and Automation references against the merged Workspace before applying.");
+            const auto workspaceCatalog = catalog();
+            auto reviews = selection.value("code_reference_reviews", Json::array());
+            if (serverRun && action == "edit" && selection.at("component") == "automation" && selection.at("action") == "save") {
+                // The normal editor's Save is the operator's explicit approval
+                // of this code version, as on a standalone server. Runtime
+                // validation still proves syntax and known bindings.
+                reviews = Json::array(); std::set<std::string> seen;
+                const auto report = controlReferenceReport(prepared.at("configuration"), workspaceCatalog);
+                for (const auto &issue : report.at("issues")) {
+                    if (issue.at("problem") != "manual_code_review" && issue.at("problem") != "runtime_reference_review") continue;
+                    Json review{{"section", issue.at("section")}, {"item_id", issue.at("item_id")}, {"location", issue.at("location")}, {"source_revision", issue.at("source_revision")}, {"workspace_revision", issue.at("workspace_revision")}};
+                    if (seen.insert(review.dump()).second) reviews.push_back(review);
+                }
+            }
+            const auto references = reviewedControlReferenceReport(prepared.at("configuration"), workspaceCatalog, reviews, !(action == "edit" && selection.at("component") == "flow"), !prepared.value("draft_only", false));
+            if (!references.at("complete").get<bool>()) {
+                std::string message = "Cannot save: "; std::size_t shown = 0;
+                for (const auto &issue : references.at("issues")) {
+                    if (shown++ == 3) { message += "; additional references need correction"; break; }
+                    if (shown > 1) message += "; ";
+                    auto problem = issue.at("problem").get<std::string>(); std::replace(problem.begin(), problem.end(), '_', ' ');
+                    message += issue.value("name", "Flow") + ": " + problem;
+                    if (issue.contains("tag")) message += " (" + issue.at("tag").get<std::string>() + ")";
+                }
+                throw std::runtime_error(message);
+            }
             prepared["workspace_revision"] = ownWorkspace.at("digest");
             plan = coordinator.begin(body.at("operation_id"), prepared);
+        } else if (action == "resume") {
+            plan = readControlPlan(etcd_.records());
+            if (plan.is_null() || plan.at("operation_id") != body.at("operation_id")) throw std::runtime_error("The pending save changed. Refresh its status.");
         } else if (action == "step") plan = coordinator.step(body.at("operation_id"));
         else if (action == "cancel") plan = coordinator.cancel(body.at("operation_id"));
         else throw std::invalid_argument("Unknown control installation action.");
+        if (serverRun) {
+            while (plan.at("phase") != "completed" && plan.at("phase") != "cancelled") {
+                if (stopping_) throw std::runtime_error("Save paused while the service restarts. It can be resumed.");
+                plan = coordinator.step(body.at("operation_id"));
+            }
+        }
         jsonReply(response, {{"ok", true}, {"plan", plan}, {"phase", plan.at("phase")}});
     }
     void controlMergePreview(bool remote, const httplib::Request &request, httplib::Response &response)
@@ -624,7 +659,7 @@ private:
             throw std::invalid_argument("Unsupported control collection request.");
         const auto records = etcd_.records();
         if (controlPlanPending(records)) {
-            jsonReply(response, {{"ok", true}, {"catalogs", Json::object()}, {"plan", readControlPlan(records)}, {"apply_available", true}, {"node_names", fs::exists(directory_.parent_path() / "member-names.json") ? readJson(directory_.parent_path() / "member-names.json") : Json::object()}}); return;
+            jsonReply(response, {{"ok", true}, {"catalogs", Json::object()}, {"plan", readControlPlan(records)}, {"running", controlRunActive_.load()}, {"apply_available", true}, {"node_names", fs::exists(directory_.parent_path() / "member-names.json") ? readJson(directory_.parent_path() / "member-names.json") : Json::object()}}); return;
         }
         const auto proposed = request.method == "POST" ? Json::parse(request.body) : Json::object();
         const auto selection = proposed.contains("change") ? proposed.at("change") : proposed;
@@ -638,7 +673,7 @@ private:
 
             result["candidate"] = proposed.contains("change") ? prepareControlEdit(catalogs, selection, wallTimeMillis()) : prepareMappedControlCollection(catalogs, selection);
             const auto workspace = catalog();
-            result["reference_report"] = reviewedControlReferenceReport(result.at("candidate").at("configuration"), workspace, selection.value("code_reference_reviews", Json::array()), !result.at("candidate").value("draft_only", false), !result.at("candidate").value("draft_only", false));
+            result["reference_report"] = reviewedControlReferenceReport(result.at("candidate").at("configuration"), workspace, selection.value("code_reference_reviews", Json::array()), !(proposed.contains("change") && selection.at("component") == "flow"), !result.at("candidate").value("draft_only", false));
             result["connection_choices"] = Json::array();
             for (const auto &connection : workspace.at("connections"))
                 result["connection_choices"].push_back({{"id", connection.at("id")}, {"name", connection.value("name", "Unnamed connection")}, {"driver", connection.value("driver", "")}});
@@ -1262,6 +1297,7 @@ private:
     fs::path directory_, controlSocket_, roleStatusPath_ = "/run/opcbridge-redundancy-role/status.json";
     NativeEtcd etcd_;
     std::mutex controlApplyMutex_;
+    std::atomic<bool> controlRunActive_{false};
     std::mutex controlParticipantMutex_;
     int hmiPort_, corePort_, scadaPort_ = 3010, flowPort_ = 8098;
     int remotePort_ = -1, statusPort_ = -1, peerPort_ = 2381;

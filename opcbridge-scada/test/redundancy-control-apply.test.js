@@ -64,3 +64,10 @@ test('editor operations receive server identities and preserve their expected re
   assert.match(call.body.operation_id,/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/);
   assert.equal(call.body.change.expected_revisions.peer1,'one');
 });
+
+test('backend-owned runs receive new identities while resuming keeps the saved identity',async()=>{
+ const h=harness();h.payload({action:'run',command:'edit',operation_id:'browser',change:{component:'flow',action:'save'}});
+ await h.request();const first=h.calls.pop().body;assert.notEqual(first.operation_id,'browser');
+ h.payload({action:'run',command:'resume',operation_id:first.operation_id});await h.request();
+ assert.equal(h.calls.pop().body.operation_id,first.operation_id);
+});

@@ -2,29 +2,34 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
-const path = require('node:path');
-const source = fs.readFileSync(path.join(__dirname,'../public/redundancy-control-setup.js'),'utf8');
-function editWith(callback) {
- const context = vm.createContext({root:{document:{getElementById:()=>null}},open:options=>{callback(options);return Promise.resolve();}});
- const from=source.indexOf('  function edit(options, change)');
- vm.runInContext(source.slice(from,source.indexOf('  root.RedundantControlSetup',from)),context);
- return context.edit({},{});
+const source = fs.readFileSync(`${__dirname}/../public/app.js`,'utf8');
+function editor(save) {
+ const draft={id:'f',name:'Before',enabled:true,mode:'monitor'};const messages=[];
+ const context=vm.createContext({state:{flowEditVersion:0},document:{getElementById:()=>null},els:{flowName:{value:'Flow'},flowEnabled:{checked:true}},
+ flowCurrentDraft:()=>draft,renderFlowEditor:()=>{},refreshFlowTab:async()=>{},flowSetStatus:(message)=>messages.push(message),saveFlowChange:save});
+ const start=source.indexOf('async function saveFlow()');
+ vm.runInContext(source.slice(start,source.indexOf('function deleteSelectedFlowNode()',start)),context);
+ return {context,draft,messages};
 }
-test('closing a failed save preserves the actual server error and status',async()=>{
- const failure=Object.assign(new Error('Flow Input: tag binding is missing'),{status:400});
- await assert.rejects(editWith(options=>options.onClose(failure,{pending:false,startUnconfirmed:false})),error=>{
-  assert.match(error.message,/Flow Input: tag binding is missing/);
-  assert.doesNotMatch(error.message,/Check Redundancy setup/);
-  assert.equal(error.cause,failure);assert.equal(error.status,400);return true;
+test('Save applies enabled outputs once and keeps validation failures inline',async()=>{
+ let calls=0;const {context,messages}=editor(async(action,flow)=>{
+  calls++;assert.equal(action,'save');assert.equal(flow.mode,'active');assert.equal(flow.enabled,true);throw Error('Input: tag binding is missing');
  });
+ await context.saveFlow();assert.equal(calls,1);assert.equal(context.state.flowDirty,true);assert.equal(context.state.flowSaving,false);
+ assert.match(messages.at(-1),/Input: tag binding is missing/);assert.doesNotMatch(messages.at(-1),/Check Redundancy setup/);
 });
-test('pending or unconfirmed saves keep recovery guidance alongside the original error',async()=>{
- await assert.rejects(editWith(options=>options.onClose(new Error('Runtime reload timed out'),{pending:true,startUnconfirmed:false})),error=>{
-  assert.match(error.message,/Runtime reload timed out/);assert.match(error.message,/pending operation/);return true;
- });
+test('edits made while a Save runs are retained and remain unsaved',async()=>{
+ let finish;const pending=new Promise(resolve=>{finish=resolve;});const {context,draft,messages}=editor(()=>pending);
+ let preserve;context.refreshFlowTab=async options=>{preserve=options.preserveDraft;};
+ const saving=context.saveFlow();draft.name='More edits';context.state.flowEditVersion++;
+ finish({ok:true});await saving;
+ assert.equal(draft.name,'More edits');assert.equal(context.state.flowDirty,true);assert.equal(preserve,true);
+ assert.equal(messages.at(-1),'Saved. Additional edits are not saved.');
 });
-test('cancelling preparation cannot be reported as a successful save',async()=>{
- await assert.rejects(editWith(options=>options.onComplete({phase:'cancelled',candidate_revision:'not-installed'})),/preparation was cancelled/);
- const plan={phase:'completed',candidate_revision:'installed'};
- assert.equal(await editWith(options=>options.onComplete(plan)),plan);
+test('successful Save clears unsaved state and uses no dialog',async()=>{
+ const {context,messages}=editor(async()=>({ok:true}));await context.saveFlow();
+ assert.equal(context.state.flowDirty,false);assert.equal(messages.at(-1),'Saved and running.');
+ const html=fs.readFileSync(`${__dirname}/../public/index.html`,'utf8');
+ assert.match(html,/id="flowSaveBtn"[^>]*>Save</);assert.doesNotMatch(html,/id="flow(Mode|DeployBtn|RevertBtn|DisableBtn)"/);
+ const setup=fs.readFileSync(`${__dirname}/../public/redundancy-control-setup.js`,'utf8');assert.doesNotMatch(setup,/function edit\(|options\.change|Keep this window open/);
 });

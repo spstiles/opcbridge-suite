@@ -23,9 +23,20 @@ int main() {
   check(deployed["configuration"]["deployed"][0]["deployed_ms"]==456);
   check(deployed.at("draft_only")==false);
   check(!deployed["configuration"]["drafts"][0].contains("deployed_ms"));
+  auto save=command; save["action"]="save";
+  const auto applied=prepareControlEdit(controlCatalogPair(config,config),save,789);
+  check(applied["configuration"]["drafts"][0]["mode"]=="active");
+  check(applied["configuration"]["drafts"][0]["enabled"]==true);
+  check(applied["configuration"]["deployed"][0]["name"]=="Edited draft");
+  check(applied["configuration"]["deployed"][0]["deployed_ms"]==789);
+  check(applied["draft_only"]==false);
+  save["definition"]["enabled"]=false;
+  check(prepareControlEdit(controlCatalogPair(config,config),save,790)["configuration"]["deployed"][0]["enabled"]==false);
   auto rejected=[&](const Json &catalogs,const Json &change){bool failed=false;try{prepareControlEdit(catalogs,change,123);}catch(const std::exception &){failed=true;}check(failed);};
   rejected(pair,command); // old editor snapshot
-  auto bad=next;bad["action"]="delete";rejected(pair,bad);
+  auto bad=next;bad["action"]="delete";
+  const auto removed=prepareControlEdit(pair,bad,123);
+  check(removed["configuration"]["drafts"].empty() && removed["configuration"]["deployed"].empty());
   bad=next;bad["id"]="missing";rejected(pair,bad);
   auto differing=pair;auto other=saved["configuration"];other["drafts"][0]["name"]="Different";differing["peer2"]=controlCatalog(other);bad=next;bad["expected_revisions"]["peer2"]=differing["peer2"]["revision"];rejected(differing,bad);
   bad=next;bad["action"]="disable";const auto disabled=prepareControlEdit(pair,bad,123);

@@ -536,6 +536,37 @@ int main()
         check(mergeCall("POST", "/control-merge-apply", {{"action", "edit"}, {"operation_id", "52345678-1234-1234-1234-123456789abc"}, {"change", unfinishedDeploy}}).status != 200);
         check(applicationA->controlConfiguration.at("deployed").empty() && applicationB->controlConfiguration.at("deployed").empty());
 
+        // One authenticated request owns all phases; progress reads do not advance it.
+        auto runEdit=flowEdit;runEdit["action"]="save";
+        runEdit["definition"]["nodes"]=Json::array();
+        runEdit["expected_revisions"]={{"peer1",deploymentCatalogs["peer1"]["revision"]},{"peer2",deploymentCatalogs["peer2"]["revision"]}};
+        applicationA->controlPauseHeld=false;applicationA->holdControlPause=true;
+        const auto runOperation="a2345678-1234-1234-1234-123456789abc";
+        auto runFuture=std::async(std::launch::async,[&]{return mergeCall("POST","/control-merge-apply",{{"action","run"},{"command","edit"},{"operation_id",runOperation},{"change",runEdit}});});
+        eventually([&]{return applicationA->controlPauseHeld.load();});
+        check(requireSuccess(mergeCall("GET","/control-merge-apply")).at("running")==true);
+        applicationA->holdControlPause=false;
+        check(requireSuccess(runFuture.get()).at("phase")=="completed");
+        check(requireSuccess(mergeCall("GET","/control-merge-apply")).at("running")==false);
+        check(applicationA->controlConfiguration.at("deployed").size()==1);
+        check(applicationB->controlConfiguration.at("deployed")[0].at("mode")=="active");
+
+        const auto disconnectedCatalogs=requireSuccess(mergeCall("GET","/control-merge-preview?component=flow")).at("catalogs");
+        runEdit["definition"]["name"]="Save after disconnect";
+        runEdit["expected_revisions"]={{"peer1",disconnectedCatalogs["peer1"]["revision"]},{"peer2",disconnectedCatalogs["peer2"]["revision"]}};
+        applicationA->controlPauseHeld=false;applicationA->holdControlPause=true;
+        const auto disconnectedId="b2345678-1234-1234-1234-123456789abc";
+        auto disconnected=std::async(std::launch::async,[&]{
+            try { loopbackRequest(first->statusPort(),"POST","/control-merge-apply",{{"action","run"},{"command","edit"},{"operation_id",disconnectedId},{"change",runEdit}},sharedCookie,1); return false; }
+            catch (const std::exception &) { return true; }
+        });
+        eventually([&]{return applicationA->controlPauseHeld.load();});
+        check(disconnected.get()); // Client timed out and closed its connection.
+        check(requireSuccess(mergeCall("GET","/control-merge-apply")).at("running")==true);
+        applicationA->holdControlPause=false;
+        eventually([&]{return requireSuccess(mergeCall("GET","/control-merge-apply")).at("plan").at("phase")=="completed";});
+        check(applicationB->controlConfiguration.at("deployed")[0].at("name")=="Save after disconnect");
+
         check(loopbackRequest(first->statusPort(), "GET", "/hmi-merge-preview").status == 403);
         applicationA->set("Only first.screen", "first screen");
         applicationB->set("Only second.screen", "second screen");

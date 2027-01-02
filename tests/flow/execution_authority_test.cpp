@@ -59,6 +59,18 @@ int main(int argc, char **argv) {
     try {
         root = fs::temp_directory_path() / ("opcbridge-flow-authority-" + std::to_string(getpid()));
         fs::create_directories(root / "connections");
+        // A restart restores originals before an uncommitted two-file Save,
+        // or finishes both collections after its durable commit decision.
+        const json original{{"drafts",json::array()},{"deployed",json::array()}};
+        const json next{{"drafts",json::array({{{"id","saved"}}})},{"deployed",json::array({{{"id","saved"}}})}};
+        for (const auto *phase : {"preparing","committed"}) {
+            opcbridge::redundancy::writeJson(root/"save-recovery.json",{{"version",1},{"phase",phase},{"original",original},{"next",next}});
+            FlowSaveStore(root/"recovery-drafts.json",root/"recovery-deployed.json",root/"save-recovery.json").recover();
+            const auto &expected=std::string(phase)=="committed" ? next : original;
+            require(opcbridge::redundancy::readJson(root/"recovery-drafts.json").at("flows")==expected.at("drafts"),"Draft recovery mismatch");
+            require(opcbridge::redundancy::readJson(root/"recovery-deployed.json").at("flows")==expected.at("deployed"),"Runtime recovery mismatch");
+            require(!fs::exists(root/"save-recovery.json"),"Recovery journal was not cleared");
+        }
         mosquitto_lib_init();
         int brokerPort = 0; Broker broker(argc > 1 ? argv[1] : nullptr, root, brokerPort);
         if (brokerPort) {
@@ -91,9 +103,32 @@ int main(int argc, char **argv) {
             FlowService local(config, (root / "local-drafts.json").string(), (root / "local-deployed.json").string(), (root / "local-state.json").string(), "", "");
             local.start();
             const auto graph = flow("local", {node("input", "manual_input"), node("debug", "debug")}, {{{"from", "input"}, {"to", "debug"}}});
-            require(local.save_draft(graph).value("ok", false) && local.deploy("local").value("ok", false), "Local Flow setup failed");
+            auto newFlow=graph;newFlow.erase("enabled");newFlow.erase("mode");
+            require(local.save_flow(newFlow).value("ok", false), "One-step Flow Save failed");
+            require(local.configuration().at("deployed")[0].at("enabled")==true && local.configuration().at("deployed")[0].at("mode")=="active", "New Flow defaults suppress outputs");
+            require(local.configuration().at("deployed").size()==1, "Save did not apply the Flow");
             require(local.inject("local", "input", 9).value("ok", false), "An unconfigured local Flow was role gated");
             wait_for([&] { return local.flows().at("runtime").at("local").at("nodes").at("debug").value("status", "") == "ok"; }, "Local Flow did not run");
+            const auto savedConfiguration=local.configuration();
+            auto broken=graph; broken["edges"][0]["to"]="missing";
+            require(!local.save_flow(broken).value("ok",true), "Invalid Flow Save succeeded");
+            require(local.configuration()==savedConfiguration, "Invalid Save replaced the working graph");
+            // A failed second-file write must keep the running graph intact.
+            fs::rename(root/"local-deployed.json",root/"local-deployed.backup");
+            fs::create_directory(root/"local-deployed.json");
+            auto renamed=graph; renamed["name"]="Should not apply";
+            require(!local.save_flow(renamed).value("ok",true), "Blocked Save succeeded");
+            require(local.flows().at("drafts")[0]["name"]=="local", "Blocked Save changed the editor graph");
+            fs::remove(root/"local-deployed.json");fs::rename(root/"local-deployed.backup",root/"local-deployed.json");
+            FlowSaveStore(root/"local-drafts.json",root/"local-deployed.json",root/"local-state.json.save.json").recover();
+            require(local.configuration()==savedConfiguration, "Failed Save did not recover originals");
+            auto other=graph;other["id"]="other";other["name"]="Other";
+            require(local.save_flow(other).value("ok",false), "Second Flow Save failed");
+            require(local.flows().at("runtime").at("local").at("nodes").at("debug").at("status")=="ok", "Saving another Flow discarded runtime state");
+            other["enabled"]=false;require(local.save_flow(other).value("ok",false), "Disabled Save failed");
+            require(!local.inject("other","input",1).value("ok",true), "Disabled Flow accepted input");
+            require(local.delete_flow("other").value("ok",false), "Flow Delete failed");
+            require(local.configuration().at("deployed").size()==1, "Delete left a running Flow");
             if (executionAuthorityFile.enabled()) {
                 local.pause_execution(); local.enable_redundancy(); local.resume_execution();
                 require(!local.inject("local", "input", 10).value("ok", true), "Configured Flow ignored missing active authority");
@@ -102,11 +137,21 @@ int main(int argc, char **argv) {
             fs::remove(root / "control-redundancy.json");
         }
         {
+            auto legacy=flow("legacy",{node("input","manual_input"),node("debug","debug")},{{{"from","input"},{"to","debug"}}});legacy["mode"]="monitor";
+            opcbridge::redundancy::writeJson(root/"legacy-drafts.json",{{"flows",json::array({legacy})}});
+            opcbridge::redundancy::writeJson(root/"legacy-live.json",{{"flows",json::array({legacy})}});
+            FlowService previous(config,(root/"legacy-drafts.json").string(),(root/"legacy-live.json").string(),(root/"legacy-state.json").string(),"","");
+            previous.start();
+            require(previous.loaded_configuration().at("deployed")[0].at("mode")=="monitor","Startup silently activated legacy outputs");
+            require(previous.save_flow(legacy).value("ok",false),"Explicit Save of legacy Flow failed");
+            require(previous.loaded_configuration().at("deployed")[0].at("mode")=="active","Explicit Save did not activate legacy Flow");
+            previous.stop();
+        }
+        {
             FlowService service(config, (root / "drafts.json").string(), (root / "deployed.json").string(), (root / "state.json").string(), "write-token", "email-token", admit, allowed);
             service.start();
             const auto deploy = [&](const json &value) {
-                const auto saved = service.save_draft(value); require(saved.value("ok", false), saved.dump());
-                const auto applied = service.deploy(value.at("id")); require(applied.value("ok", false), applied.dump());
+                const auto saved = service.save_flow(value); require(saved.value("ok", false), saved.dump());
             };
             const auto input = node("input", "manual_input");
             const auto output = node("output", "opc_tag_write", {{"connection_id", "PLC"}, {"tag_name", "Output"}});
